@@ -40,7 +40,9 @@ The workflow still requires a human to approve the precise brief version and tie
 
 ## Development
 
-    python -B -m unittest discover -s plugins/crewtool/workflow
+    cd plugins/crewtool
+    python -B -m unittest discover -s workflow
+    cd ../..
     python -B -m unittest discover -s tests
     claude plugin validate .
 
