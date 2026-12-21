@@ -1,10 +1,10 @@
 # Crewtool
 
-Crewtool runs Linear defect intake, ticket refinement, planning, approval, implementation, verification and PR delivery from a personal plugin. The plugin and marketplace definitions live in this private repository. A target checkout keeps its own tracked rules, test commands and CI.
+Crewtool runs Linear defect intake, ticket refinement, planning, approval, implementation, verification and PR delivery from a personal plugin. The plugin and marketplace definitions live in this repository. A target checkout keeps its own tracked rules, test commands and CI.
 
 ## Install
 
-Clone this private repository outside your project checkouts. From your shell, register the clone as a personal marketplace in each client:
+Clone this repository outside your project checkouts. From your shell, register the clone as a personal marketplace in each client:
 
     codex plugin marketplace add /absolute/path/to/crewtool
     codex plugin add crewtool@crewtool-private
@@ -18,7 +18,7 @@ Verify that Git ignores `.claude/settings.local.json`. Codex installs into your 
 
 ## Choose a repository
 
-These commands work from any directory. Use the installed plugin's `crewtool.py` path in the skills, or run the same script from your private clone.
+These commands work from any directory. Use the installed plugin's `crewtool.py` path in the skills, or run the same script from your local clone.
 
     python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project enable --profile applicant-reporting
     python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project info
