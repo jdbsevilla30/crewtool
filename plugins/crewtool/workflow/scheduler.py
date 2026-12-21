@@ -1,0 +1,239 @@
+"""Per-ticket scheduling. Workers own their cwd and never switch the caller's branch."""
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+from types import SimpleNamespace
+
+if __package__:
+    from . import run as w
+else:
+    import run as w
+
+
+def read(folder):
+    path = folder / "state.json"
+    return json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
+
+
+@contextmanager
+def lock(folder, name="running"):
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Kernel locks are released even on process death. Never unlink the inode.
+    with (folder / (name + ".lock")).open("a+b") as stream:
+        stream.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise FileExistsError(f"{folder.name} already running") from exc
+        yield
+
+
+def dependencies(t):
+    return {r["issue"]["identifier"]: r["issue"]["state"]["type"]
+            for r in t["inverseRelations"]["nodes"] if r["type"] == "blocks"}
+
+
+def valid(key):
+    w.require(re.fullmatch("[A-Z][A-Z0-9]*-[1-9][0-9]*", key), "Invalid Linear ID")
+
+
+def queued(folder, a, s):
+    t = w.ticket(a.key)
+    w.eligible(t, "Ready for AI", a.key, intake=True)
+    deps = dependencies(t)
+    for key in deps:
+        valid(key)
+    if not s:
+        s = dict(key=a.key, phase="queued", auto=a.auto_merge, repo=w.origin(),
+                 parallel=a.parallel)
+    w.require(s["repo"] == w.origin(), "Origin changed")
+    base = w.fetch_main(folder)
+    if getattr(a, "launcher_base", None) and base != a.launcher_base:
+        w.require_published_launcher(base)
+    s.update(dependencies=list(deps), waiting=[], merges=[])
+    for key, status in deps.items():
+        prior = read(folder.parent / key)
+        if (status == "completed" and prior.get("phase") in ("publish", "closing")
+                and "number" in prior and not prior.get("revalidatingPR")):
+            worker(folder.parent, SimpleNamespace(action="reconcile", key=key))
+            prior = read(folder.parent / key)
+        if status != "completed" or (prior and prior["phase"] != "done"):
+            s["waiting"].append(key)
+        elif prior:
+            w.require(prior["repo"] == s["repo"], "Different dependency repository")
+            s["merges"].append(prior["mergeSHA"])
+        else:
+            prs = w.gh("pr", "list", "-R", s["repo"], "--base", "main",
+                       "--head", "feature/" + key, "--state", "merged",
+                       "--json", "mergeCommit,isCrossRepository")
+            if len(prs) == 1 and not prs[0]["isCrossRepository"]:
+                s["merges"].append(prs[0]["mergeCommit"]["oid"])
+            else:
+                s["waiting"].append(key)
+    w.save(folder, s)
+    if s["waiting"]:
+        print(a.key, "waiting for confirmed merges", *s["waiting"])
+        return
+    w.eligible(t, "Ready for AI", a.key)
+    root = folder.parent.parent.parent
+    tree = root.parent / (root.name + "-worktrees") / a.key
+    branch = "feature/" + a.key
+    w.require(not tree.exists(), f"Existing path {tree}")
+    w.require(not w.git("ls-remote", "--heads", "origin", "refs/heads/" + branch),
+              "Remote ticket branch exists")
+    for sha in s["merges"]:
+        w.git("merge-base", "--is-ancestor", sha, base)
+    s.update(phase="creating", worktree=str(tree), base=base, head=base,
+             target="main", branch=branch, status="Ready for AI", inputs=w.fingerprint(t),
+             approval=None, revision=0, sessions=[], transitions=[])
+    w.save(folder, s)
+
+
+def worker(root, a):
+    # Windows spawn creates a fresh stdout for each parallel worker.
+    if os.name == "nt" and hasattr(w.sys.stdout, "reconfigure"):
+        w.sys.stdout.reconfigure(encoding="utf-8")
+    valid(a.key)
+    w.require(a.action == "/project-plan" or not getattr(a, "auto_merge", False),
+              "Select merge mode only at entry")
+    folder = root / a.key
+    original = Path.cwd()
+    with lock(folder):
+        if (folder / "running").exists():
+            raise FileExistsError("Legacy running lock exists")
+        s = read(folder)
+        if a.action == "wake" and s.get("phase") != "queued":
+            return
+        if a.action == "/project-plan":
+            if s and s["phase"] != "queued":
+                w.require(s["key"] == a.key and (not a.auto_merge or s["auto"]),
+                          "Wrong ticket or changed merge mode")
+                if s["phase"] == "review":
+                    w.show(folder, s)
+                    return
+                if s["phase"] in w.ACTIVE | {"done"}:
+                    w.validate_history(s)
+                    tier = w.restore_approval(folder, s)
+                    print(a.key, "Already approved", s["approval"], s["phase"], tier or "",
+                          folder / "brief.md", s.get("blocked") or "")
+                    if tier is None and s["phase"] != "done" and "number" not in s:
+                        print("Untiered approval. Review workflow/usage.md before attest-guarded or revise.")
+                    elif s["phase"] != "done":
+                        print("Continue with python -B workflow/run.py resume", a.key)
+                    return
+                if s["phase"] in ("planning", "creating"):
+                    print(a.key, "Saved", s["phase"], "checkpoint. Continue with resume", a.key)
+                    return
+            w.require(not s or (s["phase"] == "queued" and s["key"] == a.key),
+                      "Existing run. Use resume.")
+            w.require(not s or not a.auto_merge or s["auto"], "Cannot change merge mode")
+        else:
+            w.require(s and s["key"] == a.key, "Missing checkpoint")
+        if a.action == "approve" and s["phase"] != "review":
+            w.require(s["phase"] in w.ACTIVE | {"done"} and a.value == s.get("approval")
+                      and getattr(a, "tier", None) in (None, s.get("decision", {}).get("tier")),
+                      "Wrong version or blocked")
+            a = SimpleNamespace(**dict(vars(a), action="resume", value=None))
+        if not s or s["phase"] == "queued":
+            w.require(a.action in ("/project-plan", "wake", "resume"), "Still queued")
+            queued(folder, a, s)
+            s = read(folder)
+            if s["phase"] == "queued":
+                return
+        if a.action in ("resume", "reconcile") and s["phase"] == "done":
+            print(a.key, "Already done", s.get("mergeSHA", ""))
+            return
+        tree = Path(s["worktree"])
+        w.require(s["branch"] == "feature/" + a.key, "Unexpected ticket branch")
+        if a.action == "reconcile":
+            w.require(s["phase"] in ("publish", "closing"), "Dependency phase changed")
+        if s["phase"] == "creating" and not tree.exists():
+            if a.action == "resume":
+                base = w.fetch_main(folder)
+                if getattr(a, "launcher_base", None) and base != a.launcher_base:
+                    w.require_published_launcher(base)
+                s.update(base=base, head=base)
+                w.save(folder, s)
+            w.git("worktree", "add", "--no-track", "-b", s["branch"], str(tree), s["base"])
+        try:
+            os.chdir(tree)
+            w.require(Path(w.git("rev-parse", "--git-common-dir")).resolve() == root.parent
+                      and not w.git("rev-parse", "--show-prefix")
+                      and w.git("branch", "--show-current") == s["branch"]
+                      and w.origin() == s["repo"], "Wrong ticket checkout")
+            if a.action == "reconcile":
+                w.reconcile_done(folder, s)
+                return
+            if s["phase"] == "creating":
+                w.check(s)
+                s["phase"] = "planning"
+                w.save(folder, s)
+            w.workflow(folder, a)
+        finally:
+            os.chdir(original)
+        return read(folder)["phase"]
+
+
+def dispatch(root, jobs, limit):
+    errors = []
+    if len(jobs) == 1:
+        worker(root, jobs[0])
+    elif jobs:
+        with ProcessPoolExecutor(max_workers=min(limit, len(jobs))) as pool:
+            futures = {pool.submit(worker, root, job): job.key for job in jobs}
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as exc:
+                    errors.append(f"{futures[future]}: {w.redact(str(exc))}")
+    w.require(not errors, "\n".join(errors))
+
+
+def status(root, key):
+    """Read the atomic checkpoint without credentials, a worker, or a model session."""
+    valid(key)
+    s = read(root / key)
+    w.require(s.get("key") == key, "Missing or unexpected checkpoint")
+    print(key, s["phase"], s.get("version", ""))
+    if s.get("pendingDraft"):
+        print("Saved unstaged draft. Read-only review pending.")
+    if s.get("pendingTree"):
+        print("Saved staged tree. Commit recovery pending.")
+    if s.get("blocked"):
+        print(w.redact(s["blocked"]))
+    for name, record in s.get("stages", {}).items():
+        print(name, record["status"], "attempts", record["attempts"])
+        if record.get("error"):
+            print(w.redact(record["error"]))
+
+
+def schedule(a):
+    root = Path(w.git("rev-parse", "--git-common-dir")).resolve() / "ticket-runs"
+    keys = list(dict.fromkeys(a.keys))
+    w.require(a.action == "/project-plan" or len(a.keys) == 1,
+              "Decisions apply to exactly one ticket")
+    if a.action == "status":
+        status(root, keys[0])
+        return
+    jobs = [SimpleNamespace(**vars(a), key=k) for k in keys]
+    dispatch(root, jobs, a.parallel)
+    if a.action == "/project-plan":
+        return
+    s = read(root / keys[0])
+    if s["phase"] == "done":
+        waiting = []
+        for folder in root.iterdir():
+            if folder.is_dir() and (folder / "state.json").exists():
+                state = read(folder)
+                if state["phase"] == "queued" and keys[0] in state["dependencies"]:
+                    waiting.append(SimpleNamespace(key=folder.name, action="wake", value=None,
+                                                   launcher_base=getattr(a, "launcher_base", None)))
+        dispatch(root, waiting, s.get("parallel", 2))

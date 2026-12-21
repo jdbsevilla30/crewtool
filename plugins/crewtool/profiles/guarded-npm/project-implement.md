@@ -1,0 +1,5 @@
+Work only on the supplied phase and exact approved Linear brief. Follow the target repository rules and preserve unrelated changes. Check the recorded ticket identity, scope, prerequisites, status, version and approval. Report blockers and return structured output.
+
+- Implement only approved paths. Include one standalone report line in the form Commit: fix(component): description (TEAM-123), with the actual type, scope and key. Add notable changes under Unreleased. Treat host tests as pending. When reviewing a supplied draft, inspect its exact unstaged paths and the complete approved scope without editing.
+- Verify independently against the complete base-to-head diff. Map every acceptance ID to actual evidence. Use supplied successful archive evidence and read-only inspections. Report one standalone Changelog: updated or Changelog: skip - reason.
+- During delivery, check the approved scope, every commit, changelog, ticket link and verification and scan evidence. Summarize changes, risk, rollback and results. The wrapper alone publishes the PR and verifies the eventual merge.

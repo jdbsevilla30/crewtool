@@ -1,0 +1,2283 @@
+"""Local integration tests. No live issue, model, push or PR."""
+
+import hashlib
+import json
+import io
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import patch
+from types import SimpleNamespace
+import run as w
+import scheduler
+
+
+def command_event(command, output, code=0):
+    return dict(type="item.completed", item=dict(type="command_execution",
+                command=command, status="completed", exit_code=code, aggregated_output=output))
+
+
+def unit_result(head, output="1 passed\n"):
+    return dict(command_event("npm test", output)["item"], head=head)
+
+
+def hosted_fixture(base, head):
+    jobs = [dict(name=name, run_id=42, head_sha=head, status="completed", conclusion="success",
+                 html_url=f"https://github.com/test/example/actions/runs/42/job/{i}")
+            for i, name in enumerate(("conventions", "Automated tests"), 1)]
+    checks = [dict(name=j["name"], detailsUrl=j["html_url"], status="COMPLETED",
+                   conclusion="SUCCESS") for j in jobs]
+    run = dict(id=42, event="pull_request", head_sha=head, status="completed",
+               conclusion="success", display_title=f"PR 1 at {base}..{head}")
+    responses = {
+        f"/actions/workflows/conventions.yml/runs?event=pull_request&head_sha={head}&per_page=1":
+            dict(workflow_runs=[run]),
+        "/actions/runs/42/jobs?filter=latest": dict(total_count=2, jobs=jobs),
+        "/commits/merge": dict(sha="merge", parents=[dict(sha=base), dict(sha=head)]),
+    }
+    return checks, responses
+
+
+class ManualReview(unittest.TestCase):
+    def test_workflow_records_event_revision(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/conventions.yml"
+        self.assertIn("run-name: PR ${{ github.event.number }} at "
+                      "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}",
+                      workflow.read_text(encoding="utf8").splitlines())
+
+    def test_require_both_current_successes(self):
+        state = dict(key="EX-1", auto=False, prEvidence=w.digest("review"),
+                     verified="head", head="head", target="main", base="base", number=1)
+        pr = dict(title="fix(app): label (EX-1)", body="review", url="pull/1",
+                  autoMergeRequest=None, isCrossRepository=False, baseRefName="main",
+                  headRefOid="head", mergeCommit=dict(oid="merge"))
+        (conventions, tests), responses = hosted_fixture("base", "head")
+        with patch.object(w, "pr", return_value=pr), patch.object(w, "save"), patch("sys.stdout"):
+            for checks in ([tests], [conventions], [conventions, tests, tests],
+                           [conventions, dict(tests, conclusion="SKIPPED")],
+                           [conventions, dict(tests, conclusion=None, status="IN_PROGRESS")]):
+                pr.update(state="OPEN", statusCheckRollup=checks)
+                w.observe(None, state)
+                self.assertIn("mergeBlocker", state)
+                pr.update(state="MERGED")
+                self.assertRaisesRegex(RuntimeError, "Missing successful", w.observe, None, state)
+                self.assertNotIn("mergeSHA", state)
+            pr.update(statusCheckRollup=[conventions, tests], headRefOid="stale")
+            self.assertRaisesRegex(RuntimeError, "PR head", w.observe, None, state)
+            pr.update(headRefOid="head")
+            with patch.object(w, "api", side_effect=lambda s, path: responses[path]):
+                w.observe(None, state)
+            self.assertEqual(state["phase"], "closing")
+            self.assertNotIn("mergeBlocker", state)
+
+    def test_revision_evidence_and_closing_recovery(self):
+        state = dict(key="EX-1", auto=False, prEvidence=w.digest("review"), number=1,
+                     verified="head", head="head", base="base", target="main")
+        pr = dict(title="fix(app): label (EX-1)", body="review", url="pull/1",
+                  autoMergeRequest=None, isCrossRepository=False, baseRefName="main",
+                  baseRefOid="base", headRefOid="head", mergeCommit=dict(oid="merge"))
+        for case in ("missing", "old base", "other head", "other PR", "pending", "failed",
+                     "duplicate", "partial", "wrong job", "old job", "missing URL", "wrong event"):
+            checks, responses = hosted_fixture("base", "head")
+            runs, results, _ = responses.values()
+            run = runs["workflow_runs"][0]
+            job = results["jobs"][0]
+            if case == "missing":
+                runs.clear()
+            elif case == "old base":
+                run.update(display_title="PR 1 at old..head")
+            elif case == "other head":
+                run.update(head_sha="other")
+            elif case == "other PR":
+                run.update(display_title="PR 2 at base..head")
+            elif case == "pending":
+                run.update(status="in_progress")
+            elif case == "failed":
+                job.update(conclusion="failure")
+            elif case == "duplicate":
+                results["jobs"].append(job)
+                results.update(total_count=3)
+            elif case == "partial":
+                results.update(total_count=3)
+            elif case == "wrong job":
+                checks[0].update(detailsUrl="other")
+            elif case == "old job":
+                job.update(run_id=41)
+            elif case == "missing URL":
+                checks[0].pop("detailsUrl")
+            else:
+                run.update(event="push")
+            pr.update(state="OPEN", statusCheckRollup=checks)
+            with self.subTest(case=case), patch.object(w, "pr", return_value=pr), \
+                    patch.object(w, "api", side_effect=lambda s, path: responses[path]), \
+                    patch.object(w, "save"), patch("sys.stdout"), patch.object(w, "transition") as done:
+                w.observe(None, state)
+                self.assertIn("mergeBlocker", state)
+                pr.update(state="MERGED")
+                self.assertRaisesRegex(RuntimeError, "revision evidence", w.close, None,
+                                       dict(state, phase="closing", mergeSHA="merge"))
+                done.assert_not_called()
+
+    def test_base_changed_without_head_change(self):
+        checks, responses = hosted_fixture("base", "head")
+        state = dict(base="base", verified="head", number=1)
+        pr = dict(state="OPEN", baseRefOid="new", statusCheckRollup=checks)
+        with patch.object(w, "api", side_effect=lambda s, path: responses[path]):
+            self.assertFalse(w.hosted_revision(state, pr))
+            pr.update(baseRefOid="base")
+            self.assertTrue(w.hosted_revision(state, pr))
+            pr.update(state="MERGED", mergeCommit=dict(oid="merge"))
+            self.assertTrue(w.hosted_revision(state, pr))
+            for parents in ([], ["new", "head"], ["base", "other"], ["head", "base"]):
+                responses["/commits/merge"]["parents"] = [dict(sha=p) for p in parents]
+                self.assertFalse(w.hosted_revision(state, pr))
+
+
+class MergeEvidence(unittest.TestCase):
+    def test_pinned_workflow(self):
+        data = (Path(__file__).resolve().parents[1] / w.MERGE_WORKFLOW).read_bytes()
+        data = data.replace(b"\r\n", b"\n")
+        blob = b"blob %d\0" % len(data) + data
+        self.assertEqual(hashlib.sha1(blob).hexdigest(), w.MERGE_WORKFLOW_BLOB)
+
+    def setUp(self):
+        self.base, self.head, self.parent, self.sha, self.source = [c * 40 for c in "abcde"]
+        checks, self.responses = hosted_fixture(self.base, self.head)
+        self.state = dict(base=self.base, verified=self.head, number=1, auto=False, target="main")
+        self.pr = dict(state="MERGED", mergeCommit=dict(oid=self.sha), statusCheckRollup=checks)
+        self.responses["/commits/" + self.sha] = dict(
+            sha=self.sha, parents=[dict(sha=self.parent), dict(sha=self.head)])
+        self.run_info = dict(id=81, event="pull_request", head_sha=self.source,
+                             path=w.MERGE_WORKFLOW, display_title="Merge evidence " + self.sha,
+                             status="completed", conclusion="success")
+        self.runs = [self.run_info]
+        self.responses["/actions/workflows/merge-evidence.yml/runs?per_page=100"] = dict(
+            workflow_runs=self.runs)
+        self.job = dict(name="Verify merge " + self.sha, run_id=81, head_sha=self.source,
+                        status="completed", conclusion="success", html_url="job",
+                        steps=[dict(name=n, conclusion="success") for n in
+                               ("Verify revision and conventions", "Run merged suite")])
+        self.jobs = dict(total_count=1, jobs=[self.job])
+        self.responses["/actions/runs/81/jobs?filter=latest"] = self.jobs
+        self.commands = {
+            ("show", "-s", "--format=%P", self.sha): self.parent + " " + self.head,
+            ("merge-base", self.parent, self.head): self.base,
+            ("merge-tree", "--write-tree", self.parent, self.head): "tree",
+            ("rev-parse", self.sha + "^{tree}"): "tree",
+            ("merge-base", "--is-ancestor", self.sha, "main"): "",
+            ("merge-base", "--is-ancestor", self.source, "main"): "",
+            ("merge-base", self.source, self.sha): self.sha,
+            ("rev-parse", self.source + ":" + w.MERGE_WORKFLOW): w.MERGE_WORKFLOW_BLOB,
+            ("rev-parse", self.sha + ":" + w.MERGE_WORKFLOW): w.MERGE_WORKFLOW_BLOB,
+        }
+
+    def valid(self, main="main", tier="guarded"):
+        with patch.object(w, "selection", return_value=tier), \
+                patch.object(w, "api", side_effect=lambda s, path: self.responses[path]), \
+                patch.object(w, "git", side_effect=lambda *cmd: self.commands[cmd]):
+            return w.hosted_revision(self.state, self.pr, completed_main=main)
+
+    def test_requires_original_checks_and_external_completion(self):
+        with patch.object(w, "recover_external37", side_effect=AssertionError):
+            self.assertFalse(self.valid(None))
+            self.assertFalse(self.valid(tier="ui-only"))
+        self.assertFalse(self.valid(tier="guided"))
+        with patch.dict(self.state, auto=True):
+            self.assertFalse(self.valid())
+        with patch.dict(self.pr["statusCheckRollup"][0], conclusion="FAILURE"):
+            self.assertFalse(self.valid())
+        self.assertTrue(self.valid())
+        self.assertEqual(self.state["mergeEvidence"]["parent"], self.parent)
+        self.assertEqual(self.state["base"], self.base)
+
+    def test_push_requires_exact_main_revision(self):
+        self.run_info.update(event="push", head_branch="main")
+        self.assertFalse(self.valid())
+        self.run_info.update(head_sha=self.sha)
+        self.job.update(head_sha=self.sha)
+        with patch.dict(self.run_info, head_branch="feature/WEE-28"):
+            self.assertFalse(self.valid())
+        self.assertTrue(self.valid())
+
+    def test_no_stale_or_ambiguous_evidence(self):
+        for target, delta in [(self.job, dict(head_sha=self.head)), (self.job, dict(run_id=82)),
+                              (self.jobs, dict(total_count=2)), (self.job, dict(steps=[])),
+                              (self.job["steps"][1], dict(conclusion="skipped")),
+                              (self.run_info, dict(display_title="wrong")),
+                              (self.run_info, dict(event="workflow_dispatch")),
+                              (self.run_info, dict(path="other.yml"))]:
+            with self.subTest(delta=delta), patch.dict(target, delta):
+                self.assertFalse(self.valid())
+        for cmd in [("rev-parse", self.sha + "^{tree}"),
+                    ("rev-parse", self.source + ":" + w.MERGE_WORKFLOW),
+                    ("merge-base", self.parent, self.head)]:
+            with patch.dict(self.commands, {cmd: "changed"}):
+                self.assertFalse(self.valid())
+        with patch.dict(self.jobs, jobs=[self.job, self.job], total_count=2):
+            self.assertFalse(self.valid())
+        self.runs.insert(0, dict(self.run_info, conclusion="failure"))
+        self.assertFalse(self.valid())
+        self.assertNotIn("mergeEvidence", self.state)
+
+
+class Transcript(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        changes = patch.object(w.policy, "changes", return_value=("diff", ["src/Reporting/Client/main.tsx"]))
+        changes.start()
+        self.addCleanup(changes.stop)
+
+    def confirm(self, key, tier, path="src/Reporting/Client/main.tsx"):
+        folder = self.root / key
+        folder.mkdir()
+        (folder / "brief.md").write_text("AC1")
+        plan = dict(impact="cosmetic", paths=[path], reason="Label",
+                    units=False, hosted=False, render="render", interaction="click")
+        state = dict(key=key, phase="review", criteria=["AC1"], plan=plan, auto=False,
+                     revision=1, recommendation="ui-only", head="head", base="base")
+        state["version"] = w.brief_version(state, "AC1", state["criteria"])
+        w.approve_review(folder, state, state["version"], tier)
+        return scheduler.read(folder)
+
+    def test_changed_textarea_default_revokes_ui_approval(self):
+        path = "src/Reporting/Client/index.html"
+        state = self.confirm("EX-1", "ui-only", path)
+        state.update(phase="delivery", approval=state["version"], verified="previous",
+                     local={"head": "previous"})
+        folder = self.root / "EX-1"
+        old = b"<textarea name=notes><span>Old</span></textarea>"
+        blobs = [b"100644 blob a", old, b"100644 blob b", old.replace(b"Old", b"New")]
+        with patch.object(w.policy, "changes", return_value=("updated", [path])), \
+                patch.object(w.policy, "git_bytes", side_effect=blobs):
+            self.assertRaisesRegex(RuntimeError, "Scope changed", w.reassess, folder, state)
+        saved = scheduler.read(folder)
+        self.assertEqual(saved["phase"], "review")
+        self.assertIsNone(saved["approval"])
+        for field in ("decision", "verified", "local"):
+            self.assertNotIn(field, saved)
+
+    def test_latest_output(self):
+        for tier in ("guided", "guarded"):
+            state = self.confirm(tier, tier)
+            old = command_event("inspect", "old result")
+            output = "setup\r\n  12 passed\r\nend\r\n"
+            current = command_event("inspect", output)
+            failed = command_event("inspect", output, 1)
+
+            def verify(line, events):
+                result = dict(report="", checks=[dict(id="AC1", command="inspect", result=line),
+                                                 dict(id="AC1", command="npm test", result="1 passed")])
+                w.verify_checks(state, result, events, unit_result(state["head"]))
+                return result["local"]["checks"][0]
+
+            for line in ("forged", "12 passed", "  12 pass", "old result", "setup\r\n  12 passed",
+                         "", " ", None):
+                self.assertRaises(RuntimeError, verify, line, [old, current])
+            missing = command_event("inspect", "")
+            del missing["item"]["aggregated_output"]
+            for last in (missing, failed, command_event("inspect", None),
+                         command_event("inspect", ""), command_event("inspect", "  \n")):
+                self.assertRaises(RuntimeError, verify, "  12 passed", [current, last])
+            check = verify("  12 passed", [failed, current, command_event("other", "ignored")])
+            self.assertEqual(check["outputDigest"], w.digest(output))
+
+    def test_archive_evidence(self):
+        for tier in ("guided", "guarded"):
+            state = self.confirm(tier, tier)
+            units = unit_result(state["head"], "setup\r\n12 passed\r\n")
+            result = dict(report="", checks=[dict(id="AC1", command="npm test", result="12 passed")])
+            forged = [command_event("npm test", "12 passed")]
+            for bad in (None, dict(units, head="old"), dict(units, exit_code=1),
+                        dict(units, status="failed"), dict(units, command="echo"),
+                        unit_result("head", ""), unit_result("head", "112 passed")):
+                self.assertRaises(RuntimeError, w.verify_checks, state, result, [], bad)
+            self.assertRaises(RuntimeError, w.verify_checks, state, result, forged)
+            self.assertRaises(RuntimeError, w.verify_checks, state, result, forged, units)
+            w.verify_checks(state, result, [], units)
+            check = result["local"]["checks"][0]
+            self.assertEqual(check["archiveHead"], state["head"])
+            self.assertEqual(check["outputDigest"], w.digest(units["aggregated_output"]))
+            state.update(phase="delivery", local=result["local"])
+            for archive in ("head", "old", None):
+                check["archiveHead"] = archive
+                state["localDigest"] = w.digest(w.policy.canonical(state["local"]))
+                if archive == "head":
+                    w.reassess(self.root / tier, state)
+                else:
+                    self.assertRaisesRegex(RuntimeError, "Stale verification", w.reassess,
+                                           self.root / tier, state)
+
+    def test_preflight_and_phase_sandbox(self):
+        tree = Path.cwd()
+        with patch.object(w, "codex", return_value="native"):
+            for phase in ("implementation", "planning", "verification", "delivery"):
+                args = w.child_args(tree, phase)
+                expected = "workspace-write" if phase == "implementation" else "read-only"
+                self.assertEqual(args[args.index("--sandbox") + 1], expected)
+                self.assertIn('approval_policy="never"', args)
+                if os.name == "nt":
+                    self.assertIn('windows.sandbox="unelevated"', args)
+            with patch.object(w.subprocess, "run", return_value=SimpleNamespace(
+                    returncode=0, stdout=str(tree.parent), stderr="")):
+                self.assertRaisesRegex(RuntimeError, "preflight", w.preflight, tree)
+
+    def test_named_observations_survive_long_output(self):
+        output = "  Passed T08_Example [2 ms]\nTotal tests: 1\n" + "workflow\n" * 100
+        preview = w.archive_preview(unit_result("head", output))
+        self.assertIn("  Passed T08_Example [2 ms]", preview["lines"])
+        self.assertEqual(preview["outputDigest"], w.digest(output))
+
+    def test_archive_install_and_failure(self):
+        raw = b"Windows \x97 diagnostic\r\n12 passed \xe2\x9c\x93\r\n"
+
+        def run(args, **kwargs):
+            self.assertNotIn("TEST_PRIVATE", kwargs["env"])
+            self.assertEqual(kwargs["env"]["UseSharedCompilation"], "false")
+            self.assertEqual(kwargs["env"]["VSTestLogger"], "console%3Bverbosity=normal")
+            if args[1] == "archive":
+                with w.zipfile.ZipFile(args[-2], "w") as files:
+                    files.comment = args[-1].encode()
+                    files.writestr("package-lock.json", "{}")
+            else:
+                self.assertTrue((kwargs["cwd"] / "package-lock.json").exists())
+            failed = args[1] == failure
+            return SimpleNamespace(returncode=int(failed), stdout=diagnostic if failed else raw)
+
+        cases = [
+            ("archive", b"Invalid git revision", "git"),
+            ("ci", b"Install failed", "dependencies"),
+            ("test", b"Unable to resolve SDK", "verification"),
+            ("test", b"Failed: 1, Passed: 3", "application"),
+            ("test", b"UnauthorizedAccessException: Access is denied\nFailed: 1, Passed: 3", "permissions"),
+            (None, b"", None),
+        ]
+        for failure, diagnostic, category in cases:
+            with patch.dict(os.environ, TEST_PRIVATE="excluded"), patch.object(w, "head", return_value="head"), \
+                    patch.object(w.shutil, "which", return_value="npm"), \
+                    patch.object(w.stages, "check_private_storage") as storage, \
+                    patch.object(w.subprocess, "run", side_effect=run) as calls:
+                if failure:
+                    with self.assertRaisesRegex(w.stages.StageFailed, failure + " failed") as error:
+                        w.archive_units("head")
+                    self.assertEqual(error.exception.category, category)
+                else:
+                    units = w.archive_units("head")
+                    output = units["aggregated_output"]
+                    self.assertEqual(output.encode("utf8", "surrogateescape"), raw)
+                    preview = w.archive_preview(units)
+                    self.assertEqual(preview["lines"], ["12 passed \u2713"])
+                    expected = hashlib.sha256(raw).hexdigest()
+                    self.assertEqual(preview["outputDigest"], expected)
+                    for tier in ("guarded", "guided"):
+                        state = self.confirm(tier, tier)
+                        check = dict(id="AC1", command="npm test", result=preview["lines"][0])
+                        result = dict(report="", checks=[check])
+                        w.verify_checks(state, result, [], units)
+                        self.assertEqual(result["local"]["checks"][0]["outputDigest"], expected)
+                stages = ["archive", "ci", "test"]
+                self.assertEqual([call.args[0][1] for call in calls.call_args_list],
+                                 stages[:stages.index(failure)+1] if failure else stages)
+                self.assertFalse(Path(calls.call_args_list[0].args[0][-2]).parent.exists())
+                storage.assert_called_once()
+
+    def test_archive_storage_failure_stops_before_running_repository_commands(self):
+        with patch.object(w, "head", return_value="head"), patch.object(w.shutil, "which", return_value="npm"), \
+                patch.object(w.stages, "check_private_storage", side_effect=w.stages.StageFailed(
+                    "host storage denied", persistent=True)), patch.object(w.subprocess, "run") as execute:
+            with self.assertRaisesRegex(w.stages.StageFailed, "host storage denied") as failure:
+                w.archive_units("head")
+            self.assertTrue(failure.exception.persistent)
+            execute.assert_not_called()
+
+    def test_archive_client_and_build_outputs_must_be_mapped(self):
+        state = self.confirm("guarded", "guarded")
+        units = unit_result(state["head"], "passed units\n")
+        build = dict(unit_result(state["head"], "compiled\n"), command="npm run build")
+        client = dict(unit_result(state["head"], "passed client\n"), command="npm run test:client")
+        check = dict(id="AC1", command="npm test", result="passed units")
+        result = dict(report="", checks=[check])
+        with self.assertRaisesRegex(RuntimeError, "Missing mandatory local tier checks"):
+            w.verify_checks(state, result, [], units, (build, client))
+        result = dict(report="", checks=[check, dict(id="AC1", command=build["command"], result="compiled"),
+                                         dict(id="AC1", command=client["command"], result="passed client")])
+        w.verify_checks(state, result, [], units, (build, client))
+        self.assertEqual([item["archiveHead"] for item in result["local"]["checks"]], [state["head"]] * 3)
+
+    def test_archive_digest_distinguishes_invalid_bytes(self):
+        for byte in (b"\x97", b"\x98", b"\xef\xbf\xbd"):
+            raw = b"prefix " + byte + b"\r\nOK\r\n"
+            units = unit_result("head", raw.decode("utf8", "surrogateescape"))
+            self.assertEqual(w.archive_preview(units)["outputDigest"], hashlib.sha256(raw).hexdigest())
+
+    def test_concurrent_decisions_and_evidence(self):
+        barrier = Barrier(3)
+
+        def worker(pair):
+            key, tier = pair
+            barrier.wait(timeout=10)
+            state = self.confirm(key, tier)
+            commands = ["render", "click"] if tier == "ui-only" else ["npm test"]
+            result = dict(report="", checks=[dict(id="AC1", command=c, result=key) for c in commands])
+            events = [command_event(c, key) for c in commands]
+            self.assertEqual(state["approval"], state["version"])
+            self.assertEqual(w.selection(state), tier)
+            if tier == "ui-only":
+                self.assertRaises(RuntimeError, w.verify_checks, state, result, events[:1])
+            if tier == "ui-only":
+                w.verify_checks(state, result, events)
+            else:
+                w.verify_checks(state, result, [], unit_result(state["head"], key))
+            self.assertEqual(result["local"]["ticket"], key)
+            return state, result["local"]
+
+        pairs = list(zip(["EX-1", "EX-2", "EX-3"], w.policy.TIERS))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            records = list(pool.map(worker, pairs))
+        for state, local in records:
+            for other, evidence in records:
+                if state == other:
+                    continue
+                self.assertNotEqual(state["version"], other["version"])
+                self.assertRaises(RuntimeError, w.selection, dict(state, decision=other["decision"]))
+                candidate = dict(state, phase="delivery", local=evidence,
+                                 localDigest=w.digest(w.policy.canonical(evidence)))
+                with patch.object(w.policy, "safe_scope", return_value=True):
+                    self.assertRaisesRegex(RuntimeError, "Stale verification", w.reassess,
+                                           self.root / state["key"], candidate)
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        self.primary = Path(tmp.name).resolve() / "repo"
+        self.primary.mkdir()
+        os.chdir(self.primary)
+        w.git("init", "-b", "main")
+        w.git("config", "user.email", "test@example.invalid")
+        w.git("config", "user.name", "Test")
+        w.git("config", "commit.gpgsign", "false")
+        for name in ("project-plan", "project-implement"):
+            path = Path(".agents/skills") / name
+            path.mkdir(parents=True)
+            (path / "SKILL.md").write_text(name)
+        Path("workflow").mkdir()
+        Path("workflow/usage.md").write_text("## Verification tiers")
+        self.ui = False
+        self.label = Path("src/Reporting/Client/main.tsx")
+        self.label.parent.mkdir(parents=True)
+        self.label.write_text("<h1>Old</h1>")
+        w.git("add", ".")
+        w.git("commit", "-m", "base")
+        w.git("remote", "add", "origin", "https://github.com/test/example.git")
+        w.git("update-ref", "refs/remotes/origin/main", w.head())
+        self.folder = self.primary / ".git/ticket-runs/EX-1"
+        self.remote = self.primary.parent / "remote.git"
+        w.git("clone", "--bare", ".", str(self.remote))
+        w.git("remote", "set-url", "--push", "origin", "https://github.com/test/example.git")
+        w.git("remote", "set-url", "origin", str(self.remote))
+        self.folder.mkdir(parents=True)
+        self.issue = dict(
+            identifier="EX-1",
+            id="id",
+            title="Test",
+            description="scope",
+            url="link",
+            comments=dict(nodes=[]),
+            inverseRelations=dict(nodes=[]),
+            assignee=dict(id="a"),
+            state=dict(name="Ready for AI", type="unstarted"),
+            team=dict(states=dict(nodes=[dict(name="In Progress", type="started", id="i"), dict(name="Done", type="completed", id="d")])),
+        )
+        self.merged = False
+        self.armed = False
+        self.ci = "SUCCESS"
+        self.remote_head = None
+        self.pushed_head = None
+        self.pr_created = False
+        self.lose_push_reply = False
+        self.lose_create_reply = False
+        self.reject_create = False
+        self.denied = False
+        self.modes = []
+        self.failed_phase = ""
+        self.events = []
+        self.commands = []
+        original = w.run
+
+        def command(*args, **kw):
+            if args[:4] == ("git", "ls-remote", "--refs", "origin"):
+                return f"{self.pushed_head}\t{args[-1]}" if self.pushed_head else ""
+            if args[0] == "gh" or args[:2] == ("git", "push"):
+                self.commands.append(args)
+                if args[:2] == ("git", "push"):
+                    self.pushed_head = args[-1].split(":")[0]
+                    if self.lose_push_reply:
+                        raise TimeoutError("lost push reply")
+                if args[:3] == ("gh", "pr", "create"):
+                    if self.reject_create:
+                        raise TimeoutError("PR creation unavailable")
+                    self.title = args[args.index("--title")+1]
+                    self.pr_created = True
+                if args[:3] in (("gh", "pr", "edit"), ("gh", "pr", "create")):
+                    self.body = kw["data"]
+                if args[:3] == ("gh", "pr", "create") and self.lose_create_reply:
+                    raise TimeoutError("lost PR reply")
+                return "https://github.com/test/example/pull/1"
+            return original(*args, **kw)
+
+        def github(*args):
+            if args[:2] == ("repo", "view"):
+                return dict(defaultBranchRef=dict(name="main"))
+            if args[:2] == ("pr", "list"):
+                if self.pr_created and self.lose_create_reply and "feature/EX-1" in args:
+                    return [dict(number=1, headRefOid=self.pushed_head, isCrossRepository=False)]
+                return []
+            if args[:2] == ("pr", "view"):
+                base = self.state()["base"]
+                checks, _ = hosted_fixture(base, w.head())
+                return dict(
+                    id="PR_1", state="MERGED" if self.merged else "OPEN",
+                    url="pull/1", title=self.title, body=self.body,
+                    mergeCommit=dict(oid=getattr(self, "merge_oid", "merge")) if self.merged else None,
+                    headRefOid=self.remote_head or w.head(), headRefName="feature/EX-1",
+                    isCrossRepository=False,
+                    autoMergeRequest=dict(mergeMethod="MERGE") if self.armed else None,
+                    baseRefName="main", baseRefOid=base,
+                    statusCheckRollup=[dict(c, conclusion=self.ci) for c in checks],
+                )
+            if args[:2] == ("api", "graphql"):
+                self.commands.append(args)
+                if self.denied:
+                    raise RuntimeError("denied")
+                self.armed = True
+                return {}
+            if args[0] == "api":
+                _, responses = hosted_fixture(self.state()["base"], w.head())
+                if hasattr(self, "merge_oid"):
+                    responses["/commits/" + self.merge_oid] = dict(
+                        responses["/commits/merge"], sha=self.merge_oid)
+                path = args[1].removeprefix("repos/test/example")
+                if path in responses:
+                    return responses[path]
+                return dict(
+                    enforce_admins=dict(enabled=True),
+                    allow_auto_merge=True,
+                    allow_merge_commit=True,
+                    permissions=dict(push=True, admin=False),
+                    required_status_checks=dict(strict=True, contexts=["conventions", "Automated tests"]),
+                )
+            raise AssertionError(args)
+
+        def update(*args, **kw):
+            if kw["state"] == "i":
+                self.issue["state"] = dict(name="In Progress", type="started")
+            else:
+                self.assertTrue(self.merged)
+                self.issue["state"] = dict(name="Done", type="completed")
+            return dict(issueUpdate=dict(success=True))
+
+        real = w.subprocess.Popen
+
+        def model(args, **kw):
+            if args[0] != "fake":
+                return real(args, **kw)
+            self.assertIn("--ephemeral", args)
+            self.assertNotIn("LINEAR_API_KEY", kw["env"])
+            job = json.loads(kw["stdin"].read().decode().splitlines()[-1])
+            if job["phase"] != "planning":
+                self.assertNotIn("comments", job["ticket"])
+                self.assertEqual(job["ticket"]["state"]["name"], "In Progress")
+            self.modes.append(job["autoMerge"])
+            phase = job["phase"]
+            if phase == "verification":
+                self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+                if self.ui:
+                    self.assertNotIn("archiveUnits", job)
+                else:
+                    self.assertEqual(job["archiveUnits"]["head"], job["head"])
+                    self.assertIn("1 passed", job["archiveUnits"]["lines"])
+            self.events.append(phase)
+            path = self.label if self.ui else getattr(self, "target", Path("edit.txt"))
+            observations = ({"render": "New heading visible", "click": "Navigation works"}
+                            if self.ui else {"npm test": "1 passed"})
+            if job.get("reviewDraft"):
+                self.assertEqual(phase, "implementation")
+                self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+                self.assertEqual(set(job["reviewDraft"]), {"edit.txt"})
+            elif phase == "implementation":
+                path.write_text("<h1>New</h1>" if self.ui else getattr(self, "edit", "approved"))
+            msg = json.dumps(
+                dict(
+                    ok=phase != self.failed_phase, report="AC1 report " + phase + {
+                        "implementation": "\nCommit: test(workflow): add fixture (EX-1)",
+                        "verification": "\nChangelog: skip - fixture only",
+                        "planning": getattr(self, "plan_update", ""),
+                    }.get(phase, ""), paths=[path.as_posix()],
+                    impact="cosmetic" if self.ui else "local", reason="Local fixture",
+                    hosted=False, units=False, render="render" if self.ui else "",
+                    interaction="click" if self.ui else "",
+                    criteria=["AC1"], checks=[dict(id="AC1", command=c, result=line)
+                                             for c, line in observations.items()]
+                )
+            )
+            output = [
+                dict(type="thread.started", thread_id=str(len(self.events))),
+                dict(type="item.completed", item=dict(type="agent_message", text=msg)),
+                *[command_event(c, line + "\n") for c, line in observations.items() if self.ui],
+                dict(type="turn.completed"),
+            ]
+            class Process:
+                stdout = io.BytesIO("\n".join(map(json.dumps, output)).encode())
+                stderr = io.BytesIO(b"lin_api_examplecredential")
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    pass
+                def wait(self, timeout):
+                    return 0
+
+            return Process()
+
+        for obj, name, value in [
+            (w, "run", command),
+            (w, "gh", github),
+            (w, "ticket", lambda key: self.issue),
+            (w, "linear", update),
+            (w, "codex", lambda: "fake"),
+            (w, "preflight", lambda tree: None),
+            (w, "scan", lambda s: None),
+            (w.subprocess, "Popen", model),
+        ]:
+            p = patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_real_archive_command(self):
+        Path("package.json").write_text(json.dumps(dict(scripts=dict(test="node probe.js"))))
+        probe = Path("probe.js")
+        probe.write_text("""
+            const fs = require('fs')
+            if (process.env.TEST_PRIVATE || fs.existsSync('.git')) process.exit(1)
+            fs.writeFileSync('generated', 'ok')
+            console.log('archive success')
+        """)
+        w.git("add", "package.json", "probe.js")
+        w.git("commit", "-m", "archive fixture")
+        revision = w.head()
+        probe.write_text("process.exit(2)")
+        with patch.dict(os.environ, TEST_PRIVATE="excluded"):
+            units = w.archive_units(revision)
+        self.assertEqual(units["head"], revision)
+        self.assertIn("archive success", units["aggregated_output"].splitlines())
+        self.assertFalse(Path("generated").exists())
+        w.git("commit", "-am", "failing fixture")
+        self.assertRaisesRegex(RuntimeError, "Stale archive", w.archive_units, revision)
+        self.assertRaisesRegex(RuntimeError, "test failed", w.archive_units, w.head())
+
+    def invoke(self, action="/project-plan", value=None, auto=False, tier=None, retry_stage=None):
+        with patch.object(w, "archive_units", side_effect=unit_result) as runner:
+            self.dispatch(action, value, auto, tier, retry_stage)
+            self.archive_calls = runner.call_count
+            if self.ui:
+                runner.assert_not_called()
+
+    def dispatch(self, action, value, auto, tier, retry_stage=None):
+        scheduler.worker(
+            self.folder.parent,
+            SimpleNamespace(action=action, tier=tier, key="EX-1", value=value, auto_merge=auto, parallel=2,
+                            keys=["EX-1"], retry_stage=retry_stage),
+        )
+
+    def state(self):
+        return json.loads((self.folder / "state.json").read_text())
+
+    def approve(self):
+        self.invoke("approve", self.state()["version"], tier="guarded")
+
+    def test_gate(self):
+        with patch.object(w, "ticket", side_effect=OSError):
+            self.assertRaises(OSError, self.invoke)
+        self.issue["state"]["name"] = "Backlog"
+        self.assertRaises(RuntimeError, self.invoke)
+        self.issue["state"]["name"] = "Ready for AI"
+        self.issue["assignee"] = None
+        self.assertRaises(RuntimeError, self.invoke)
+        self.issue["assignee"] = dict(id="a")
+        self.issue["inverseRelations"]["nodes"] = [
+            dict(type="blocks", issue=dict(identifier="EX-2", state=dict(type="started")))
+        ]
+        self.invoke()
+        self.assertEqual(self.state()["waiting"], ["EX-2"])
+        self.assertFalse(self.events)
+
+    def test_explicit_decisions(self):
+        self.invoke()
+        version = self.state()["version"]
+        for tier in (None, "continue", "ui-only"):
+            self.assertRaises(RuntimeError, self.invoke, "approve", version, tier=tier)
+        self.assertEqual(self.events, ["planning"])
+        self.assertEqual(self.issue["state"]["name"], "Ready for AI")
+        self.invoke("approve", version, tier="guided")
+        state = self.state()
+        self.assertEqual(state["decision"]["tier"], "guided")
+        self.assertEqual(state["approval"], version)
+        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
+        self.assertRaises(RuntimeError, self.invoke, "approve", version, tier="guarded")
+        self.invoke("resume")
+        self.assertEqual(self.state()["decision"], state["decision"])
+
+    def test_cli_accepts_one_versioned_tier_decision(self):
+        with patch.object(w.sys, "argv", ["run.py", "approve", "EX-1", "version", "guided"]), \
+                patch.object(w, "launcher_preflight", return_value="published"), \
+                patch.object(scheduler, "schedule") as schedule:
+            w.main()
+        args, = schedule.call_args.args
+        self.assertEqual((args.action, args.keys, args.value, args.tier),
+                         ("approve", ["EX-1"], "version", "guided"))
+
+    def test_cli_checks_launcher_before_dispatch(self):
+        with patch.object(w.sys, "argv", ["run.py", "/project-plan", "EX-1"]), \
+                patch.object(w, "launcher_preflight", side_effect=RuntimeError("stale launcher")), \
+                patch.object(scheduler, "schedule") as schedule:
+            self.assertRaisesRegex(RuntimeError, "stale launcher", w.main)
+            schedule.assert_not_called()
+        self.assertFalse((self.folder / "state.json").exists())
+
+    def test_launcher_rejects_changed_workflow_with_unrelated_edits_allowed(self):
+        base = w.head()
+        Path("notes.local").touch()
+        w.require_published_launcher(base)
+        with Path("workflow/usage.md").open("a", encoding="utf8") as usage:
+            usage.write("\nNew workflow guidance\n")
+        self.assertRaisesRegex(RuntimeError, "Launcher files differ", w.require_published_launcher, base)
+        w.git("add", "workflow/usage.md")
+        w.git("commit", "-m", "Update workflow guidance")
+        self.assertRaisesRegex(RuntimeError, "Launcher files differ", w.require_published_launcher, base)
+
+    def test_legacy_revision_finalizes_cached_planning_without_new_session(self):
+        self.invoke()
+        state = self.state()
+        brief_path = self.folder / "brief.md"
+        brief = brief_path.read_text(encoding="utf8")
+        result = state["stages"]["planning-review"]["result"]
+        del state["plan"], state["recommendation"]
+        state["version"] = w.approved_version(state, brief, state["criteria"])
+        legacy_version = state["version"]
+        state.update(phase="planning", feedback="Recover published verification plan",
+                     revisionFrom=dict(phase="review", inputs=state["inputs"], brief=brief))
+        with patch.object(w, "agent_environment", return_value="legacy-environment"):
+            inputs = w.stage_input(state, w.agent_environment(), state["feedback"],
+                                   producer=w.PRIOR_PLANNING_PRODUCERS[1])
+            stage = state["stages"]["planning-review"]
+            stage["input"] = w.stages.checksum(inputs)
+            w.save(self.folder, state)
+            with patch.object(w, "session", side_effect=AssertionError("planning was already completed")):
+                self.invoke("resume")
+        resumed = self.state()
+        self.assertEqual(resumed["phase"], "review")
+        self.assertEqual(resumed["plan"], w.planning_result(result))
+        self.assertEqual(resumed["stages"]["planning-review"], stage)
+        self.assertEqual(brief_path.read_text(encoding="utf8"), brief)
+        self.assertNotEqual(resumed["version"], legacy_version)
+        self.assertIsNone(resumed["approval"])
+
+    def test_planning_result_rejects_incompatible_saved_schema(self):
+        self.assertRaisesRegex(RuntimeError, "Incompatible planning-review", w.planning_result,
+                               dict(ok=True, report="A", criteria=["A"], paths=[]))
+
+    def test_interrupted_revision_reuses_result_without_replacing_approval_early(self):
+        self.invoke()
+        self.failed_phase = "verification"
+        self.assertRaises(RuntimeError, self.approve)
+        original = self.state()
+        self.plan_update = " with new evidence"
+        original_save = w.save
+
+        def interrupt(folder, state):
+            if state["phase"] == "review":
+                raise OSError("interrupted checkpoint update")
+            original_save(folder, state)
+
+        with patch.object(w, "save", side_effect=interrupt):
+            self.assertRaisesRegex(OSError, "interrupted checkpoint", self.invoke,
+                                   "revise", "Review the new evidence")
+        self.assertEqual(self.state()["approval"], original["approval"])
+        self.invoke("resume")
+        self.assertNotEqual(self.state()["version"], original["version"])
+        self.assertIsNone(self.state()["approval"])
+        self.assertEqual(self.events.count("planning"), 2)
+
+    def test_unchanged_blocker_and_revision_reuse_checkpoint(self):
+        self.invoke()
+        self.failed_phase = "verification"
+        self.assertRaises(RuntimeError, self.approve)
+        original = self.state()
+        self.invoke()
+        self.invoke("revise", original["blocked"])
+        self.assertRaises(RuntimeError, self.invoke, "resume")
+        self.assertEqual(self.events, ["planning", "implementation", "verification"])
+        self.invoke("revise", "Check whether the reported evidence changes acceptance")
+        self.invoke("revise", "Check whether the reported evidence changes acceptance")
+        current = self.state()
+        for field in ("phase", "version", "approval", "decision", "head", "implementation"):
+            self.assertEqual(current[field], original[field])
+        self.assertEqual(self.events, ["planning", "implementation", "verification", "planning"])
+
+    def test_material_revision_preserves_tier_and_archive(self):
+        self.invoke()
+        self.failed_phase = "verification"
+        self.assertRaises(RuntimeError, self.approve)
+        before = self.state()
+        self.plan_update = " with a changed acceptance criterion"
+        self.invoke("revise", "Change the acceptance criterion")
+        review = self.state()
+        self.assertNotEqual(before["version"], review["version"])
+        self.assertIsNone(review["approval"])
+        self.assertEqual(review["head"], before["head"])
+        self.failed_phase = ""
+        self.invoke("approve", review["version"])
+        after = self.state()
+        self.assertEqual(after["decision"]["confirmedAt"], before["decision"]["confirmedAt"])
+        self.assertEqual(after["stages"]["archive-units"], before["stages"]["archive-units"])
+        self.assertEqual(self.archive_calls, 0)
+        self.assertEqual(self.events.count("implementation"), 1)
+
+    def test_confirmed_application_failure_repairs_and_resumes(self):
+        self.target = Path("src/Reporting/fixture.cs")
+        self.invoke()
+
+        def archive(revision):
+            if self.edit == "initial":
+                self.edit = "corrected"
+                raise w.stages.StageFailed("Failed: 1, Passed: 3", category="application")
+            return unit_result(revision)
+
+        self.edit = "initial"
+        with patch.object(w, "archive_units", side_effect=archive) as run_archive:
+            self.dispatch("approve", self.state()["version"], False, "guarded")
+        state = self.state()
+        self.assertEqual(state["archiveRepairs"], [state["approval"]])
+        self.assertEqual(state["phase"], "publish")
+        self.assertEqual(run_archive.call_count, 2)
+        self.assertEqual(self.events, ["planning", "implementation", "implementation", "verification", "delivery"])
+
+    def test_external_failure_preserves_checkpoint_and_never_reworks(self):
+        self.target = Path("src/Reporting/fixture.cs")
+        self.invoke()
+        error = w.stages.StageFailed("npm ci cannot access its cache", persistent=True, category="permissions")
+        with patch.object(w, "archive_units", side_effect=error) as archive:
+            self.assertRaisesRegex(RuntimeError, "cannot access its cache", self.dispatch,
+                                   "approve", self.state()["version"], False, "guarded")
+            self.assertRaisesRegex(RuntimeError, r"archive-units \(permissions\).*resume EX-1", self.dispatch,
+                                   "resume", None, False, None)
+        archive.assert_called_once()
+        self.assertEqual(self.events, ["planning", "implementation"])
+        self.assertEqual(self.state()["phase"], "verification")
+        self.assertNotIn("archiveRepairs", self.state())
+
+    def test_changed_selection_and_policy(self):
+        self.invoke()
+        version = self.state()["version"]
+        with patch.object(w.policy, "VERSION", "changed"):
+            self.assertRaises(RuntimeError, self.invoke, "approve", version, tier="guided")
+        self.invoke("approve", version, tier="guided")
+        state = self.state()
+        state["decision"]["ticket"] = "EX-2"
+        self.assertRaises(RuntimeError, w.selection, state)
+
+    def test_ui_lifecycle(self):
+        self.ui = True
+        self.invoke()
+        version = self.state()["version"]
+        self.invoke("approve", version, tier="ui-only")
+        state = self.state()
+        self.assertEqual(state["approval"], version)
+        self.assertEqual(state["local"]["tier"], "ui-only")
+        self.assertEqual(state["local"]["head"], state["head"])
+        self.assertEqual([c["command"] for c in state["local"]["checks"]], ["render", "click"])
+        self.assertIn("Local npm test skipped", self.body)
+        self.assertIn("Hosted npm test pending", self.body)
+        with patch.dict(w.policy.SIGNERS, reviewer="public fixture"):
+            self.invoke("prepare", "reviewer")
+            statement = json.loads((self.folder / "statement.json").read_bytes())
+            self.assertEqual(statement["omitted"], ["hosted npm test", "local npm test"])
+
+    def test_authorized_refresh(self):
+        self.invoke()
+        version = self.state()["version"]
+        self.invoke("approve", version, tier="guided")
+        self.assertRaises(RuntimeError, self.invoke, "prepare", "reviewer")
+        with patch.dict(w.policy.SIGNERS, reviewer="public fixture"):
+            self.invoke("prepare", "reviewer")
+            statement = json.loads((self.folder / "statement.json").read_bytes())
+            self.assertEqual(statement["head"], self.state()["head"])
+            self.assertEqual(statement["omitted"], ["hosted npm test"])
+            (self.folder / "statement.json.sig").write_text("simulated")
+            with patch.object(w.policy, "verify_signature", return_value=False):
+                self.assertRaises(ValueError, self.invoke, "authorize", "reviewer")
+                self.assertNotIn(w.policy.MARKER, self.body)
+            with patch.object(w.policy, "verify_signature", return_value=True):
+                self.invoke("authorize", "reviewer")
+                self.assertIn(w.policy.MARKER, self.body)
+                self.invoke("resume")
+                self.assertEqual(self.state()["prEvidence"], w.digest(self.body))
+                self.body += "external edit"
+                self.assertRaisesRegex(RuntimeError, "PR evidence", self.invoke, "resume")
+
+    def test_guided_drift(self):
+        self.invoke()
+        version = self.state()["version"]
+        self.invoke("approve", version, tier="guided")
+        tree = self.state()["worktree"]
+        Path(tree, "behavior.py").write_text("print(1)")
+        w.git("-C", tree, "add", "behavior.py")
+        w.git("-C", tree, "commit", "-m", "feat(app): expand scope (EX-1)")
+        self.assertRaisesRegex(RuntimeError, "Scope changed", self.invoke, "resume")
+        self.assertNotIn("decision", self.state())
+        self.assertTrue(Path(tree, "behavior.py").exists())
+
+    def test_review(self):
+        self.invoke()
+        old = self.state()["version"]
+        self.invoke("resume")
+        self.plan_update = " with a changed criterion"
+        self.invoke("revise", "clarify the criterion")
+        self.assertRaises(RuntimeError, self.invoke, "approve", old, tier="guarded")
+        (self.folder / "brief.md").write_text("different")
+        self.assertRaises(RuntimeError, self.approve)
+        self.invoke("reject")
+        self.assertRaises(RuntimeError, self.invoke, "resume")
+        self.assertEqual(self.events, ["planning", "planning"])
+
+    def test_changed_pr_evidence(self):
+        self.invoke()
+        self.approve()
+        self.body = "missing"
+        with self.assertRaisesRegex(RuntimeError, "PR evidence"):
+            self.invoke("resume")
+
+    def test_changelog(self):
+        base = w.head()
+        Path("CHANGELOG.md").write_text("## [Unreleased]\n\n### Added\n- Validation\n")
+        w.git("add", "CHANGELOG.md")
+        w.git("commit", "-m", "docs: record validation")
+        w.changelog(base, w.head(), "Changelog: updated")
+        for report in ("", "Changelog: skip - internal"):
+            self.assertRaises(RuntimeError, w.changelog, base, w.head(), report)
+        self.assertRaises(RuntimeError, w.changelog, base, base, "Changelog: updated")
+
+    def test_manual(self):
+        self.invoke()
+        self.issue["assignee"] = None
+        self.assertRaises(RuntimeError, self.approve)
+        self.issue["assignee"] = dict(id="a")
+        self.approve()
+        self.assertEqual(
+            self.events, ["planning", "implementation", "verification", "delivery"]
+        )
+        self.assertEqual(
+            [x["ids"] for x in self.state()["sessions"]],
+            [[str(n)] for n in range(1, 5)],
+        )
+        self.assertEqual(len(self.commands), 2)
+        self.assertEqual(self.state()["prStatus"], "OPEN")
+        self.merged = True
+        # Simulate a merge after main advanced without another head push.
+        state = self.state()
+        _, responses = hosted_fixture(state["base"], state["head"])
+        responses["/commits/merge"]["parents"][0]["sha"] = "new"
+        with patch.object(w, "api", side_effect=lambda s, path: responses[path]):
+            self.assertRaisesRegex(RuntimeError, "revision evidence", self.invoke, "resume")
+        self.assertEqual(self.issue["state"]["name"], "In Progress")
+        self.assertNotIn("mergeSHA", self.state())
+        self.invoke("resume")
+        self.assertEqual(self.state()["mergeSHA"], "merge")
+        self.assertEqual(self.state()["status"], "Done")
+
+    def test_external_done_resume_requires_verified_merge_on_main(self):
+        self.invoke()
+        self.approve()
+        self.issue["state"] = dict(name="Done", type="completed")
+        self.assertRaisesRegex(RuntimeError, "Expected merged", self.invoke, "resume")
+        self.merged = True
+        self.merge_oid = self.state()["head"]
+        self.remote_head = w.head()
+        self.assertRaisesRegex(RuntimeError, "PR head", self.invoke, "resume")
+        self.remote_head = None
+        self.assertRaisesRegex(RuntimeError, "merge-base", self.invoke, "resume")
+        self.assertEqual(self.state()["phase"], "publish")
+        w.git("--git-dir", str(self.remote), "fetch", str(self.primary),
+              "feature/EX-1:main")
+        with patch.object(w, "linear", side_effect=AssertionError), \
+                patch.object(w, "recover_external37", side_effect=AssertionError):
+            self.ci = "FAILURE"
+            self.assertRaisesRegex(RuntimeError, "CI failed", self.invoke, "resume")
+            self.assertEqual(self.state()["phase"], "publish")
+            self.ci = "SUCCESS"
+            self.invoke("resume")
+        self.assertEqual(self.state()["phase"], "done")
+        self.assertEqual(self.state()["mergeSHA"], self.merge_oid)
+
+    def test_repeat_plan_refreshes_queued_dependency(self):
+        self.invoke()
+        self.approve()
+        dependency = dict(identifier="EX-1", state=dict(type="started"))
+        other = dict(identifier="EX-3", state=dict(type="started"))
+        child = dict(self.issue, identifier="EX-2", state=dict(self.issue["state"]),
+                     inverseRelations=dict(nodes=[dict(type="blocks", issue=d)
+                                                  for d in (dependency, other)]))
+        child["state"] = dict(name="Ready for AI", type="unstarted")
+        job = SimpleNamespace(action="/project-plan", key="EX-2", auto_merge=False, parallel=2)
+        root = self.folder.parent
+        with patch.object(w, "ticket", lambda key: child if key == "EX-2" else self.issue), \
+                patch.object(w, "linear", side_effect=AssertionError):
+            scheduler.worker(root, job)
+            self.assertEqual(scheduler.read(root / job.key)["waiting"], ["EX-1", "EX-3"])
+            self.issue["state"] = dependency["state"] = dict(name="Done", type="completed")
+            self.merged = True
+            self.merge_oid = self.state()["head"]
+            w.git("--git-dir", str(self.remote), "fetch", str(self.primary),
+                  "feature/EX-1:main")
+            self.ci = "FAILURE"
+            self.assertRaisesRegex(RuntimeError, "CI failed", scheduler.worker, root, job)
+            self.assertEqual(self.state()["phase"], "publish")
+            self.assertEqual(scheduler.read(root / job.key)["waiting"], ["EX-1", "EX-3"])
+            self.ci = "SUCCESS"
+            for _ in range(2):
+                scheduler.worker(root, job)
+                queued = scheduler.read(root / job.key)
+                self.assertEqual(queued["waiting"], ["EX-3"])
+                self.assertEqual(queued["merges"], [self.merge_oid])
+                self.assertFalse(queued["auto"])
+                self.assertNotIn("worktree", queued)
+            other["state"] = dict(name="Done", type="completed")
+            with patch.object(w, "gh", return_value=[
+                    dict(isCrossRepository=False, mergeCommit=dict(oid=self.merge_oid))]):
+                scheduler.worker(root, job)
+        self.assertEqual(self.state()["phase"], "done")
+        self.assertEqual(scheduler.read(root / job.key)["base"], self.merge_oid)
+        self.assertEqual(scheduler.read(root / job.key)["phase"], "review")
+
+    def test_auto(self):
+        self.invoke(auto=True)
+        self.approve()
+        self.assertEqual(len(self.commands), 2)
+        (self.folder.parent / "approved-ci.json").write_text(
+            '{"test/example":{"main":["conventions","Automated tests"]}}'
+        )
+        self.invoke("resume")
+        args = self.commands[-1]
+        self.assertEqual(args[:2], ("api", "graphql"))
+        self.assertIn("enablePullRequestAutoMerge", args[3])
+        self.assertIn("expectedHeadOid:$oid", args[3])
+        self.assertIn("mergeMethod:MERGE", args[3])
+        self.assertEqual(args[-1], "oid=" + self.state()["head"])
+        self.assertTrue(self.state()["armed"])
+        self.assertEqual(self.modes, [True] * 4)
+        self.invoke("resume")
+        self.assertEqual(len(self.commands), 3)
+        self.ci = "FAILURE"
+        self.assertRaises(RuntimeError, self.invoke, "resume")
+        self.assertEqual(self.state()["ci"], {"conventions": "FAILURE", "Automated tests": "FAILURE"})
+        self.assertEqual(self.state()["status"], "In Progress")
+
+        self.armed = False
+        self.ci = "SUCCESS"
+        self.invoke("resume")
+        self.assertEqual(len(self.commands), 3)
+        self.assertIn("disabled", self.state()["mergeBlocker"])
+
+    def test_manual_cannot_upgrade(self):
+        self.invoke()
+        self.assertRaises(RuntimeError, self.invoke, "resume", auto=True)
+        self.approve()
+        self.assertEqual(self.modes, [False] * 4)
+        self.assertEqual(len(self.commands), 2)
+
+    def test_denied_and_changed_head(self):
+        self.invoke(auto=True)
+        self.invoke("revise", "clarify")
+        (self.folder.parent / "approved-ci.json").write_text(
+            '{"test/example":{"main":["conventions","Automated tests"]}}'
+        )
+        self.denied = True
+        self.approve()
+        self.assertIn("denied", self.state()["mergeBlocker"])
+        self.assertEqual(self.state()["prStatus"], "OPEN")
+        self.assertFalse(self.state()["armed"])
+        self.remote_head = "different"
+        self.assertRaises(RuntimeError, self.invoke, "resume")
+        self.assertEqual(len(self.commands), 3)
+        self.assertEqual(self.state()["status"], "In Progress")
+
+    def test_clean_rework_after_revised_approval(self):
+        self.invoke()
+        self.failed_phase = "verification"
+        self.assertRaises(RuntimeError, self.approve)
+        old = self.state()
+        self.plan_update = " with a changed criterion"
+        self.invoke("revise", "clarify the new criterion")
+        self.assertRaises(RuntimeError, self.invoke, "approve", self.state()["version"])
+        current = self.state()
+        self.assertNotEqual(current["version"], old["version"])
+        self.assertRaises(RuntimeError, self.invoke, "rework", old["version"])
+        self.failed_phase = ""
+        self.edit = "revised"
+        self.invoke("rework", current["version"])
+        self.assertEqual(self.events[-3:], ["implementation", "verification", "delivery"])
+        self.assertEqual(self.state()["verified"], self.state()["head"])
+
+    def test_rework_review_and_reverification(self):
+        self.invoke()
+        self.failed_phase = "verification"
+        self.assertRaises(RuntimeError, self.approve)
+        old = self.state()
+        tree = Path(old["worktree"])
+        edit = tree / "edit.txt"
+        edit.write_text("correction")
+        self.assertRaisesRegex(RuntimeError, "outstanding", self.invoke, "resume")
+        self.assertRaisesRegex(RuntimeError, "version", self.invoke, "rework", "wrong")
+        extra = tree / "extra"
+        extra.write_text("unrelated")
+        self.assertRaisesRegex(RuntimeError, "untracked", self.invoke, "rework", old["version"])
+        extra.unlink()
+        self.failed_phase = ""
+        self.invoke("rework", old["version"])
+        new = self.state()
+        self.assertNotEqual(new["head"], old["head"])
+        self.assertEqual(new["verified"], new["head"])
+        self.assertEqual(new["reworkHistory"][0]["head"], old["head"])
+        self.assertEqual(new["approvedDecision"], old["approvedDecision"])
+        self.assertEqual(edit.read_text(), "correction")
+        self.assertEqual(self.events[-3:], ["implementation", "verification", "delivery"])
+        self.assertRaisesRegex(RuntimeError, "unpublished", self.invoke, "rework", old["version"])
+
+    def test_rework_rejects_changed_draft_and_scope(self):
+        self.invoke()
+        self.failed_phase = "verification"
+        self.assertRaises(RuntimeError, self.approve)
+        old = self.state()
+        tree = Path(old["worktree"])
+        edit = tree / "edit.txt"
+        edit.write_text("correction")
+        with patch.object(w, "session", side_effect=lambda *a, **kw: edit.write_text("changed")):
+            self.assertRaisesRegex(RuntimeError, "Draft changed", self.invoke, "rework", old["version"])
+        self.assertEqual(self.state()["head"], old["head"])
+        self.assertEqual(w.git("-C", str(tree), "diff", "--cached", "--name-only"), "")
+        (tree / self.label).write_text("unapproved")
+        self.assertRaisesRegex(RuntimeError, "approved tracked", self.invoke, "rework", old["version"])
+
+    def test_legacy_approval_display_and_tier_integrity(self):
+        self.invoke()
+        s = self.state()
+        s.pop("plan")
+        s.pop("recommendation")
+        brief = (self.folder / "brief.md").read_text(encoding="utf8")
+        token = w.digest(json.dumps([s["key"], s["auto"], s["revision"], brief, s["criteria"]]))
+        s.update(approval=token, version=token, phase="publish")
+        w.save(self.folder, s)
+        self.invoke()
+        self.assertEqual(self.state(), s)
+        self.assertEqual(self.events, ["planning"])
+        s["decision"] = {}
+        w.save(self.folder, s)
+        self.assertRaisesRegex(RuntimeError, "Incomplete", self.invoke)
+
+    def test_recover_exact_blocked_draft(self):
+        self.invoke()
+        self.failed_phase = "implementation"
+        self.assertRaises(RuntimeError, self.approve)
+        state = self.state()
+        path = Path(state["worktree"], "edit.txt")
+        path.write_text("external edit")
+        with self.assertRaisesRegex(RuntimeError, "Draft changed"):
+            self.invoke("resume")
+        path.write_text("approved")
+        self.failed_phase = ""
+        self.invoke("resume")
+        self.assertEqual(self.state()["approval"], state["approval"])
+        self.assertEqual(self.state()["prStatus"], "OPEN")
+        self.assertEqual(self.events.count("implementation"), 2)
+
+    def test_explicit_rework_repairs_a_sealed_draft_under_the_same_approval(self):
+        self.invoke()
+        self.failed_phase = "implementation"
+        self.assertRaises(RuntimeError, self.approve)
+        old = self.state()
+        self.failed_phase = ""
+        self.edit = "corrected approved draft"
+        self.invoke("rework", old["approval"])
+        state = self.state()
+        self.assertEqual(state["approval"], old["approval"])
+        self.assertEqual(w.git("-C", state["worktree"], "show", "HEAD:edit.txt"), self.edit)
+        self.assertEqual(state["prStatus"], "OPEN")
+
+    def test_repeat_plan_and_exact_approval_retry_after_block(self):
+        self.invoke()
+        self.invoke()
+        self.failed_phase = "implementation"
+        self.assertRaises(RuntimeError, self.approve)
+        s = self.state()
+        token = s["approval"]
+        brief = self.folder / "brief.md"
+        original = brief.read_text()
+        brief.write_text("stale copy")
+        w.save(self.folder, dict(s, version="outdated", criteria=["wrong"]))
+        self.invoke()
+        self.assertEqual(self.events, ["planning", "implementation"])
+        self.assertEqual(self.state(), s)
+        self.assertEqual(brief.read_text(), original)
+        self.assertEqual(next(self.folder.glob("displaced-*.md")).read_text(), "stale copy")
+        self.assertRaises(RuntimeError, self.invoke, "approve", "0" * 64)
+        self.failed_phase = ""
+        self.invoke("approve", token)
+        self.assertEqual(self.state()["approvedAt"], s["approvedAt"])
+        self.assertEqual(self.state()["phase"], "publish")
+        self.invoke()
+        self.assertEqual(self.events, ["planning", "implementation", "implementation",
+                                       "verification", "delivery"])
+
+    def test_recover_old_plan_only_with_matching_human_approval(self):
+        self.invoke()
+        self.failed_phase = "verification"
+        self.assertRaises(RuntimeError, self.approve)
+        s = self.state()
+        (self.folder / ("approved-" + s["approval"] + ".json")).unlink()
+        (self.folder / "brief.md").unlink()
+        w.save(self.folder, dict(s, approval="f" * 64))
+        self.assertRaisesRegex(RuntimeError, "exact approved", self.invoke, "resume")
+        self.assertFalse((self.folder / "brief.md").exists())
+        w.save(self.folder, s)
+        self.failed_phase = ""
+        self.invoke("resume", retry_stage="verification-review")
+        self.assertEqual(self.events, ["planning", "implementation", "verification",
+                                       "verification", "delivery"])
+
+    def test_resume_after_commit_before_checkpoint(self):
+        self.invoke()
+        commit = w.ticket_commit
+
+        def interrupt(subject):
+            commit(subject)
+            raise RuntimeError("interrupted after commit")
+
+        with patch.object(w, "ticket_commit", interrupt):
+            self.assertRaisesRegex(RuntimeError, "interrupted after commit", self.approve)
+        self.invoke("resume")
+        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
+        self.assertEqual(self.state()["phase"], "publish")
+        self.assertEqual(self.state()["stages"]["commit"]["status"], "completed")
+
+    def test_retry_metadata_gate_checks_original_draft(self):
+        self.invoke()
+        with patch.object(w.conventions, "validate", side_effect=RuntimeError("gate")):
+            self.assertRaisesRegex(RuntimeError, "gate", self.approve)
+        s = self.state()
+        self.assertIn("pendingDraft", s)
+        path = Path(s["worktree"], "edit.txt")
+        path.write_text("someone else's change")
+        self.assertRaisesRegex(RuntimeError, "Draft changed", self.invoke, "resume")
+        path.write_text("approved")
+        self.invoke("resume", retry_stage="commit-metadata")
+        self.assertNotIn("pendingDraft", self.state())
+        self.assertEqual(self.state()["phase"], "publish")
+        self.assertEqual(self.events.count("planning"), 1)
+        self.assertEqual(self.events.count("implementation"), 1)
+
+    def test_retry_failed_commit_only_with_unchanged_index(self):
+        self.invoke()
+        with patch.object(w, "ticket_commit", side_effect=RuntimeError("missing identity")):
+            self.assertRaisesRegex(RuntimeError, "missing identity", self.approve)
+        state = self.state()
+        tree = state["worktree"]
+        self.assertEqual(w.git("-C", tree, "write-tree"), state["pendingTree"])
+        path = Path(tree, "edit.txt")
+        path.write_text("unreviewed")
+        w.git("-C", tree, "add", "edit.txt")
+        self.assertRaisesRegex(RuntimeError, "Staged tree changed", self.invoke, "resume")
+        path.write_text("approved")
+        w.git("-C", tree, "add", "edit.txt")
+        self.invoke("resume", retry_stage="commit")
+        self.assertEqual(self.events.count("implementation"), 1)
+        self.assertEqual(self.state()["prStatus"], "OPEN")
+        self.assertNotIn("pendingTree", self.state())
+
+    def test_failure_and_resume(self):
+        self.invoke()
+        self.failed_phase = "verification"
+        self.assertRaises(RuntimeError, self.approve)
+        self.failed_phase = ""
+        self.assertRaisesRegex(RuntimeError, "--retry-stage verification-review", self.invoke, "resume")
+        with patch.object(w, "scan", side_effect=RuntimeError):
+            self.assertRaises(RuntimeError, self.invoke, "resume", retry_stage="verification-review")
+        self.assertFalse(self.commands)
+        reviews = self.events.count("verification")
+        with patch.object(w, "publish", side_effect=RuntimeError):
+            self.assertRaises(RuntimeError, self.invoke, "resume", retry_stage="verification-scan")
+        self.assertEqual(self.events.count("verification"), reviews)
+        w.git("-C", self.state()["worktree"], "commit", "--allow-empty", "-m", "changed")
+        self.assertRaises((RuntimeError, ValueError), self.invoke, "resume")
+        self.assertFalse(self.commands)
+        self.assertEqual(self.events.count("implementation"), 1)
+
+        self.assertNotIn("verified", self.state())
+        self.assertEqual(self.state()["phase"], "verification")
+
+    def test_publication_reconciles_lost_push_and_pr_responses_without_repeating_stages(self):
+        self.invoke()
+        self.lose_push_reply = True
+        self.lose_create_reply = True
+        with patch.object(w, "scan", return_value=None) as scan:
+            self.assertRaisesRegex(TimeoutError, "lost push reply", self.approve)
+            self.assertRaisesRegex(TimeoutError, "lost PR reply", self.invoke, "resume")
+            self.invoke("resume")
+            self.assertEqual(scan.call_count, 2)  # Verification and publication each ran once.
+        self.assertEqual(self.archive_calls, 0)
+        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
+        self.assertEqual(sum(args[:2] == ("git", "push") for args in self.commands), 1)
+        self.assertEqual(sum(args[:3] == ("gh", "pr", "create") for args in self.commands), 1)
+        state = self.state()
+        self.assertEqual(state["prStatus"], "OPEN")
+        self.assertEqual(state["stages"]["branch-push"]["status"], "completed")
+        self.assertEqual(state["stages"]["pr-create"]["status"], "completed")
+
+    def test_retry_pr_creation_skips_the_completed_push_and_verification(self):
+        self.invoke()
+        self.reject_create = True
+        self.assertRaisesRegex(TimeoutError, "PR creation unavailable", self.approve)
+        self.reject_create = False
+        self.assertRaisesRegex(RuntimeError, "--retry-stage pr-create", self.invoke, "resume")
+        self.invoke("resume", retry_stage="pr-create")
+        self.assertEqual(self.archive_calls, 0)
+        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
+        self.assertEqual(sum(args[:2] == ("git", "push") for args in self.commands), 1)
+        self.assertEqual(sum(args[:3] == ("gh", "pr", "create") for args in self.commands), 2)
+
+    def test_transition_recovery(self):
+        self.invoke()
+        self.assertEqual(self.issue["state"]["name"], "Ready for AI")
+        def lost_response(*args, **kwargs):
+            self.issue["state"] = dict(name="In Progress", type="started")
+            raise TimeoutError
+        with patch.object(w, "linear", lost_response):
+            self.assertRaises(TimeoutError, self.approve)
+        self.assertEqual(self.events, ["planning"])
+        with patch.object(w, "linear", side_effect=AssertionError):
+            self.invoke("resume")
+        self.assertEqual(len(self.state()["transitions"]), 1)
+        self.issue["state"]["name"] = "Ready for AI"
+        self.assertRaises(RuntimeError, self.invoke, "resume")
+        for record in self.state()["sessions"]:
+            log = self.folder / "agent-logs" / record["log"]
+            self.assertIn("[REDACTED]", log.with_suffix(".log").read_text())
+            self.assertIn("thread.started", log.with_suffix(".jsonl").read_text())
+
+    def test_evidence(self):
+        self.invoke()
+        self.approve()
+        result = dict(report="passed", checks=[dict(id="A", command="npm test", result="ok")])
+        event = dict(type="item.completed", item=dict(type="command_execution",
+                     command="npm test", status="completed", exit_code=1, aggregated_output="ok"))
+        for ids, events in [(["A"], []), (["A"], [event]), (["A","B"], [event])]:
+            self.assertRaises(RuntimeError, w.verify_checks, dict(self.state(), criteria=ids), result, events)
+        event["item"].update(command="echo 'npm test'", exit_code=0)
+        self.assertRaises(RuntimeError, w.verify_checks, dict(self.state(), criteria=["A"]), result, [event])
+        event["item"].update(command="echo /bin/bash -c 'npm test'")
+        self.assertRaises(RuntimeError, w.verify_checks, dict(self.state(), criteria=["A"]), result, [event])
+        event["item"].update(command="/bin/bash -lc 'npm test'")
+        self.assertRaises(RuntimeError, w.verify_checks, dict(self.state(), criteria=["A"]), result, [event])
+        event["item"].update(command="/bin/bash -lc 'inspect'")
+        result["checks"].append(dict(id="A", command="inspect", result="ok"))
+        w.verify_checks(dict(self.state(), criteria=["A"]), result, [event],
+                        unit_result(self.state()["head"], "ok"))
+
+        shell = r'"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command '
+        units = unit_result(self.state()["head"], "ok")
+        state = dict(self.state(), criteria=["A"])
+        event["item"]["command"] = shell + "'inspect'"
+        w.verify_checks(state, result, [event], units)
+        for cmd in (shell[1:] + "'inspect'", shell + "'inspect; other'", "echo " + shell + "'inspect'"):
+            event["item"]["command"] = cmd
+            self.assertRaises(RuntimeError, w.verify_checks, state, result, [event], units)
+
+        inspection = "git grep -n -E 'AC0[1-9]|AC10' -- specs/acceptance-criteria.md"
+        result["checks"][1]["command"] = inspection
+        escaped_shell = shell.replace("\\", "\\\\")
+        event["item"]["command"] = escaped_shell + f'"{inspection}"'
+        w.verify_checks(state, result, [event], units)
+        for cmd in (escaped_shell + f'"{inspection}; other"',
+                    "echo " + event["item"]["command"]):
+            event["item"]["command"] = cmd
+            self.assertRaises(RuntimeError, w.verify_checks, state, result, [event], units)
+
+    def test_duplicate(self):
+        (self.folder / "running").mkdir()
+        with patch.object(w.sys, "argv", ["run.py", "/project-plan", "EX-1"]), \
+                patch.object(w, "launcher_preflight", side_effect=w.head):
+            self.assertRaises(FileExistsError, w.main)
+        self.assertFalse(self.events)
+
+    def test_parallel_queue(self):
+        # Spawn real workers with local adapters installed on every process import.
+        script = self.primary.parent / "simulate.py"
+        script.write_text("""
+import sys, json, time
+from pathlib import Path
+sys.path.insert(0, WORKFLOW)
+import run as w
+root = Path(__file__).parent
+def ticket(key):
+    t = json.loads((root / "issue.json").read_text())
+    t.update(identifier=key, id=key)
+    if key == "EX-3":
+        t["assignee"] = None
+    if key in ("EX-4", "EX-5"):
+        dep = "EX-1" if key == "EX-4" else "EX-3"
+        status = "completed" if (root / "merged").exists() else "started"
+        t["inverseRelations"]["nodes"] = [dict(type="blocks", issue=dict(
+            identifier=dep, state=dict(type=status)))]
+    return t
+def session(folder, s, t, brief):
+    key = s["key"]
+    (root / key).touch(exist_ok=False)
+    if key in ("EX-1", "EX-2"):
+        for _ in range(200):
+            if (root / "EX-1").exists() and (root / "EX-2").exists():
+                break
+            time.sleep(.05)
+        else:
+            raise RuntimeError("No parallel worker")
+    return dict(ok=True, report="AC1 " + key, criteria=["AC1"], paths=["edit.txt"],
+                impact="local", reason=key, hosted=False, units=False, render="", interaction="")
+w.ticket, w.session = ticket, session
+w.agent_environment = lambda: "simulated"
+def unexpected_discovery():
+    raise AssertionError("Simulated workers must not resolve Codex")
+w.codex = unexpected_discovery
+w.gh = lambda *args: []
+w.launcher_preflight = w.head
+if __name__ == "__main__":
+    w.main()
+""".replace("WORKFLOW", repr(str(Path(w.__file__).parent))))
+        (script.parent / "issue.json").write_text(json.dumps(self.issue))
+        Path("local").write_text("preserve")
+        before = w.head()
+        result = w.subprocess.run([w.sys.executable, "-B", script, "/project-plan",
+            "EX-4", "EX-1", "EX-2", "EX-1", "EX-3", "EX-5"],
+            capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("EX-3: Unassigned", result.stderr)
+        def state(key):
+            return scheduler.read(self.folder.parent / key)
+        for key in ("EX-1", "EX-2"):
+            self.assertEqual(state(key)["phase"], "review", result.stderr)
+            self.assertEqual(state(key)["branch"], "feature/" + key)
+            self.assertEqual((self.folder.parent / key / "brief.md").read_text(), "AC1 " + key)
+        self.assertEqual(state("EX-4")["waiting"], ["EX-1"])
+        self.assertEqual(state("EX-5")["waiting"], ["EX-3"])
+        self.assertNotIn("worktree", state("EX-4"))
+        self.assertEqual(w.head(), before)
+        self.assertEqual(w.git("branch", "--show-current"), "main")
+        self.assertEqual(Path("local").read_text(), "preserve")
+        saved = state("EX-1")
+        self.invoke()
+        self.assertEqual(state("EX-1"), saved)
+        self.assertFalse(self.events)
+        with scheduler.lock(self.folder):
+            self.assertRaises(FileExistsError, self.invoke)
+            self.assertRaises(FileExistsError, self.invoke, "resume")
+        tree = state("EX-1")["worktree"]
+        w.git("-C", tree, "commit", "--allow-empty", "-m", "test: merged")
+        sha = w.git("-C", tree, "rev-parse", "HEAD")
+        w.git("-C", tree, "push", str(self.remote), "HEAD:main")
+        w.save(self.folder, dict(state("EX-1"), phase="done", mergeSHA=sha))
+        (script.parent / "merged").touch()
+        w.subprocess.run([w.sys.executable, "-B", script, "resume", "EX-1"],
+                         check=True, timeout=40)
+        self.assertEqual(state("EX-4")["base"], sha)
+        self.assertEqual(state("EX-4")["phase"], "review")
+        self.assertNotIn("decision", state("EX-4"))
+
+    def test_interrupted_creation_and_dirty_resume(self):
+        with patch.object(w, "check", side_effect=TimeoutError):
+            self.assertRaises(TimeoutError, self.invoke)
+        state = self.state()
+        self.assertEqual(state["phase"], "creating")
+        tree = Path(state["worktree"])
+        (tree / "partial").write_text("keep")
+        self.assertRaises(RuntimeError, self.invoke, "resume")
+        self.assertEqual((tree / "partial").read_text(), "keep")
+        (tree / "partial").rename(self.primary.parent / "saved")
+        self.invoke("resume")
+        self.assertEqual(self.state()["worktree"], str(tree))
+        self.assertEqual(self.events, ["planning"])
+        self.assertNotEqual(self.state()["version"], w.brief_version(
+            dict(self.state(), key="EX-2"), "AC1 report planning", ["AC1"]))
+
+    def test_shared_conflict_and_updated_main(self):
+        self.invoke()
+        tree = self.state()["worktree"]
+        Path("edit.txt").write_text("other")
+        w.git("add", "edit.txt")
+        w.git("commit", "-m", "test(workflow): competing change (EX-2)")
+        other = self.folder.parent / "EX-2"
+        other.mkdir()
+        w.save(other, dict(phase="publish", paths=["edit.txt"], head=w.head()))
+        self.failed_phase = "delivery"
+        self.assertRaises(RuntimeError, self.approve)
+        self.assertEqual(self.state()["conflicts"], ["EX-2"])
+        w.git("-C", ".", "push", str(self.remote), "main")
+        w.save(other, dict(phase="done"))
+        self.failed_phase = ""
+        self.assertRaisesRegex(RuntimeError, "resolve conflicts", self.invoke, "resume")
+        self.assertNotIn("verified", self.state())
+        self.assertFalse(self.commands)
+        self.assertRaises(RuntimeError, w.git, "-C", tree, "merge", "--no-edit", "origin/main")
+        Path(tree, "edit.txt").write_text("resolved")
+        w.git("-C", tree, "add", "edit.txt")
+        w.git("-C", tree, "commit", "-m", "test(workflow): resolve conflicts (EX-1)")
+        self.invoke("resume")
+        self.assertEqual(self.state()["base"], w.head())
+        self.assertEqual(self.events.count("verification"), 2)
+        self.assertEqual(self.state()["prStatus"], "OPEN")
+
+    def test_open_pr_revalidation(self):
+        self.invoke()
+        self.approve()
+        tree = self.state()["worktree"]
+        w.git("-C", tree, "commit", "--allow-empty", "-m", "test(workflow): update (EX-1)")
+        self.armed = True
+        self.assertRaisesRegex(RuntimeError, "unarmed", self.invoke, "resume")
+        self.assertNotIn("verified", self.state())
+        self.armed = False
+        command = w.run
+        def lost_response(*args, **kwargs):
+            result = command(*args, **kwargs)
+            if args[:3] == ("gh", "pr", "edit"):
+                raise TimeoutError
+            return result
+        with patch.object(w, "run", lost_response):
+            self.assertRaises(TimeoutError, self.invoke, "resume")
+        self.invoke("resume")
+        self.assertEqual(self.events.count("verification"), 2)
+        self.assertEqual(self.commands[-1][:3], ("gh", "pr", "edit"))
+        self.assertEqual(self.state()["verified"], w.git("-C", tree, "rev-parse", "HEAD"))
+
+    def test_revalidate(self):
+        self.invoke()
+        self.failed_phase = "delivery"
+        self.assertRaises(RuntimeError, self.approve)
+        tree = self.state()["worktree"]
+        w.git("-C", tree, "commit", "--allow-empty", "-m", "test(workflow): resolve (EX-1)")
+        self.failed_phase = ""
+        self.invoke("resume")
+        self.assertEqual(self.events.count("verification"), 2)
+        self.assertEqual(self.state()["verified"], w.git("-C", tree, "rev-parse", "HEAD"))
+        self.assertEqual(tree, self.state()["worktree"])
+
+    def test_protection(self):
+        repo = dict(
+            allow_auto_merge=True,
+            allow_merge_commit=True,
+            permissions=dict(push=True, admin=True),
+        )
+        rules = dict(
+            enforce_admins=dict(enabled=False),
+            required_status_checks=dict(strict=True, contexts=["conventions", "Automated tests"]),
+        )
+        required = ["conventions", "Automated tests"]
+        checks = dict.fromkeys(required, "SUCCESS")
+        self.assertRaises(RuntimeError, w.auto_ready, repo, rules, required, checks)
+        rules["enforce_admins"]["enabled"] = True
+        for change in (dict(allow_auto_merge=False), dict(allow_merge_commit=False),
+                       dict(permissions=dict(push=False))):
+            self.assertRaises(RuntimeError, w.auto_ready, repo | change, rules, required, checks)
+        self.assertRaises(RuntimeError, w.auto_ready, repo, rules, ["conventions"], checks)
+        self.assertRaises(RuntimeError, w.auto_ready, repo, rules, required, {})
+        for name in required:
+            w.auto_ready(repo, rules, required, checks | {name: "IN_PROGRESS"})
+            for status in ("SKIPPED", "FAILURE", "AMBIGUOUS"):
+                self.assertRaises(RuntimeError, w.auto_ready, repo, rules, required,
+                                  checks | {name: status})
+        self.assertRaises(RuntimeError, w.auto_ready, repo, rules, required + ["missing"], checks)
+
+
+class LauncherRecovery(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(tmp.name)
+        w.git("init", "-b", "feature/WEE-35")
+        for key, value in (("user.name", "Test"), ("user.email", "test@example.invalid"),
+                           ("commit.gpgsign", "false"), ("core.filemode", "false")):
+            w.git("config", key, value)
+        w.git("commit", "--allow-empty", "-m", "base")
+        base = w.head()
+        self.path = "tests/Launcher/start.test.mjs"
+        Path("tests/Launcher").mkdir(parents=True)
+        Path(self.path).write_text("original")
+        for name in w.LAUNCHERS:
+            Path(name).write_text("echo " + name)
+        Path("package.json").write_text(json.dumps({"scripts": {}}))
+        w.git("add", ".")
+        subject = "feat(launcher): add scripts (WEE-35)"
+        w.git("commit", "-m", subject)
+        self.parent = w.head()
+        parent = patch.object(w, "LAUNCHER_PARENT", self.parent)
+        parent.start()
+        self.addCleanup(parent.stop)
+        self.original = w.launcher_entries(self.parent, "100644")
+        paths = w.policy.changes(base, self.parent)[1]
+        brief = "AC1 AC2 node --test tests/Launcher/start.test.mjs\n## Proposed file changes\n" + "".join(f"| `{p}` | change |\n" for p in paths)
+        report = "Commit: " + subject
+        self.folder = Path(".git/checkpoint")
+        self.folder.mkdir()
+        (self.folder / "brief.md").write_text(brief)
+        (self.folder / "implementation.md").write_text(report)
+        Path(self.path).write_text("// regression")
+        self.blob = w.git("hash-object", "--", self.path)
+        self.issue = dict(identifier="WEE-35", state=dict(name="In Progress", type="started"),
+                          assignee=dict(id="a"), inverseRelations=dict(nodes=[]),
+                          title="Launch", description="", id="id", comments={})
+        s = dict(key="WEE-35", phase="implementation", approval=None, approvedAt=1,
+                 auto=False, revision=1, criteria=["AC1", "AC2"], base=base, head=self.parent,
+                 paths=paths, implementation=w.digest(report), inputs=w.fingerprint(self.issue),
+                 worktree=str(Path.cwd()), branch="feature/WEE-35", sessions=[],
+                 status="In Progress", transitions=[["Ready for AI", "In Progress", 1]])
+        self.token = w.approved_version(s, brief, s["criteria"])
+        failed = (
+            "## Verification blocked\n\n"
+            f"Reviewed the complete eight-file diff at `{self.parent}`. "
+            "The changes stay within approved scope. No shared-file conflicts were reported.\n\n"
+            "**AC1 fails.** Both Unix launchers are committed as `100644`. "
+            "The approved implementation requires `100755`. Line endings are correct.\n\n"
+            "**AC2–AC3** have implementation and simulated test coverage.\n"
+        )
+        blocked = (
+            "## Implementation checkpoint\n\n"
+            "Added regression coverage for committed Unix executable modes, platform entry points in "
+            "extracted paths containing spaces, and loopback port release after shutdown. Preserved the "
+            "previous commit and existing changelog entry.\n\n"
+            "Commit: test(launcher): cover executable modes and startup lifecycle (WEE-35)\n\n"
+            "**Blocker — AC1**\n\n"
+            "Both Unix launchers remain committed as `100644`. Windows file-mode tracking is disabled "
+            "and this implementation phase prohibits staging. The wrapper must apply "
+            "`git add --chmod=+x -- START.command START.sh` when staging the correction "
+            "and verify both committed modes are `100755`.\n\n"
+            "**Passed**\n\n- Reviewed the complete existing eight-file implementation.\n"
+        )
+        reports = patch.object(w, "LAUNCHER_FAILURE_DIGESTS", (w.digest(failed), w.digest(blocked)))
+        reports.start()
+        self.addCleanup(reports.stop)
+        s.update(approval=self.token, version=self.token, blocked=blocked,
+                 verificationFailures=[dict(head=self.parent, report=failed)])
+        (self.folder / "agent-logs").mkdir()
+        self.record(s, "implementation", dict(ok=True, paths=paths, report=report))
+        self.record(s, "verification", dict(ok=False, report=failed))
+        self.record(s, "implementation", dict(ok=False, paths=[self.path], report=blocked))
+        self.s = s
+        w.save(self.folder, s)
+        self.archive = self.folder / (s["sessions"][-1]["log"] + ".zip")
+        with w.zipfile.ZipFile(self.archive, "x") as files:
+            files.write(self.folder / "state.json", "checkpoint.json")
+            files.write(self.path)
+        self.review = dict(ok=True, paths=[self.path],
+                           report="Commit: fix(launcher): preserve executable modes (WEE-35)")
+        for name, value in (("ticket", self.issue), ("published_branch", None), ("fetch_main", base),
+                            ("agent_environment", "agent"), ("archive_environment", "host"),
+                            ("scan_environment", "scan")):
+            mock = patch.object(w, name, return_value=value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def record(self, state, phase, result):
+        thread = w.uuid.uuid4().hex
+        log = phase + "-" + thread
+        state["sessions"].append(dict(phase=phase, ids=[thread], log=log, exit=0, cwd=str(Path.cwd())))
+        events = [dict(type="thread.started", thread_id=thread),
+                  dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(result))),
+                  dict(type="turn.completed")]
+        path = self.folder / "agent-logs" / (log + ".jsonl")
+        path.write_text("\n".join(map(json.dumps, events)), encoding="utf8")
+        return path
+
+    def invoke(self, action="resume", retry=None):
+        w.workflow(self.folder, SimpleNamespace(key="WEE-35", action=action,
+                                                value=self.token, retry_stage=retry))
+
+    def test_reject_before_backup(self):
+        for delta in (dict(key="EX-1"), dict(number=2), dict(auto=True), dict(plan=None),
+                      dict(approvedAt=0), dict(approval="bad"), dict(criteria=["AC2", "AC1"]),
+                      dict(verificationFailures=[]), dict(blocked=None), dict(decision=None),
+                      dict(inputs="changed"), dict(branch="other"), dict(head=self.s["base"]),
+                      dict(paths=[self.path]), dict(pendingDraft="bad"), dict(implementation="bad")):
+            with self.subTest(delta=delta):
+                self.assertRaises(RuntimeError, w.attest_guarded, self.folder, self.s | delta, self.token)
+        with patch.object(w, "published_branch", return_value=self.parent):
+            self.assertRaises(RuntimeError, self.invoke, "attest-guarded")
+        with patch.object(w, "LAUNCHER_PARENT", "0" * 40):
+            self.assertRaises(RuntimeError, self.invoke, "attest-guarded")
+        Path("START.sh").write_text("changed")
+        self.assertRaises(RuntimeError, self.invoke, "attest-guarded")
+        w.git("add", "START.sh")
+        self.assertRaises(RuntimeError, self.invoke, "attest-guarded")
+        self.assertEqual(scheduler.read(self.folder), self.s)
+        self.assertFalse(list(self.folder.glob("before-attestation-*")))
+
+    def test_unrelated_launcher_failures_with_matching_archive(self):
+        missing = self.s["verificationFailures"][0]["report"]
+        correct = "Executable modes correct. Build failed."
+        unrelated = "Cannot stage unrelated configuration"
+        misleading = unrelated + ". START.command and START.sh are already executable."
+        for failure, reason in (
+            (missing, unrelated),
+            (correct, misleading),
+            (correct, self.s["blocked"]),
+            (missing, misleading),
+            (missing, misleading + "\nPrevious finding\n" + self.s["blocked"]),
+            (correct + "\n" + missing, self.s["blocked"]),
+            (missing.replace("## Verification blocked", "## Verification blocked\n\n" + correct),
+             self.s["blocked"]),
+            (missing, self.s["blocked"].replace("## Implementation checkpoint",
+                                                "## Implementation checkpoint\n\n" + misleading)),
+            (missing + "\n**Correction.** AC1 passed. Build failure was the only blocker.\n", self.s["blocked"]),
+            (missing, self.s["blocked"] + "\n**Correction.** The blocker was unrelated configuration.\n"),
+            (missing.replace("**AC1 fails.**", "**AC1 passes.**"), self.s["blocked"]),
+            (missing, self.s["blocked"].replace("**Blocker — AC1**", "**Blocker — AC3**")),
+            (missing, self.s["blocked"].replace("**Blocker — AC1**",
+                                                "**Blocker — AC1**\n\n" + misleading)),
+            (missing, "Cannot stage executable modes for START.command. START.sh is executable."),
+            (missing, "Cannot stage executable modes for START.command and START.sh (100755 to 100644)"),
+            ("Executable modes missing for START.command only", self.s["blocked"]),
+        ):
+            with self.subTest(failure=failure, reason=reason):
+                state = self.s | dict(sessions=self.s["sessions"][:1], blocked=reason,
+                                      verificationFailures=[dict(head=self.parent, report=failure)])
+                self.record(state, "verification", dict(ok=False, report=failure))
+                self.record(state, "implementation", dict(ok=False, paths=[self.path], report=reason))
+                w.save(self.folder, state)
+                checkpoint = self.folder / "state.json"
+                before = checkpoint.read_bytes()
+                archive = self.folder / (state["sessions"][-1]["log"] + ".zip")
+                with w.zipfile.ZipFile(archive, "x") as files:
+                    files.write(checkpoint, "checkpoint.json")
+                    files.write(self.path)
+                self.assertRaisesRegex(RuntimeError, "executable staging failure", self.invoke, "attest-guarded")
+                self.assertEqual(before, checkpoint.read_bytes())
+                self.assertFalse(list(self.folder.glob("before-attestation-*")))
+
+    def test_archive_and_transcript_mismatches(self):
+        saved = self.archive.read_bytes()
+        self.archive.unlink()
+        self.assertRaises(RuntimeError, self.invoke, "attest-guarded")
+        for checkpoint, name, content in ((self.s | dict(approvedAt=2), self.path, "// regression"),
+                                          (self.s, "../escape", "// regression"),
+                                          (self.s, self.path, "changed"),
+                                          (self.s, self.path, "duplicate")):
+            with w.zipfile.ZipFile(self.archive, "w") as files:
+                files.writestr("checkpoint.json", (self.folder / "state.json").read_bytes() if checkpoint == self.s
+                               else json.dumps(checkpoint))
+                files.writestr(name, content)
+                if content == "duplicate":
+                    with self.assertWarns(UserWarning):
+                        files.writestr(name, "// regression")
+            self.assertRaises(RuntimeError, self.invoke, "attest-guarded")
+        self.archive.write_bytes(saved)
+        Path(self.path).write_text("different")
+        self.assertRaises(RuntimeError, self.invoke, "attest-guarded")
+        Path(self.path).write_text("// regression")
+        for record in self.s["sessions"]:
+            log = self.folder / "agent-logs" / (record["log"] + ".jsonl")
+            data = log.read_bytes()
+            log.write_bytes(data.replace(record["ids"][0].encode(), b"other"))
+            self.assertRaises(RuntimeError, self.invoke, "attest-guarded")
+            log.write_bytes(data)
+        self.assertEqual(self.s, scheduler.read(self.folder))
+        self.assertFalse(list(self.folder.glob("before-attestation-*")))
+
+    def review_session(self, folder, state, ticket, brief, *, draft, units, supplements):
+        if draft:
+            self.assertEqual(set(draft), {self.path})
+            self.record(state, "implementation", self.review)
+            return self.review
+        result = dict(ok=True, report="Changelog: skip - disposable fixture")
+        if units:
+            result["checks"] = [dict(id=state["criteria"][i % 2], command=e["command"], result="1 passed")
+                                for i, e in enumerate([units, *supplements])]
+            for bad in (supplements[:-1],
+                        [*supplements[:-1], supplements[-1] | dict(command="npm run test:start")],
+                        [*supplements[:-1], supplements[-1] | dict(head=self.parent)],
+                        [*supplements[:-1], supplements[-1] | dict(exit_code=1)]):
+                self.assertRaises(RuntimeError, w.verify_checks, state, result.copy(), [], units, bad)
+            w.verify_checks(state, result, [], units, supplements)
+        return result
+
+    def test_index_update_interruption_and_drift(self):
+        self.invoke("attest-guarded")
+        original = w.run
+
+        def interrupt(*args, **kwargs):
+            output = original(*args, **kwargs)
+            if args[:2] == ("git", "update-index"):
+                raise RuntimeError("lost index response")
+            return output
+
+        with patch.object(w, "session", self.review_session), patch.object(
+                w, "stage_launcher_repair", side_effect=RuntimeError("before staging")):
+            self.assertRaisesRegex(RuntimeError, "before staging", self.invoke)
+        self.assertFalse(w.git("diff", "--cached", "--name-only"))
+        with patch.object(w, "run", interrupt):
+            self.assertRaisesRegex(RuntimeError, "lost index response", self.invoke)
+        self.assertNotIn("pendingTree", scheduler.read(self.folder))
+        w.git("update-index", "--chmod=-x", "START.command")
+        self.assertRaisesRegex(RuntimeError, "launcher mode", self.invoke)
+        w.git("update-index", "--chmod=+x", "START.command")
+        Path("extra").write_text("other")
+        self.assertRaisesRegex(RuntimeError, "other edits", self.invoke)
+        Path("extra").unlink()
+        with patch.object(w, "ticket_commit", side_effect=RuntimeError("ready to commit")):
+            self.assertRaisesRegex(RuntimeError, "ready to commit", self.invoke)
+        self.assertEqual(scheduler.read(self.folder)["pendingTree"], w.git("write-tree"))
+        self.assertEqual(w.head(), self.parent)
+
+    def test_resume_both_sides_of_commit(self):
+        self.invoke("attest-guarded")
+        state = scheduler.read(self.folder)
+        backup = next(self.folder.glob("before-attestation-*"))
+        self.assertEqual(scheduler.read(backup), self.s)
+        self.assertEqual(w.evidence(backup, self.s, "implementation"),
+                         w.evidence(self.folder, state, "implementation"))
+        self.assertEqual((state["approval"], state["approvedAt"]), (self.token, 1))
+        self.assertEqual(state["decision"]["source"], "legacyAttestation")
+        with patch.object(w, "session", self.review_session), patch.object(
+                w, "ticket_commit", side_effect=RuntimeError("before commit")):
+            self.assertRaisesRegex(RuntimeError, "before commit", self.invoke)
+        index = w.git("ls-files", "--stage", "--", *w.LAUNCHERS, self.path)
+        self.assertIn(f"100644 {self.blob} 0\t{self.path}", index)
+        for name, oid in self.original.items():
+            self.assertIn(f"100755 {oid} 0\t{name}", index)
+        commit = w.ticket_commit
+
+        def interrupt(subject):
+            commit(subject)
+            raise RuntimeError("after commit")
+
+        with patch.object(w, "ticket_commit", interrupt):
+            self.assertRaisesRegex(RuntimeError, "after commit", self.invoke, retry="commit")
+        revision = w.head()
+        self.assertEqual(w.launcher_entries("HEAD", "100755"), self.original)
+        self.assertEqual(w.git("rev-parse", "HEAD:" + self.path), self.blob)
+        w.git("archive", "--format=zip", "--output=.git/source.zip", "HEAD")
+        with w.zipfile.ZipFile(".git/source.zip") as files:
+            w.verify_launcher_zip(files, revision, state["launcherRepair"])
+            files.getinfo("START.sh").external_attr = 0o100644 << 16
+            self.assertRaises(RuntimeError, w.verify_launcher_zip, files, revision, state["launcherRepair"])
+
+        direct = w.archive_units(revision, w.LAUNCHER_COMMAND, repair=state["launcherRepair"])
+        self.assertEqual(direct["command"], "node --test tests/Launcher/start.test.mjs")
+        self.assertEqual(direct["exit_code"], 0)
+        self.assertRaises(RuntimeError, w.archive_units, revision, "test:start", repair=state["launcherRepair"])
+        with patch.object(w.stages.Recovery, "reconcile", side_effect=RuntimeError("lost checkpoint")):
+            self.assertRaisesRegex(RuntimeError, "lost checkpoint", self.invoke)
+        self.assertEqual(w.head(), revision)
+        self.verify_revision(revision)
+        self.assertEqual(w.digest((backup / "implementation.md").read_text()), self.s["implementation"])
+        self.assertEqual(w.git("rev-list", "--count", self.parent + "..HEAD"), "1")
+
+    def verify_revision(self, revision):
+        def archive(head, script="test", **kwargs):
+            self.assertEqual(head, revision)
+            if kwargs.get("repair"):
+                self.assertEqual(script, "node --test tests/Launcher/start.test.mjs")
+                return unit_result(head) | dict(command=script)
+            command = "npm test" if script == "test" else "npm run " + script
+            return unit_result(head) | dict(command=command)
+
+        with patch.object(w, "session", self.review_session), patch.object(w, "scan") as scan, \
+                patch.object(w, "publish") as publish, patch.object(w, "archive_units", archive):
+            scan.return_value = None
+            self.invoke()
+            scan.assert_called_once()
+            publish.assert_called_once()
+        final = scheduler.read(self.folder)
+        self.assertEqual(final["verified"], revision)
+        self.assertEqual(final["local"]["base"], final["base"])
+        self.assertEqual({c["command"] for c in final["local"]["checks"]},
+                         {"npm test", "npm run build", "npm run test:client", "node --test tests/Launcher/start.test.mjs"})
+
+
+    def test_advanced_main_after_repair(self):
+        self.invoke("attest-guarded")
+        base = self.s["base"]
+        main = w.git("commit-tree", w.git("rev-parse", base + "^{tree}"), "-p", base,
+                     "-m", "fix(workflow): publish recovery (WEE-36)")
+        with patch.object(w, "fetch_main", return_value=main), patch.object(w, "session", self.review_session):
+            for _ in range(2):
+                self.assertRaisesRegex(RuntimeError, "Merge " + main, self.invoke)
+            repaired = w.head()
+            self.assertEqual(w.git("rev-parse", "HEAD^"), self.parent)
+            state = scheduler.read(self.folder)
+            state.update(verified=repaired, local={}, localDigest="stale")
+            w.save(self.folder, state)
+            self.assertRaisesRegex(RuntimeError, "Merge " + main, self.invoke)
+            for field in ("verified", "local", "localDigest"):
+                self.assertNotIn(field, scheduler.read(self.folder))
+            with patch.object(w, "head", return_value=main):
+                self.assertRaisesRegex(RuntimeError, "merge-base", w.refresh, self.folder, state)
+            Path(self.path).write_text("unresolved")
+            self.assertRaisesRegex(RuntimeError, "outstanding changes", self.invoke)
+            Path(self.path).write_text("// regression")
+            w.git("merge", "--no-ff", main, "-m", "chore(workflow): integrate current main (WEE-35)")
+            merged = w.head()
+            self.assertEqual(w.git("show", "-s", "--format=%P"), repaired + " " + main)
+            with patch.object(w, "archive_environment", side_effect=RuntimeError("after refresh")):
+                self.assertRaisesRegex(RuntimeError, "after refresh", self.invoke)
+            self.assertEqual(scheduler.read(self.folder)["base"], main)
+            self.verify_revision(merged)
+            self.assertEqual(w.launcher_entries("HEAD", "100755"), self.original)
+            self.assertEqual(w.git("rev-parse", "HEAD:" + self.path), self.blob)
+            w.git("commit", "--allow-empty", "-m", "fix(launcher): duplicate repair (WEE-35)")
+            self.assertRaisesRegex(RuntimeError, "requested main merge", self.invoke)
+            Path(self.path).write_text("changed")
+            w.git("commit", "-am", "fix(launcher): change repair (WEE-35)")
+            self.assertRaisesRegex(RuntimeError, "entries changed", self.invoke)
+
+
+class LegacyRecovery(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.brief = "Work\n## Proposed file changes\n| `src/lib/`, `a.md` | mention `b.md` |\n"
+        (self.folder / "brief.md").write_text(self.brief)
+        (self.folder / "implementation.md").write_text("changes")
+        (self.folder / "verification.md").write_text("old")
+        self.token = w.digest(json.dumps(["EX-1", False, 1, self.brief, ["A"]]))
+        self.s = dict(key="EX-1", auto=False, revision=1, criteria=["A"], phase="delivery",
+                      status="In Progress", approval=self.token, version=self.token, approvedAt=1,
+                      paths=["src/lib/a.py"], implementation=w.digest("changes"),
+                      base="base", head="head", verified="head", verification=w.digest("old"))
+        w.save(self.folder, self.s)
+        changes = patch.object(w.policy, "changes", return_value=("diff", ["src/lib/a.py"]))
+        changes.start()
+        self.addCleanup(changes.stop)
+
+    def test_recovery_preserves_token_and_requires_fresh_guarded_evidence(self):
+        self.assertRaises(RuntimeError, w.approved, self.folder, self.s)
+        w.attest_guarded(self.folder, self.s, self.token)
+        state = scheduler.read(self.folder)
+        self.assertEqual(state["phase"], "verification")
+        self.assertNotIn("verified", state)
+        self.assertNotIn("verification", state)
+        self.assertEqual(state["approval"], self.token)
+        self.assertEqual(w.restore_approval(self.folder, state), "guarded")
+        self.assertEqual(w.approved(self.folder, state), self.brief)
+        backup = next(self.folder.glob("before-attestation-*"))
+        self.assertEqual(scheduler.read(backup), self.s)
+        self.assertEqual((backup / "verification.md").read_text(), "old")
+        self.assertRaisesRegex(RuntimeError, "Stale verification", w.reassess, self.folder,
+                               dict(state, phase="delivery"))
+        for delta in (dict(decision=dict(state["decision"], tier="guided")),
+                      dict(plan=dict(state["plan"], paths=["a.md"])),
+                      dict(approvedDecision="bad"), dict(legacyAttestation=False)):
+            self.assertRaises(RuntimeError, w.approved, self.folder, dict(state, **delta))
+
+    def test_fail_closed_without_writes(self):
+        for delta in ([{field: None} for field in w.TIER_FIELDS] + [
+                dict(auto=True), dict(number=1), dict(approvedAt=None), dict(phase="review"),
+                dict(criteria=["B"]), dict(paths=["b.md"]), dict(paths=["src/lib/../b"]),
+                dict(paths=["a.md"]), dict(approval="0" * 64)]):
+            self.assertRaises(RuntimeError, w.attest_guarded, self.folder,
+                              dict(self.s, **delta), self.token)
+        self.assertRaises(RuntimeError, w.attest_guarded, self.folder, self.s, "wrong")
+        self.assertEqual(scheduler.read(self.folder), self.s)
+        self.assertFalse(list(self.folder.glob("before-attestation-*")))
+
+
+replay37 = w.recovery37
+
+
+RECOVERY_NUNIT = "Passed! - Failed: 0, Passed: 12, Skipped: 0, Total: 12, Duration: 5 s\n"
+RECOVERY_FAILURE = RECOVERY_NUNIT + """FAIL: test_parallel_queue (test_run.Workflow.test_parallel_queue)
+AssertionError: 'planning' != 'review'
+EX-1: Set CODEX_BIN to native Codex executable
+EX-3: Unassigned
+EX-2: Set CODEX_BIN to native Codex executable
+Ran 77 tests in 38.0s
+FAILED (failures=1, skipped=1)
+"""
+RECOVERY_SUCCESS = RECOVERY_NUNIT + "Ran 77 tests in 40.0s\nOK (skipped=1)\n"
+
+
+class Recovery37(unittest.TestCase):
+    def test_exact_harness_delta(self):
+        before = b"start\n" + replay37.ANCHOR + b"assert unchanged\n"
+        after = before.replace(replay37.ANCHOR, replay37.ANCHOR + b'w.agent_environment = lambda: "simulated"\n')
+        with patch.multiple(replay37, ORIGINAL=replay37.blob(before), CORRECTED=replay37.blob(after)):
+            self.assertEqual(replay37.corrected(before), after)
+            for altered in (before + b"\n", before + replay37.ANCHOR, before.replace(b"assert", b"#")):
+                self.assertRaises(RuntimeError, replay37.corrected, altered)
+            with patch.object(replay37, "INSERT", b"pass\n"):
+                self.assertRaises(RuntimeError, replay37.corrected, before)
+            with patch.object(replay37, "CORRECTED", replay37.blob(before)):
+                self.assertRaises(RuntimeError, replay37.corrected, before)
+        with patch.object(replay37.subprocess, "check_output",
+                          side_effect=[replay37.HEAD, replay37.TREE, " M workflow/test_run.py\n M package.json"]):
+            self.assertRaises(RuntimeError, replay37.checkout, Path("."), replay37.HEAD, True)
+
+    def test_rejects_other_failures(self):
+        self.assertEqual(replay37.classify(RECOVERY_SUCCESS, 0, False), 12)
+        self.assertEqual(replay37.classify(RECOVERY_FAILURE, 1, True), 12)
+        for output in [RECOVERY_SUCCESS, RECOVERY_FAILURE.replace("77", "76"), RECOVERY_FAILURE.replace("skipped=1", "skipped=2"),
+                       RECOVERY_FAILURE.replace(replay37.DISCOVERY, "network"), RECOVERY_FAILURE.replace("Passed!", "Failed!"),
+                       RECOVERY_FAILURE.replace("parallel_queue", "other"), RECOVERY_FAILURE + "ERROR: another\n",
+                       RECOVERY_FAILURE + "EX-4: unrelated failure\n", RECOVERY_FAILURE + RECOVERY_FAILURE, RECOVERY_FAILURE.split("FAILED")[0]]:
+            self.assertRaises(RuntimeError, replay37.classify, output, 1, True)
+        self.assertRaises(RuntimeError, replay37.classify, RECOVERY_FAILURE, 0, False)
+        self.assertRaises(RuntimeError, replay37.classify, RECOVERY_SUCCESS, 1, False)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        (self.folder / "brief.md").write_text("fixture", encoding="utf8")
+        s = self.state = dict(repo=replay37.REPO, key="WEE-28", number=37, branch="feature/WEE-28",
+                              target="main", base=replay37.BASE, verified=replay37.HEAD, head=replay37.HEAD, auto=False,
+                              status="In Progress", phase="publish", transitions=[], revision=1,
+                              criteria=["AC1"], plan=dict(reason="fixture"), recommendation="guarded",
+                              prEvidence=w.digest("body"), verification="preserved")
+        s["approval"] = s["version"] = w.brief_version(s, "fixture", s["criteria"])
+        s["decision"] = dict(ticket=s["key"], version=s["approval"], policy=w.policy.VERSION,
+                             tier="guarded", confirmedAt=1, reason="fixture")
+        s["approvedDecision"] = w.digest(w.policy.canonical(s["decision"]))
+        self.pr = dict(url=f"https://github.com/{replay37.REPO}/pull/37", state="MERGED",
+                       title="fix(import): fixture (WEE-28)", body="body", headRefOid=replay37.HEAD,
+                       headRefName=s["branch"], baseRefName="main", isCrossRepository=False,
+                       mergeCommit=dict(oid=replay37.MERGE), autoMergeRequest=None, statusCheckRollup=[])
+        self.source = "d" * 40
+        self.commands = {
+            ("show", "-s", "--format=%P", replay37.MERGE): replay37.BASE + " " + replay37.HEAD,
+            ("merge-base", replay37.BASE, replay37.HEAD): replay37.BASE,
+            ("merge-tree", "--write-tree", replay37.BASE, replay37.HEAD): replay37.TREE,
+            **{("rev-parse", rev + "^{tree}"): replay37.TREE for rev in (replay37.HEAD, replay37.MERGE)},
+            **{("rev-parse", self.source + ":" + path): pin for path, pin in w.REPLAY_PINS.items()},
+            **{("merge-base", "--is-ancestor", a, b): "" for a, b in
+               [(replay37.MERGE, "main"), (replay37.MERGE, self.source), (self.source, "main")]},
+        }
+        self.responses = {"/commits/" + rev: dict(sha=rev, commit=dict(tree=dict(sha=replay37.TREE)),
+                          parents=[dict(sha=replay37.BASE), dict(sha=replay37.HEAD)]) for rev in (replay37.MERGE, replay37.HEAD)}
+        self.logs = {}
+        self.live = dict(id="fixture", identifier="WEE-28", title="Fixture", description="Approved scope",
+                         assignee=dict(id="assignee"), state=dict(name="Done", type="completed"),
+                         comments=dict(nodes=[]), inverseRelations=dict(nodes=[
+                             dict(type="blocks", issue=dict(identifier="WEE-27", state=dict(type="completed")))
+                         ]))
+        s["inputs"] = w.fingerprint(self.live)
+        self.check = w.check
+        self.pull = self.add_run(w.PR_RUN, "conventions.yml", "pull_request", s["branch"], replay37.HEAD,
+                                 f"PR 37 at {replay37.BASE}..{replay37.HEAD}", [
+                                     ("conventions", ["Validate PR title and every introduced commit"]),
+                                     ("Automated tests", ["Validate exception against trusted base",
+                                                          "Run NUnit then Python"])])
+        self.push = self.add_run(w.MAIN_RUN, "merge-evidence.yml", "push", "main", replay37.MERGE,
+                                 "Merge evidence " + replay37.MERGE, [("Verify merge " + replay37.MERGE,
+                                 ["Verify revision and conventions", "Run merged suite"])])
+        self.replay = self.add_run(91, "recover-pr37.yml", "workflow_dispatch", "main", self.source,
+                                   "Replay WEE-28 PR 37", [("Replay PR 37", w.REPLAY_STEPS)])
+        for name, value in dict(pr=lambda s: self.pr, check=lambda *a, **kw: self.live,
+                fetch_main=lambda folder: "main",
+                api=lambda s, path: self.responses[path], git=self.git,
+                run=self.read_log).items():
+            mock = patch.object(w, name, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def read_log(self, *args):
+        job_id = args[-1]
+        w.require(job_id in self.logs, "Missing GitHub job log")
+        return self.logs[job_id]
+
+    def git(self, *args):
+        w.require(args in self.commands, "Unpublished")
+        return self.commands[args]
+
+    def add_run(self, rid, file, event, branch, revision, title, specs):
+        replay = event == "workflow_dispatch"
+        url = f"https://github.com/{replay37.REPO}/actions/runs/{rid}"
+        repo = dict(full_name=replay37.REPO)
+        info = dict(id=rid, run_attempt=1, repository=repo, head_repository=repo,
+                    event=event, path=".github/workflows/" + file, head_branch=branch,
+                    head_sha=revision, html_url=url, display_title=title, status="completed",
+                    conclusion="success" if replay else "failure")
+        filters = "branch=main" if replay else "head_sha=" + revision
+        self.responses[f"/actions/workflows/{file}/runs?event={event}&{filters}&per_page=1"] = dict(
+            total_count=1, workflow_runs=[info])
+        jobs = []
+        for index, (name, names) in enumerate(specs):
+            jid = rid * 10 + index
+            outcome = "success" if name == "conventions" else info["conclusion"]
+            steps = [dict(name=n, status="completed", conclusion="success") for n in names]
+            steps[-1]["conclusion"] = outcome
+            if name == "Automated tests":
+                steps.append(dict(name="Report execution and hold disputed exceptions",
+                                  status="completed", conclusion="success"))
+            if outcome == "failure":
+                steps.extend(dict(name=f"Post Run actions/setup-{tool}@v{version}",
+                                  status="completed", conclusion="skipped")
+                             for tool, version in (("node", 4), ("dotnet", 4), ("python", 5)))
+            job = dict(id=jid, run_id=rid, run_attempt=1, name=name, head_sha=revision,
+                       status="completed", conclusion=outcome, html_url=f"{url}/job/{jid}", steps=steps)
+            jobs.append(job)
+            if event == "pull_request":
+                self.pr["statusCheckRollup"].append(dict(name=name, status="COMPLETED",
+                    conclusion=outcome.upper(), detailsUrl=job["html_url"]))
+            content = (replay37.MARK + json.dumps(replay37.evidence(revision, rid, 1, 12), sort_keys=True)
+                       if replay else RECOVERY_FAILURE)
+            self.logs[str(jid)] = "\n".join(
+                f"{name}\tSuite\t2026-12-19T00:00:00Z {line}" for line in content.splitlines())
+        self.responses[f"/actions/runs/{rid}/jobs?filter=latest"] = dict(total_count=len(jobs), jobs=jobs)
+        return info, jobs
+
+    def reject(self):
+        with self.assertRaises(RuntimeError):
+            w.reconcile_done(self.folder, self.state)
+        self.assertEqual(self.state["phase"], "publish")
+        self.assertNotIn("recovery37", self.state)
+
+    def test_requires_published_pinned_replay(self):
+        for path, pin in w.REPLAY_PINS.items():
+            data = (Path(__file__).resolve().parents[1] / path).read_bytes()
+            self.assertEqual(replay37.blob(data.replace(b"\r\n", b"\n")), pin)
+            with patch.dict(self.commands, {("rev-parse", self.source + ":" + path): "changed"}):
+                self.reject()
+        with patch.dict(self.commands):
+            del self.commands["merge-base", "--is-ancestor", self.source, "main"]
+            self.reject()
+        run, jobs = self.replay
+        for target, change in [
+                (run, dict(conclusion="cancelled")), (run, dict(run_attempt=2)),
+                (run, dict(event="push")), (run, dict(head_branch="other")),
+                (jobs[0], dict(steps=jobs[0]["steps"][:-1])), (jobs[0], dict(head_sha=replay37.HEAD)),
+                (self.pull[0], dict(id=14)), (self.push[0], dict(run_attempt=2)),
+                (self.pr["statusCheckRollup"][0], dict(detailsUrl="other")),
+                (self.state, dict(approvedDecision="invalid")), (self.state, dict(base=replay37.MERGE)),
+                (self.state, dict(repo="example/other")), (self.pr, dict(body="changed"))]:
+            with self.subTest(change=change), patch.dict(target, change):
+                self.reject()
+        jobs.append(jobs[0])
+        self.reject()
+        jobs.pop()
+        historical_suite = self.pull[1][1]["steps"]
+        with patch.dict(historical_suite[0], conclusion="skipped"):
+            self.reject()
+        with patch.dict(historical_suite[-1], conclusion="failure"):
+            self.reject()
+        path = "910"
+        log = self.logs[path]
+        for log in (log.replace(replay37.PATCH, "wrong"), log + "\n" + log,
+                    log.replace("Replay PR 37", "Different job", 1)):
+            with patch.dict(self.logs, {path: log}):
+                self.reject()
+        with patch.object(w, "latest37", side_effect=[
+                self.pull[0], self.push[0], run, dict(run, run_attempt=2)]):
+            self.reject()
+
+    def test_requires_historical_and_replay_logs(self):
+        for info, jobs in (self.pull, self.push, self.replay):
+            for job in jobs:
+                if job["name"] == "conventions":
+                    continue
+                job_id = str(job["id"])
+                with self.subTest(run=info["id"], evidence="missing"), patch.dict(self.logs):
+                    del self.logs[job_id]
+                    self.reject()
+                for evidence, log in (("empty", ""), ("malformed", "unexpected log format")):
+                    with self.subTest(run=info["id"], evidence=evidence), patch.dict(self.logs, {job_id: log}):
+                        self.reject()
+
+    def test_requires_conventions_job_and_validation_metadata(self):
+        run, jobs = self.pull
+        conventions, suite = jobs
+        path = f"/actions/runs/{run['id']}/jobs?filter=latest"
+        with patch.dict(self.responses, {path: dict(total_count=1, jobs=[suite])}):
+            self.reject()
+        with patch.dict(conventions, steps=[]):
+            self.reject()
+
+    def test_recover_closing_only_while_done(self):
+        self.state.update(phase="closing", mergeSHA=replay37.MERGE)
+        with patch.object(w, "check", side_effect=[self.live, dict(state=dict(name="In Progress"))]):
+            self.assertRaisesRegex(RuntimeError, "Linear snapshot changed",
+                                   w.reconcile_done, self.folder, self.state)
+        self.assertNotIn("recovery37", self.state)
+        self.assertTrue(w.reconcile_done(self.folder, self.state))
+        self.assertEqual(self.state["phase"], "done")
+
+    def test_pr37_reconciliation_accepts_only_reviewed_related_link(self):
+        s = self.state
+        nodes = self.live["inverseRelations"]["nodes"]
+        blocker = nodes[0]
+        related = dict(type="related", issue=dict(identifier="WEE-34", state=dict(type="completed")))
+        nodes.append(related)
+        approved_inputs = s["inputs"]
+        s["worktree"] = str(Path.cwd())
+
+        def git(*args):
+            return s["branch"] if args == ("branch", "--show-current") else self.git(*args)
+
+        with patch.multiple(w, check=self.check, ticket=lambda key: self.live,
+                            git=git, head=lambda: s["head"], clean=lambda: None,
+                            validate_history=lambda state: None):
+            with self.assertRaisesRegex(RuntimeError, "Linear inputs changed"):
+                w.check(s, external_done=True)
+            for alternate in (
+                    [blocker, related, related],
+                    [blocker, related, dict(related, type="blocks")],
+                    [related],
+                    [blocker, dict(related, issue=dict(identifier="WEE-35", state=dict(type="completed")))],
+            ):
+                with self.subTest(relations=alternate):
+                    nodes[:] = alternate
+                    self.reject()
+            nodes[:] = [blocker, related]
+            with patch.dict(self.live, description="Changed scope"):
+                self.reject()
+            with patch.dict(s, repo="example/other"):
+                self.reject()
+            self.assertTrue(w.reconcile_done(self.folder, s))
+        self.assertEqual(s["phase"], "done")
+        self.assertEqual(s["inputs"], approved_inputs)
+        self.assertEqual(s["recovery37"]["linearRelatedIssue"], "WEE-34")
+        self.assertIn(related, nodes)
+        self.assertEqual(s["ci"]["Automated tests"], "FAILURE")
+
+    def test_preserves_failed_evidence(self):
+        token = self.state["approval"]
+        conventions = next(job for job in self.pull[1] if job["name"] == "conventions")
+        del self.logs[str(conventions["id"])]
+        with patch.dict(conventions, conclusion="failure"):
+            self.reject()
+        with patch.object(w, "linear", side_effect=AssertionError):
+            self.assertTrue(w.reconcile_done(self.folder, self.state))
+        saved = json.loads((self.folder / "state.json").read_text())
+        self.assertEqual(saved["phase"], "done")
+        self.assertEqual(saved["approval"], token)
+        self.assertEqual(saved["verification"], "preserved")
+        self.assertEqual(saved["ci"]["Automated tests"], "FAILURE")
+        record = saved["recovery37"]
+        for key in ("originalPR", "originalMain"):
+            self.assertEqual(record[key]["conclusion"], "failure")
+            self.assertTrue(any("logDigest" in job for job in record[key]["jobs"].values()))
+        self.assertEqual(record["replay"]["evidence"], replay37.evidence(self.source, 91, 1, 12))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

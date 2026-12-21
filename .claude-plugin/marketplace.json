@@ -1,0 +1,14 @@
+{
+  "name": "crewtool-private",
+  "owner": {
+    "name": "jdbsevilla30"
+  },
+  "plugins": [
+    {
+      "name": "crewtool",
+      "source": "./plugins/crewtool",
+      "description": "Private Linear planning, implementation, verification and pull request orchestration."
+    }
+  ],
+  "description": "Personal Crewtool workflow plugins."
+}

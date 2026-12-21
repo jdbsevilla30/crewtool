@@ -1,0 +1,96 @@
+"""Local checkout isolation and the new external launcher path."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+PLUGIN = Path(__file__).resolve().parents[1] / "plugins/crewtool"
+ENTRY = PLUGIN / "crewtool.py"
+spec = importlib.util.spec_from_file_location("crewtool", ENTRY)
+crewtool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(crewtool)
+sys.path.insert(0, str(PLUGIN))
+from workflow import run
+
+
+class CrewtoolTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-b", "main")
+        self.git("remote", "add", "origin", "https://github.com/example/target.git")
+        home = patch.object(Path, "home", return_value=self.root / "home")
+        home.start()
+        self.addCleanup(home.stop)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def command(self, *args):
+        return crewtool.main(["--repo", str(self.repo), *args])
+
+    def enable(self):
+        self.command("enable", "--profile", "guarded-npm")
+
+    def test_requires_opt_in_and_preserves_a_clean_worktree(self):
+        with self.assertRaisesRegex(ValueError, "personal opt-in"):
+            self.command("workflow", "status", "EX-1")
+        self.enable()
+        with patch.object(crewtool.subprocess, "call", return_value=9) as invoke:
+            self.assertEqual(self.command("workflow", "resume", "EX-1"), 9)
+            args, kwargs = invoke.call_args
+            self.assertEqual(args[0][-2:], ["resume", "EX-1"])
+            self.assertEqual(kwargs["cwd"], self.repo)
+            self.assertEqual(kwargs["env"]["CREWTOOL_PROFILE"], "guarded-npm")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.command("disable")
+        with self.assertRaisesRegex(ValueError, "personal opt-in"):
+            self.command("info")
+
+    def test_enrollment_does_not_follow_a_changed_origin_or_plugin(self):
+        self.enable()
+        with patch.object(crewtool, "install_digest", return_value="changed"):
+            with self.assertRaisesRegex(ValueError, "files changed"):
+                self.command("info")
+        self.git("remote", "set-url", "origin", "https://github.com/example/other.git")
+        with self.assertRaisesRegex(ValueError, "no longer matches"):
+            self.command("info")
+        self.git("remote", "set-url", "--push", "origin", "https://github.com/example/target.git")
+        with self.assertRaisesRegex(ValueError, "same GitHub repository"):
+            self.command("info")
+
+    def test_generic_contract_does_not_require_the_old_launcher(self):
+        self.enable()
+        (self.repo / "package.json").write_text(json.dumps({"scripts": {"test": "node --test"}}))
+        ci = self.repo / ".github/workflows"
+        ci.mkdir(parents=True)
+        (ci / "conventions.yml").touch()
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "fixture")
+        base = self.git("rev-parse", "HEAD")
+        original = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            with patch.dict(os.environ, CREWTOOL_PROFILE="guarded-npm"):
+                run.require_published_launcher(base)
+                body, guidance = run.instructions_at(base, "project-implement")
+                self.assertIn("complete base-to-head diff", body)
+                self.assertIn("Guarded is the only approval tier", guidance)
+        finally:
+            os.chdir(original)
+        with self.assertRaisesRegex(ValueError, "manual merge"):
+            self.command("workflow", "/project-plan", "EX-1", "--auto-merge")
+
+
+if __name__ == "__main__":
+    unittest.main()
