@@ -113,9 +113,9 @@ class StageRecovery(unittest.TestCase):
         self.folder = Path(directory.name)
         save(self.folder, {"phase": "verification"})
 
-    def recovery(self, retry=None):
+    def recovery(self, retry=None, *, progress=None):
         state = json.loads((self.folder / "state.json").read_text(encoding="utf8"))
-        return stages.Recovery(self.folder, state, save, redact, retry)
+        return stages.Recovery(self.folder, state, save, redact, retry, progress=progress)
 
     def test_restart_reuses_success_and_retries_only_the_failed_stage(self):
         archive = Mock(return_value={"head": "111", "aggregated_output": "NUnit: 251 passed\r\n"})
@@ -171,6 +171,30 @@ class StageRecovery(unittest.TestCase):
         with self.assertRaisesRegex(stages.StageFailed, "stored evidence changed"):
             self.recovery().run("archive-units", ["second", "SDK2"], execute)
         self.assertEqual(execute.call_count, 3)
+
+    def test_input_changes_do_not_reset_a_checkpoint_failure_budget(self):
+        execute = Mock(side_effect=TimeoutError("service unavailable"))
+        progress = lambda name: "approved revision"
+        with self.assertRaises(TimeoutError):
+            self.recovery(progress=progress).run("delivery-review", ["first SDK"], execute)
+        for sdk in ("second SDK", "first SDK", "third SDK"):
+            with self.assertRaisesRegex(stages.StageFailed, "Fix the underlying condition"):
+                self.recovery(progress=progress).run("delivery-review", [sdk], execute)
+        self.assertEqual(execute.call_count, 2)
+        execute.side_effect = None
+        execute.return_value = "new review"
+        result = self.recovery(progress=lambda name: "new revision").run("delivery-review", ["third SDK"], execute)
+        self.assertEqual(result, "new review")
+
+    def test_targeted_retry_blocks_new_prerequisite_execution(self):
+        review = Mock(side_effect=RuntimeError("review unavailable"))
+        with self.assertRaises(RuntimeError):
+            self.recovery().run("verification-review", ["commit"], review)
+        archive = Mock()
+        with self.assertRaisesRegex(stages.StageFailed, "archive-units must run before verification-review"):
+            self.recovery("verification-review").run("archive-units", ["commit"], archive)
+        archive.assert_not_called()
+        review.assert_called_once()
 
     def test_status_uses_only_checkpoint_metadata(self):
         ticket = self.folder / "EX-1"

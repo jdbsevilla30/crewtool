@@ -223,7 +223,7 @@ def approve_review(folder, s, version, tier):
     s.pop("priorTier", None)
 
 
-def reassess(folder, s):
+def reassess(folder, s, *, verify_evidence=True):
     tier = selection(s)
     if s.get("launcherRepair"):
         repaired = s["launcherCommit"]
@@ -245,7 +245,7 @@ def reassess(folder, s):
             s.pop(name, None)
         save(folder, s)
         raise RuntimeError(s["blocked"])
-    if s["phase"] in ("delivery", "publish"):
+    if verify_evidence and s["phase"] in ("delivery", "publish"):
         local = s.get("local")
         require(isinstance(local, dict) and local.get("head") == s["head"]
                 and local.get("base") == s["base"]
@@ -794,7 +794,10 @@ ARCHIVE_RUNNER = digest(inspect.getsource(archive_units) + inspect.getsource(ver
 
 
 def session(folder, s, t, brief, *, draft=None, units=None, supplements=()):
-    preflight(Path.cwd())
+    try:
+        preflight(Path.cwd())
+    except RuntimeError as error:
+        raise stages.StageFailed(str(error), persistent=True, category="preflight") from error
     phase = s["phase"]
     skill = "project-plan" if phase == "planning" else "project-implement"
     instructions, guidance = instructions_at(s["base"], skill)
@@ -943,25 +946,22 @@ def session(folder, s, t, brief, *, draft=None, units=None, supplements=()):
     prior = {i for item in s["sessions"] for i in item["ids"]}
     record.update(ids=ids, exit=code)
     save(folder, s)
-    require(
-        code == 0 and len(ids) == 1 and ids[0] and ids[0] not in prior
-        and events[-1]["type"] == "turn.completed",
-        f"Session interrupted. Inspect {log}.log",
-    )
+    if not (code == 0 and len(ids) == 1 and ids[0] and ids[0] not in prior
+            and events[-1]["type"] == "turn.completed"):
+        raise stages.StageFailed(f"Session interrupted. Inspect {log}.log", category="interrupted")
     messages = [
         e["item"]["text"]
         for e in events
         if e["type"] == "item.completed" and e["item"]["type"] == "agent_message"
     ]
-    result = json.loads(messages[-1])
-    require(result["report"].strip(), "Empty checkpoint")
-    if result["ok"] and phase == "planning":
-        ids = result["criteria"]
-        require(ids and len(ids) == len(set(ids)) and all(
-            i.strip() and i in result["report"] for i in ids
-        ), "Missing or duplicate acceptance IDs")
-    if result["ok"] and phase == "verification":
-        verify_checks(s, result, events, units, supplements)
+    try:
+        result = json.loads(messages[-1])
+        require(result["report"].strip(), "Empty checkpoint")
+        if result["ok"] and phase == "verification":
+            verify_checks(s, result, events, units, supplements)
+    except (IndexError, KeyError, RuntimeError, TypeError, ValueError) as error:
+        raise stages.StageFailed(f"Invalid {phase} output or evidence. Inspect {log}.log. {error}",
+                                 category="worker-output") from error
     return result
 
 
@@ -1204,7 +1204,7 @@ def publish_branch(s, recovery, inputs):
 
 def publish(folder, s, t, brief, *, recovery=None):
     if recovery is None:
-        recovery = stages.Recovery(folder, s, save, redact)
+        recovery = stage_recovery(folder, s)
     require(s["verified"] == head(), "Unverified commit")
     evidence(folder, s, "implementation")
     results = evidence(folder, s, "verification")
@@ -1223,15 +1223,25 @@ def publish(folder, s, t, brief, *, recovery=None):
         recovery.run("publication-scan", stage_input(s, scan_environment(), digest(body)), lambda: scan(s))
     if s.get("revalidatingPR"):
         check(s)
-        p = updatable_pr(s, s["verified"], s["prEvidence"], digest(body))
-        if digest(p["body"].replace("\r\n", "\n").strip()) != digest(body):
-            s["pendingEvidence"] = digest(body)
+        body_digest = digest(body)
+        inputs = [s["repo"], s["number"], s["base"], s["verified"], body_digest]
+        p = updatable_pr(s, s["verified"], s["prEvidence"], body_digest)
+        if digest(p["body"].replace("\r\n", "\n").strip()) != body_digest:
+            s["pendingEvidence"] = body_digest
             save(folder, s)
-            run("gh", "pr", "edit", str(s["number"]), "-R", s["repo"],
-                "--body-file", "-", data=body)
+
+            def edit():
+                run("gh", "pr", "edit", str(s["number"]), "-R", s["repo"],
+                    "--body-file", "-", data=body)
+
+            recovery.run("pr-edit", inputs, edit)
+            p = updatable_pr(s, s["verified"], body_digest)
+            require(digest(p["body"].replace("\r\n", "\n").strip()) == body_digest,
+                    "GitHub has not confirmed the updated PR evidence")
+        recovery.reconcile("pr-edit", inputs, None)
         s.pop("pendingEvidence", None)
         s.pop("revalidatingPR")
-        s["prEvidence"] = digest(body)
+        s["prEvidence"] = body_digest
         save(folder, s)
     if "number" not in s:
         s["prEvidence"] = digest(body)
@@ -1310,7 +1320,9 @@ def publish(folder, s, t, brief, *, recovery=None):
     except Exception as exc:
         blocker(folder, s, str(exc))
         return
+    inputs = [s["repo"], p["id"], s["base"], s["verified"]]
     if s["armed"]:
+        recovery.reconcile("auto-merge", inputs, None)
         return
     if fetch_main(folder) != s["base"]:
         blocker(folder, s, "Main advanced. Update the branch and revalidate before auto-merge.")
@@ -1319,17 +1331,21 @@ def publish(folder, s, t, brief, *, recovery=None):
         blocker(folder, s, "GitHub auto-merge was disabled. No automatic re-arm.")
         return
 
-    # Request only native auto-merge. Never issue an immediate merge command.
-    error = "GitHub did not confirm an auto-merge request"
-    try:
+    def arm():
         gh("api", "graphql", "-f", "query=" + ENABLE_AUTO,
            "-f", "id=" + p["id"], "-f", "oid=" + s["verified"])
-    except Exception as exc:
-        error = f"GitHub auto-merge request failed ({exc})"
-    # A lost response can still mean GitHub accepted the mutation.
+
+    error = None
+    try:
+        recovery.run("auto-merge", inputs, arm)
+    except Exception as failure:
+        error = failure
+    # Validate the live GitHub state even after an ambiguous mutation response.
     observe(folder, s)
-    if s["prStatus"] == "OPEN" and not s["armed"]:
-        blocker(folder, s, error)
+    if s["armed"]:
+        recovery.reconcile("auto-merge", inputs, None)
+    elif s["prStatus"] == "OPEN":
+        blocker(folder, s, redact(str(error)) if error else "GitHub did not confirm an auto-merge request")
 
 
 ENABLE_AUTO = """mutation($id:ID!, $oid:GitObjectID!) {
@@ -1523,25 +1539,35 @@ def origin():
     return match[1]
 
 
-def transition(folder, s, target, kind):
+def transition(folder, s, target, kind, recovery):
     t = check(s)
     approved(folder, s)
     require(s.get("pendingStatus", target) == target, "Unexpected pending transition")
+    if s["status"] == target:
+        require(t["state"] == dict(name=target, type=kind), "Status not confirmed")
+        return t
+    matches = [x for x in t["team"]["states"]["nodes"]
+               if x["name"] == target and x["type"] == kind]
+    require(len(matches) == 1, f"Missing or ambiguous Linear state {target}")
+    name = "start-transition" if target == "In Progress" else "close-transition"
+    inputs = [t["id"], matches[0]["id"], s["approval"], s.get("mergeSHA")]
     if t["state"]["name"] != target:
-        matches = [x for x in t["team"]["states"]["nodes"]
-                   if x["name"] == target and x["type"] == kind]
-        require(len(matches) == 1, f"Missing or ambiguous Linear state {target}")
         # Persist intent before the network call so a lost response is recoverable.
         s["pendingStatus"] = target
         save(folder, s)
-        result = linear(
-            """mutation($id:String!,$state:String!){
-            issueUpdate(id:$id,input:{stateId:$state}){success}}""",
-            id=t["id"], state=matches[0]["id"],
-        )
-        require(result["issueUpdate"]["success"], "Linear update failed")
+
+        def update():
+            result = linear(
+                """mutation($id:String!,$state:String!){
+                issueUpdate(id:$id,input:{stateId:$state}){success}}""",
+                id=t["id"], state=matches[0]["id"],
+            )
+            require(result["issueUpdate"]["success"], "Linear update failed")
+
+        recovery.run(name, inputs, update)
         t = check(s)
     require(t["state"] == dict(name=target, type=kind), "Status not confirmed")
+    recovery.reconcile(name, inputs, None)
     record_transition(folder, s, target)
     return t
 
@@ -1778,7 +1804,7 @@ def reconcile_done(folder, s):
     return True
 
 
-def close(folder, s):
+def close(folder, s, recovery=None):
     merged = observe(folder, s)
     require(
         merged["state"] == "MERGED" and merged["mergeCommit"]["oid"] == s["mergeSHA"],
@@ -1786,7 +1812,9 @@ def close(folder, s):
     )
     approved(folder, s)
     require(s["verified"] == s["head"], "Verification invalid")
-    transition(folder, s, "Done", "completed")
+    recovery = recovery or stage_recovery(folder, s)
+    transition(folder, s, "Done", "completed", recovery)
+    recovery.require_retry_reached()
     print(s["url"], s["mergeSHA"], "Done")
 
 
@@ -1919,7 +1947,7 @@ def review_files(s):
     return {name: git("hash-object", "--", name) for name in paths}
 
 
-def begin_rework(folder, s, version, *, archive_failure=None):
+def begin_rework(folder, s, version):
     require(not s.get("launcherRepair"), "Preserve the sealed launcher repair for investigation")
     require(s["phase"] in ("verification", "delivery", "implementation")
             and s["status"] == "In Progress" and "number" not in s
@@ -1930,18 +1958,30 @@ def begin_rework(folder, s, version, *, archive_failure=None):
     draft = review_files(s) if git("status", "--porcelain") else None
     check(s, draft=draft)
     git("merge-base", "--is-ancestor", s["base"], fetch_main(folder))
-    s["phase"] = "verification"
-    reassess(folder, s)
+    if not draft:
+        require(s["phase"] != "implementation"
+                and s["approval"] not in s.get("archiveRepairs", ())
+                and not any(entry.get("cleanApproval") == s["approval"]
+                            for entry in s.get("reworkHistory", ())),
+                "A clean rework already ran or is pending. Inspect the failed stage and prepare "
+                "a correction in the assigned worktree before rework.")
+    # Reassess before changing phase. Retain evidence until a new commit invalidates it.
+    reassess(folder, s, verify_evidence=False)
+    failures = [s.get("stages", {}).get(name, {}) for name in stages.PHASE_STAGES[s["phase"]]]
+    archive_failure = next((record["error"] for record in failures
+                            if record.get("status") == "failed" and record.get("category") == "application"), None)
     if archive_failure:
-        s.setdefault("archiveRepairs", []).append(s["approval"])
-        s["blocked"] = redact(str(archive_failure))
-    s.setdefault("reworkHistory", []).append(dict(head=s["head"], blocked=s.get("blocked"),
-                                                  implementation=s["implementation"]))
-    for field in ("verified", "verification", "delivery", "local", "localDigest"):
-        s.pop(field, None)
+        s["blocked"] = archive_failure
+    history = dict(head=s["head"], blocked=s.get("blocked"), implementation=s["implementation"])
+    if draft:
+        s["pendingDraft"] = draft_digest(s, draft)
+        s["reworkDraft"] = True
+    else:
+        history["cleanApproval"] = s["approval"]
+    s.setdefault("reworkHistory", []).append(history)
     s["phase"] = "implementation"
     save(folder, s)
-    return draft
+    return draft_files(s) if draft else None
 
 
 def draft_files(s, reported=None):
@@ -1957,6 +1997,18 @@ def draft_files(s, reported=None):
 
 def draft_digest(s, reported=None):
     return digest(policy.canonical([s["approval"], s["head"], list(draft_files(s, reported).items())]))
+
+
+def reviewed_draft(s):
+    receipt = s.get("reviewedDraft")
+    if not receipt:
+        return None
+    record = s["stages"][receipt["stage"]]
+    require(record["status"] == "completed" and s["pendingDraft"] == receipt["draft"]
+            and record["resultDigest"] == receipt["result"]
+            and stages.checksum(record["result"]) == receipt["result"],
+            "Saved draft review changed")
+    return record["result"]
 
 
 def stage_input(s, environment, *extra, producer=None):
@@ -1997,7 +2049,16 @@ def planning_review(folder, s, t, brief, recovery):
             return cached["result"]
     inputs = stage_input(s, environment, s.get("feedback"),
                          producer=["planning-review", PLANNING_REVIEW_CONTRACT])
-    return recovery.run("planning-review", inputs, lambda: session(folder, s, t, brief))
+
+    def review():
+        result = session(folder, s, t, brief)
+        try:
+            planning_result(result)
+        except RuntimeError as error:
+            raise stages.StageFailed(str(error), category="worker-output") from error
+        return result
+
+    return recovery.run("planning-review", inputs, review)
 
 
 def planning_result(result):
@@ -2138,6 +2199,8 @@ def recover_commit(folder, s, recovery):
         candidate["launcherCommit"] = dict(head=head(), tree=s["pendingTree"], result=s["pendingResult"],
                                            implementation=digest(report))
     del candidate["pendingTree"], candidate["pendingResult"]
+    for field in ("verified", "verification", "delivery", "local", "localDigest"):
+        candidate.pop(field, None)
     check(candidate)
     (folder / "implementation.md").write_text(report, encoding="utf8")
     recovery.reconcile("commit", commit_stage_input(s), None)
@@ -2199,14 +2262,30 @@ def admit_wee34(folder, s, version):
     show(folder, candidate)
 
 
+def stage_recovery(folder, s, retry=None):
+    trees = {}
+
+    def progress(name):
+        # Tool, prompt and environment changes can invalidate evidence. They do not
+        # erase failed attempts at the same code and approval checkpoint.
+        revision = s["head"]
+        if revision not in trees:
+            trees[revision] = git("rev-parse", f"{revision}^{{tree}}")
+        tree = trees[revision]
+        if name.startswith("archive-"):
+            return [tree]
+        return [s["base"], tree, s["inputs"], s.get("version"),
+                s.get("pendingDraft") if name in ("draft-review", "draft-repair") else None]
+
+    return stages.Recovery(folder, s, save, redact, retry, progress=progress)
+
+
 def workflow(folder, a):
     key = a.key
     state = folder / "state.json"
     s = json.loads(state.read_text(encoding="utf8"))
-    recovery = stages.Recovery(folder, s, save, redact, getattr(a, "retry_stage", None))
-    if recovery.retry:
-        record = s.get("stages", {}).get(recovery.retry, {})
-        require(record.get("status") in ("failed", "running"), "That stage is not awaiting a retry")
+    recovery = stage_recovery(folder, s, getattr(a, "retry_stage", None))
+    recovery.validate_retry(s["phase"])
     require(s["key"] == key and s["worktree"] == str(Path.cwd()), "Wrong ticket or worktree")
     require(type(s.get("auto")) is bool, "Invalid merge mode")
     validate_history(s)
@@ -2232,21 +2311,40 @@ def workflow(folder, a):
         if s.get("pendingTree"):
             check_launcher_bytes(s)
             validate_launcher_tree(s, s["pendingTree"], exact=True)
-    repair = a.action == "rework" and s["phase"] == "implementation" and bool(s.get("pendingDraft"))
+    repair_requested = a.action == "rework" and s["phase"] == "implementation" and bool(s.get("pendingDraft"))
     if s.get("pendingTree") or s.get("pendingDraft"):
-        require((a.action == "resume" or repair) and s["phase"] == "implementation", "Resume pending work first")
+        require((a.action == "resume" or repair_requested) and s["phase"] == "implementation",
+                "Resume pending work first")
         if s.get("pendingTree") and head() != s["head"]:
             recover_commit(folder, s, recovery)
-    if repair:
-        require(s["version"] == a.value and s["status"] == "In Progress" and "number" not in s,
-                "Rework requires the approved unpublished version")
+            recovery.require_retry_reached()
+    draft = None
+    if repair_requested:
+        require(s["version"] == a.value and s["status"] == "In Progress" and "number" not in s
+                and not s.get("launcherRepair") and not s.get("reviewedDraft"),
+                "Rework requires the approved unpublished version and a draft needing correction. "
+                "Resume a pending review or retry its failed stage.")
         approved(folder, s)
-        check(s)
-    draft = begin_rework(folder, s, a.value) if a.action == "rework" and not repair else None
-    if a.action == "resume" and s["phase"] in ("publish", "closing") and "number" in s \
-            and not s.get("revalidatingPR") and ticket(key)["state"]["name"] == "Done":
+        if s.get("reworkDraft"):
+            edits = review_files(s)
+            check(dict(s, pendingDraft=None), draft=edits)
+            seal = draft_digest(s, edits)
+            require(seal != s["pendingDraft"], "Draft unchanged. Resume the pending review or retry its failed stage.")
+            s["pendingDraft"] = seal
+            draft = draft_files(s)
+        else:
+            check(s)
+            s["repairDraft"] = True
+        save(folder, s)
+    elif a.action == "rework":
+        draft = begin_rework(folder, s, a.value)
+    repair = bool(s.get("repairDraft"))
+    if (a.action == "resume" and s["phase"] in ("publish", "closing") and "number" in s
+            and not s.get("revalidatingPR") and not s.get("pendingStatus")
+            and ticket(key)["state"]["name"] == "Done"):
         require(reconcile_done(folder, s), "Linear status changed")
         return
+    refreshed = False
     if s["phase"] in ("verification", "delivery", "publish", "closing"):
         require(s["status"] == "In Progress",
                 "Status does not match phase")
@@ -2262,15 +2360,13 @@ def workflow(folder, a):
                     s["previouslyArmed"] = True
             save(folder, s)
         if s.get("revalidatingPR"):
-            p = updatable_pr(s, head(), s["prEvidence"], s.get("pendingEvidence"))
-            if s.pop("pendingEvidence", None):
-                s["prEvidence"] = digest(p["body"].replace("\r\n", "\n").strip())
-                save(folder, s)
+            updatable_pr(s, head(), s["prEvidence"], s.get("pendingEvidence"))
         if changed or (s["phase"] == "delivery" and a.action == "resume"):
             require(a.action == "resume", "Resume to revalidate changes")
             refresh(folder, s)
+            refreshed = True
     if s["phase"] == "closing" and a.action == "resume":
-        close(folder, s)
+        close(folder, s, recovery)
         return
     require(s["phase"] not in ("done", "rejected", "closing"), s["phase"])
     if a.action == "reject":
@@ -2293,12 +2389,20 @@ def workflow(folder, a):
         eligible(t, s["status"], key)
         inputs = fingerprint(t)
         prior = s.get("lastRevision", {})
-        if inputs == s["inputs"] and (feedback == " ".join((s.get("blocked") or "").split())
+        context = [s["version"], s["head"], inputs]
+        unchanged = s.get("unchangedRevisions", {})
+        attempts = unchanged.get("feedback", ()) if unchanged.get("context") == context else ()
+        normalized = feedback.casefold()
+        if inputs == s["inputs"] and (normalized == " ".join((s.get("blocked") or "").split()).casefold()
+                                     or normalized in attempts
                                      or prior == dict(feedback=feedback, inputs=inputs)):
             print(key, "Review unchanged. Resolve the recorded blocker or supply new evidence.")
             if s["phase"] == "review":
                 show(folder, s)
             return
+        require(len(attempts) < stages.MAX_ATTEMPTS,
+                "Repeated revisions produced the same brief. Update the ticket with concrete changes "
+                "to requirements, acceptance criteria, or evidence, then revise the saved version.")
         previous = dict(phase=s["phase"], inputs=s["inputs"],
                         brief=(folder / "brief.md").read_text(encoding="utf8"))
         if s.get("decision"):
@@ -2326,10 +2430,14 @@ def workflow(folder, a):
         require(s.get("plan"), "Legacy brief. Revise before approval.")
         show(folder, s)
         return
-    while s["phase"] in ("planning", "implementation", "verification", "delivery"):
-        if s["phase"] == "verification":
+    # A command can advance through each phase once. Recovery from a failed
+    # verification stage never dispatches implementation in the same command.
+    for phase in ("planning", "implementation", "verification", "delivery"):
+        if s["phase"] != phase:
+            continue
+        if phase == "verification" and not refreshed:
             refresh(folder, s)
-        phase = s["phase"]
+            refreshed = True
         sealed = phase == "implementation" and s.get("pendingDraft")
         if sealed and draft is None and not repair:
             draft = draft_files(s)
@@ -2341,7 +2449,7 @@ def workflow(folder, a):
         else:
             brief = (folder / "brief.md").read_text(encoding="utf8") if s["revision"] else ""
         if phase == "implementation" and draft is None:
-            t = transition(folder, s, "In Progress", "started")
+            t = transition(folder, s, "In Progress", "started", recovery)
         if phase in ("verification", "delivery"):
             reassess(folder, s)
         if phase == "delivery":
@@ -2349,6 +2457,8 @@ def workflow(folder, a):
         staged = bool(s.get("pendingTree"))
         if staged:
             result = pending_result(folder, s)
+        elif sealed and s.get("reviewedDraft"):
+            result = reviewed_draft(s)
         elif phase == "planning":
             result = planning_review(folder, s, t, brief, recovery)
         else:
@@ -2359,28 +2469,19 @@ def workflow(folder, a):
                 launcher = s.get("launcherRepair")
                 if launcher:
                     archive_input.extend([s["base"], s["approvedDecision"], launcher])
-                try:
-                    units = recovery.run("archive-units", archive_input,
-                                         lambda: archive_units(s["head"]))
-                    _, paths = policy.changes(s["base"], s["head"])
-                    if launcher or any(path.startswith(("src/Reporting/Client/", "tests/Client/")) for path in paths):
-                        for name, script in (("archive-build", "build"), ("archive-client", "test:client")):
-                            supplements.append(recovery.run(
-                                name, archive_input, lambda: archive_units(s["head"], script)))
-                    if launcher:
-                        supplements.append(recovery.run("archive-launcher", archive_input,
-                            lambda: archive_units(s["head"], LAUNCHER_COMMAND, repair=launcher)))
-                except stages.StageFailed as error:
-                    if (launcher or error.category != "application" or "number" in s
-                            or not any(path.startswith("src/Reporting/") for path in
-                                       policy.changes(s["base"], s["head"])[1])
-                            or s["approval"] in s.get("archiveRepairs", [])):
-                        raise
-                    draft = begin_rework(folder, s, s["version"], archive_failure=error)
-                    continue
+                units = recovery.run("archive-units", archive_input,
+                                     lambda: archive_units(s["head"]))
+                _, paths = policy.changes(s["base"], s["head"])
+                if launcher or any(path.startswith(("src/Reporting/Client/", "tests/Client/")) for path in paths):
+                    for name, script in (("archive-build", "build"), ("archive-client", "test:client")):
+                        supplements.append(recovery.run(
+                            name, archive_input, lambda: archive_units(s["head"], script)))
+                if launcher:
+                    supplements.append(recovery.run("archive-launcher", archive_input,
+                        lambda: archive_units(s["head"], LAUNCHER_COMMAND, repair=launcher)))
             environment = agent_environment()
             prior = None
-            if sealed and draft and not s.get("launcherRepair"):
+            if sealed and draft and not (s.get("launcherRepair") or s.get("reworkDraft")):
                 completed = recovery.completed("implementation-review", stage_input(s, environment, None, []))
                 if completed:
                     prior = completed["result"]
@@ -2388,7 +2489,7 @@ def workflow(folder, a):
                 result = prior
             else:
                 name = "draft-repair" if repair else "draft-review" if draft else phase + "-review"
-                inputs = stage_input(s, environment, sealed or draft,
+                inputs = stage_input(s, environment, s.get("pendingDraft") or draft,
                                      [output_digest(entry["aggregated_output"])
                                       for entry in (units, *supplements) if entry is not None])
 
@@ -2396,14 +2497,23 @@ def workflow(folder, a):
                     checkpoint = session(folder, s, t, brief, draft=draft, units=units, supplements=supplements)
                     if draft:
                         check(s, draft=draft)
-                    if not checkpoint["ok"] and (phase != "implementation" or draft or not git("status", "--porcelain")):
+                    if not checkpoint["ok"] and (phase != "implementation" or draft or repair
+                                                 or not git("status", "--porcelain")):
                         s["blocked"] = checkpoint["report"]
                         raise stages.StageFailed(checkpoint["report"], category=phase)
+                    if (phase == "implementation" and checkpoint["ok"] and not s.get("launcherRepair")
+                            and git("status", "--porcelain") and checkpoint["paths"]
+                            and not git("diff", "--name-only", "--diff-filter=D", "HEAD")):
+                        seal = draft_digest(s, checkpoint["paths"])
+                        s["pendingDraft"] = seal
+                        s["reviewedDraft"] = dict(stage=name, draft=seal, result=stages.checksum(checkpoint))
+                        s.pop("repairDraft", None)
                     return checkpoint
 
                 result = recovery.run(name, inputs, review)
         if phase == "planning":
             plan = planning_result(result)
+            recovery.require_retry_reached()
         report = result["report"].replace("\r\n", "\n")
         require(
             head() == s["head"] and git("branch", "--show-current") == s["branch"],
@@ -2417,12 +2527,18 @@ def workflow(folder, a):
                 if (s["inputs"] == previous["inputs"] and report == brief
                         and plan == s.get("plan") and result["criteria"] == s["criteria"]
                         and result["ok"] == (previous["phase"] != "review" or not s.get("blocked"))):
+                    context = [s["version"], s["head"], s["inputs"]]
+                    unchanged = s.get("unchangedRevisions", {})
+                    attempts = unchanged.get("feedback", []) if unchanged.get("context") == context else []
+                    s["unchangedRevisions"] = dict(context=context,
+                                                   feedback=[*attempts, s["feedback"].casefold()])
                     s["phase"] = previous["phase"]
                     save(folder, s)
                     print(key, "Brief unchanged. Preserved the saved checkpoint and approval.")
                     if s["phase"] == "review":
                         show(folder, s)
                     return
+                s.pop("unchangedRevisions", None)
                 if previous.get("tier"):
                     s["priorTier"] = previous["tier"]
                 for field in ("legacyAttestation", "approvedAt", "decision", "approvedDecision"):
@@ -2479,8 +2595,11 @@ def workflow(folder, a):
                 validate_launcher_tree(s, s["pendingTree"], exact=True)
                 recovery.run("commit", commit_stage_input(s), lambda: ticket_commit(subject))
                 recover_commit(folder, s, recovery)
+                recovery.require_retry_reached()
                 draft = None
                 continue
+            if s.get("reviewedDraft"):
+                require(draft_digest(s, paths) == s["pendingDraft"], "Reviewed draft changed before staging")
             if not staged:
                 require(not git("diff", "--cached", "--name-only"), "Unexpected staged changes")
             if draft:
@@ -2498,6 +2617,9 @@ def workflow(folder, a):
                 require(all(git("rev-parse", ":" + path) == oid
                             for path, oid in expected.items()), "Staged bytes differ from draft")
             s.pop("pendingDraft", None)
+            s.pop("repairDraft", None)
+            s.pop("reworkDraft", None)
+            s.pop("reviewedDraft", None)
             s.update(pendingTree=git("write-tree"), pendingResult=digest(policy.canonical(result)))
             save(folder, s)
             recovery.run("commit", commit_stage_input(s), lambda: ticket_commit(subject))
@@ -2506,6 +2628,8 @@ def workflow(folder, a):
             draft = None
             repair = False
             s.update(head=head(), phase="verification")
+            for field in ("verified", "verification", "delivery", "local", "localDigest"):
+                s.pop(field, None)
         elif phase == "verification":
             clean()
             def review_commit():
@@ -2528,6 +2652,7 @@ def workflow(folder, a):
         else:
             clean()
             s["phase"] = "publish"
+        recovery.require_retry_reached()
         (folder / (phase + ".md")).write_text(report, encoding="utf8")
         s[phase] = digest(report)
         save(folder, s)
@@ -2541,8 +2666,9 @@ def workflow(folder, a):
             require(s["phase"] == "publish", "Base changed. Resume verification.")
         reassess(folder, s)
         publish(folder, s, check(s), approved(folder, s), recovery=recovery)
+        recovery.require_retry_reached()
         if s["phase"] == "closing":
-            close(folder, s)
+            close(folder, s, recovery)
 
 
 LAUNCHER_PATHS = ("workflow", "linear-plan.sh", "AGENTS.md", ".github/workflows",
@@ -2588,9 +2714,7 @@ def main():
     parser.add_argument("keys", nargs="*")
     parser.add_argument("--parallel", type=int)
     parser.add_argument("--auto-merge", action="store_true")
-    parser.add_argument("--retry-stage", choices=["planning-review", "archive-units", "archive-build", "archive-client", "archive-launcher",
-                        "draft-review", "draft-repair", "implementation-review", "commit-metadata", "commit", "verification-review",
-                        "commit-checks", "verification-scan", "delivery-review", "publication-scan", "branch-push", "pr-create"])
+    parser.add_argument("--retry-stage", choices=sorted(set().union(*stages.PHASE_STAGES.values())))
     a = parser.parse_args()
     if a.action == "preflight":
         require(not a.keys and a.parallel is None and not a.auto_merge and a.retry_stage is None,

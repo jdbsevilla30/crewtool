@@ -12,6 +12,30 @@ import tempfile
 
 
 MAX_ATTEMPTS = 2
+PHASE_STAGES = {
+    "creating": ("worktree-create",),
+    "planning": ("planning-review",),
+    "implementation": ("start-transition", "implementation-review", "draft-review", "draft-repair",
+                       "commit-metadata", "commit"),
+    "verification": ("archive-units", "archive-build", "archive-client", "archive-launcher",
+                     "verification-review", "commit-checks", "verification-scan"),
+    "delivery": ("delivery-review",),
+    "publish": ("publication-scan", "branch-push", "pr-create", "pr-edit", "auto-merge"),
+    "closing": ("close-transition",),
+}
+
+RESOLUTION = {
+    "application": "Inspect the failing tests, correct the approved code and verify the corrected commit.",
+    "configuration": "Correct the missing tool or runner configuration identified above.",
+    "dependencies": "Inspect dependency installation and correct registry access or the approved lockfile.",
+    "git": "Inspect the assigned checkout and correct the Git failure.",
+    "interrupted": "Inspect the worker or command log and reconcile any effects before retrying.",
+    "permissions": "Correct access for the runner account and validate the failing operation.",
+    "preflight": "Correct the reported worker setup problem.",
+    "worker-output": "Inspect the worker log and correct the output or evidence contract.",
+    "timeout": "Inspect the timed-out operation and confirm the service is healthy and its effects reconciled.",
+}
+
 
 
 class StageFailed(RuntimeError):
@@ -41,12 +65,62 @@ def environment(env, tools):
 
 
 class Recovery:
-    def __init__(self, folder, state, save, redact, retry=None):
+    def __init__(self, folder, state, save, redact, retry=None, *, progress=None):
         self.folder = folder
         self.state = state
         self.save = save
         self.redact = redact
         self.retry = retry
+        self.progress = progress
+        self.retried = False
+
+    def progress_key(self, name, inputs):
+        return checksum(self.progress(name) if self.progress else inputs)
+
+    def pending(self, name, fingerprint, progress):
+        record = self.state.get("stageFailures", {}).get(name, {}).get(progress)
+        if record is None:
+            legacy = self.state.get("stages", {}).get(name, {})
+            if legacy.get("status") in ("failed", "running") and legacy.get("input") == fingerprint:
+                return legacy
+        return record
+
+    def clear_failure(self, name, progress):
+        failures = self.state.get("stageFailures", {})
+        if name in failures:
+            failures[name].pop(progress, None)
+            if not failures[name]:
+                del failures[name]
+        if not failures:
+            self.state.pop("stageFailures", None)
+
+    def blocked(self, name, record, *, exhausted=False, persistent=False):
+        category = record.get("category", "interrupted")
+        detail = record.get("error") or "The previous execution was interrupted"
+        resolution = RESOLUTION.get(category, "Inspect the failing gate and correct the reported cause.")
+        checkpoint = f"resume {self.state.get('key', 'KEY')}"
+        if exhausted or persistent:
+            resolution = (f"Fix the underlying condition. {resolution} "
+                          f"Then use {checkpoint} with changed "
+                          f"{'checkpoint inputs' if exhausted or category == 'application' else 'stage inputs'}.")
+            if exhausted and category != "application":
+                resolution += " If the cause is external and the checkpoint cannot advance, escalate to the runner maintainer."
+        else:
+            resolution = f"{resolution} Then use {checkpoint} --retry-stage {name}."
+        return StageFailed(f"{name} ({category}): {detail}. {resolution}",
+                           persistent=exhausted or persistent, category=category)
+
+    def validate_retry(self, phase):
+        if not self.retry:
+            return
+        status = self.state.get("stages", {}).get(self.retry, {}).get("status")
+        pending = self.state.get("stageFailures", {}).get(self.retry)
+        if self.retry not in PHASE_STAGES.get(phase, ()) or not (pending or status in ("failed", "running")):
+            raise StageFailed(f"{self.retry} is not awaiting a retry in the {phase} phase.")
+
+    def require_retry_reached(self):
+        if self.retry and not self.retried:
+            raise StageFailed(f"{self.retry} was not reached. Inspect the current checkpoint with status.")
 
     def completed(self, name, inputs):
         record = self.state.get("stages", {}).get(name)
@@ -63,50 +137,72 @@ class Recovery:
             if completed["result"] != result:
                 raise StageFailed(f"{name}: observed result differs from stored evidence", persistent=True)
             return
-        records = self.state.setdefault("stages", {})
         fingerprint = checksum(inputs)
-        previous = records.get(name, {})
-        attempts = previous["attempts"] if previous.get("input") == fingerprint else 0
-        records[name] = dict(input=fingerprint, status="completed", attempts=attempts,
-                             result=result, resultDigest=checksum(result))
+        progress = self.progress_key(name, inputs)
+        previous = self.pending(name, fingerprint, progress) or {}
+        self.state.setdefault("stages", {})[name] = dict(
+            input=fingerprint, status="completed", attempts=previous.get("attempts", 0),
+            result=result, resultDigest=checksum(result))
+        self.clear_failure(name, progress)
+        if name == self.retry:
+            self.retried = True
         self.save(self.folder, self.state)
 
     def run(self, name, inputs, execute):
-        records = self.state.setdefault("stages", {})
+        completed = self.completed(name, inputs)
+        if completed:
+            return completed["result"]
+        if self.retry and not self.retried and name != self.retry:
+            raise StageFailed(f"{name} must run before {self.retry}. Resume the current checkpoint.")
+        if name == self.retry:
+            self.retried = True
+
         fingerprint = checksum(inputs)
-        record = records.get(name)
-        if record and record["input"] == fingerprint:
-            completed = self.completed(name, inputs)
-            if completed:
-                return completed["result"]
-            category = record.get("category", "workflow")
-            checkpoint = f"resume {self.state.get('key', 'KEY')}"
-            detail = f"{name} ({category}): {record.get('error', 'interrupted')}"
-            if record.get("persistent") or record["attempts"] >= MAX_ATTEMPTS:
-                raise StageFailed(f"{detail}. Fix the underlying condition, then use {checkpoint} "
-                                  "with changed stage inputs.", category=category)
-            if self.retry != name:
-                raise StageFailed(f"{detail}. After correcting it, use {checkpoint} "
-                                  f"--retry-stage {name}.", category=category)
-            attempt = record["attempts"] + 1
-        else:
-            attempt = 1
+        progress = self.progress_key(name, inputs)
+        previous = self.pending(name, fingerprint, progress)
+        attempt = 1
+        if previous:
+            same_input = previous["input"] == fingerprint
+            category = previous.get("category")
+            if previous["attempts"] >= MAX_ATTEMPTS:
+                raise self.blocked(name, previous, exhausted=True)
+            if category == "application" or (previous.get("persistent") and same_input):
+                raise self.blocked(name, previous, persistent=True)
+            if self.retry != name and same_input:
+                raise self.blocked(name, previous)
+            attempt = previous["attempts"] + 1
 
         record = dict(input=fingerprint, status="running", attempts=attempt)
-        records[name] = record
+        self.state.setdefault("stages", {})[name] = record
+        self.state.setdefault("stageFailures", {}).setdefault(name, {})[progress] = record
         self.save(self.folder, self.state)
         try:
             result = execute()
             encoded = json.dumps(result, ensure_ascii=False)
             if self.redact(encoded) != encoded:
-                raise StageFailed("stage output contains a credential-like value", persistent=True)
+                raise StageFailed("stage output contains a credential-like value", persistent=True,
+                                  category="worker-output")
         except Exception as error:
+            if isinstance(error, StageFailed):
+                category = error.category
+            elif isinstance(error, (ConnectionError, TimeoutError, subprocess.TimeoutExpired)):
+                category = "timeout"
+            elif isinstance(error, PermissionError):
+                category = "permissions"
+            elif isinstance(error, FileNotFoundError):
+                category = "configuration"
+            else:
+                category = "workflow"
             record.update(status="failed", error=self.redact(str(error))[:600],
                           persistent=isinstance(error, StageFailed) and error.persistent,
-                          category=error.category if isinstance(error, StageFailed) else "workflow")
+                          category=category)
             self.save(self.folder, self.state)
+            if attempt >= MAX_ATTEMPTS:
+                raise self.blocked(name, record, exhausted=True) from error
             raise
-        record.update(status="completed", result=result, resultDigest=checksum(result))
+        self.state["stages"][name] = dict(input=fingerprint, status="completed", attempts=attempt,
+                                         result=result, resultDigest=checksum(result))
+        self.clear_failure(name, progress)
         self.save(self.folder, self.state)
         return result
 
