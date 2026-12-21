@@ -1,0 +1,6 @@
+{
+  "name": "crewtool",
+  "version": "0.1.0",
+  "description": "Private Linear planning, implementation, verification and pull request orchestration.",
+  "skills": "./skills/"
+}

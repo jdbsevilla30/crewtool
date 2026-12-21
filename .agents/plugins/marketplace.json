@@ -1,0 +1,20 @@
+{
+  "name": "crewtool-private",
+  "interface": {
+    "displayName": "Crewtool Private"
+  },
+  "plugins": [
+    {
+      "name": "crewtool",
+      "source": {
+        "source": "local",
+        "path": "./plugins/crewtool"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

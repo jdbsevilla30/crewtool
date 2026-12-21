@@ -1,0 +1,47 @@
+# Crewtool
+
+Crewtool runs the Linear planning, approval, implementation, verification and PR lifecycle from a personal plugin. The plugin and marketplace definitions live in this private repository. A target checkout keeps its own tracked rules, test commands and CI.
+
+## Install
+
+Clone this private repository outside your project checkouts. From your shell, register the clone as a personal marketplace in each client:
+
+    codex plugin marketplace add /absolute/path/to/crewtool
+    codex plugin add crewtool@crewtool-private
+    claude plugin marketplace add /absolute/path/to/crewtool
+
+From each checkout where you want the Claude Code skills, install with local scope:
+
+    claude plugin install crewtool@crewtool-private --scope local
+
+Verify that Git ignores `.claude/settings.local.json`. Codex installs into your user configuration. Both clients use the wrapper's local opt-in to decide where it can run. Restart open client sessions after installation.
+
+## Choose a repository
+
+These commands work from any directory. Use the installed plugin's `crewtool.py` path in the skills, or run the same script from your private clone.
+
+    python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project enable --profile legacy
+    python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project info
+    python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project workflow preflight
+    python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project workflow status TEAM-123
+
+Use `disable` to revoke opt-in. The allowlist lives in `~/.crewtool/repositories`, keyed to the local Git common directory. Enabling a worktree opts in its sibling worktrees too. Each entry pins the plugin files and the GitHub origin. Changing the plugin or remote requires explicit enrollment again. The runner reuses ticket state under the target Git common directory.
+
+## Profiles
+
+- `legacy` is restricted to the original project and preserves its tiers and hosted evidence contract. The plugin ships the workflow and phase instructions. The project still supplies its npm scripts, CI, and project rules. One-off recovery of archived incidents requires the original private launcher. Existing checkouts can continue to use the embedded launcher during migration.
+- `guarded-npm` can be enabled for another GitHub checkout. Workflow use requires a published `origin/main`, a root `npm test` script, the Linear states Ready for AI, In Progress and Done, and `.github/workflows/conventions.yml`. The pull request workflow must use the run title `PR <number> at <base SHA>..<head SHA>` and report jobs named `conventions` and `Automated tests`. Keep the workflow on a trusted main branch, run commit checks and npm test, and require both checks before manually creating a merge commit. The exact reviewed base and head must be the merge parents. This profile uses Guarded and manual merge. Review changes to hosted CI separately from these ticket runs. Repositories with different test or hosted evidence contracts need a profile for those contracts.
+
+## Run a ticket
+
+Use the installed project-plan or project-implement skill to start or continue a ticket. In Claude Code the commands appear as `/crewtool:project-plan` and `/crewtool:project-implement`. Codex can select the skills from its plugin. Both clients delegate the actual phases to the same native Codex CLI worker, preserving the wrapper's restricted sandbox and authenticated command evidence. Keep Git, GitHub CLI, Python, Node/npm, Codex CLI and gitleaks available locally. Set `LINEAR_API_KEY` in the host environment. The application profile also needs its project SDKs.
+
+The workflow still requires a human to approve the precise brief version and tier. Publication writes the normal PR and Linear evidence visible to collaborators. Plugin code, credentials and private registration stay out of the target Git history. Any launcher copies already committed to target history remain available there.
+
+## Development
+
+    python -B -m unittest discover -s plugins/crewtool/workflow
+    python -B -m unittest discover -s tests
+    claude plugin validate .
+
+The workflow tests use disposable Git repositories and mocked external services.

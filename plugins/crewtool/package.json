@@ -1,0 +1,20 @@
+{
+  "name": "crewtool-workflow",
+  "private": true,
+  "scripts": {
+    "test": "dotnet test && python -B -m unittest discover -s workflow",
+    "test:client": "node --test tests/Client/*.test.mjs",
+    "build": "tsc -p src/Reporting/Client && vite build src/Reporting/Client --outDir ../wwwroot --emptyOutDir"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "jsdom": "26.1.0",
+    "typescript": "^6",
+    "vite": "^8"
+  }
+}
