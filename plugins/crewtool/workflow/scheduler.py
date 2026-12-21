@@ -110,6 +110,8 @@ def worker(root, a):
         if (folder / "running").exists():
             raise FileExistsError("Legacy running lock exists")
         s = read(folder)
+        if getattr(a, "retry_stage", None):
+            w.stages.Recovery(folder, s, w.save, w.redact, a.retry_stage).validate_retry(s.get("phase"))
         if a.action == "wake" and s.get("phase") != "queued":
             return
         if a.action == "/project-plan":
@@ -155,14 +157,17 @@ def worker(root, a):
         w.require(s["branch"] == "feature/" + a.key, "Unexpected ticket branch")
         if a.action == "reconcile":
             w.require(s["phase"] in ("publish", "closing"), "Dependency phase changed")
-        if s["phase"] == "creating" and not tree.exists():
-            if a.action == "resume":
-                base = w.fetch_main(folder)
-                if getattr(a, "launcher_base", None) and base != a.launcher_base:
-                    w.require_published_launcher(base)
-                s.update(base=base, head=base)
-                w.save(folder, s)
-            w.git("worktree", "add", "--no-track", "-b", s["branch"], str(tree), s["base"])
+        if s["phase"] == "creating":
+            creation = w.stages.Recovery(folder, s, w.save, w.redact, getattr(a, "retry_stage", None))
+            creation.validate_retry(s["phase"])
+            creation_input = [s["repo"], str(tree), s["branch"], s["base"]]
+            if not tree.exists():
+                def create():
+                    w.git("worktree", "add", "--no-track", "-b", s["branch"], str(tree), s["base"])
+
+                w.require(not creation.completed("worktree-create", creation_input),
+                          "The assigned worktree disappeared. Inspect its Git registration.")
+                creation.run("worktree-create", creation_input, create)
         try:
             os.chdir(tree)
             w.require(Path(w.git("rev-parse", "--git-common-dir")).resolve() == root.parent
@@ -174,8 +179,11 @@ def worker(root, a):
                 return
             if s["phase"] == "creating":
                 w.check(s)
+                creation.reconcile("worktree-create", creation_input, None)
+                creation.require_retry_reached()
                 s["phase"] = "planning"
                 w.save(folder, s)
+                a = SimpleNamespace(**dict(vars(a), retry_stage=None))
             w.workflow(folder, a)
         finally:
             os.chdir(original)
@@ -209,10 +217,13 @@ def status(root, key):
         print("Saved staged tree. Commit recovery pending.")
     if s.get("blocked"):
         print(w.redact(s["blocked"]))
+    recovery = w.stages.Recovery(root / key, s, w.save, w.redact)
     for name, record in s.get("stages", {}).items():
         print(name, record["status"], "attempts", record["attempts"])
-        if record.get("error"):
-            print(w.redact(record["error"]))
+        if record["status"] in ("failed", "running"):
+            print(w.redact(str(recovery.blocked(
+                name, record, exhausted=record["attempts"] >= w.stages.MAX_ATTEMPTS,
+                persistent=record.get("persistent") or record.get("category") == "application"))))
 
 
 def schedule(a):

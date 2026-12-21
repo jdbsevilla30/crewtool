@@ -701,6 +701,9 @@ class Workflow(unittest.TestCase):
     def approve(self):
         self.invoke("approve", self.state()["version"], tier="guarded")
 
+    def approve_through_dispatch(self):
+        self.dispatch("approve", self.state()["version"], False, "guarded")
+
     def test_gate(self):
         with patch.object(w, "ticket", side_effect=OSError):
             self.assertRaises(OSError, self.invoke)
@@ -849,24 +852,89 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.archive_calls, 0)
         self.assertEqual(self.events.count("implementation"), 1)
 
-    def test_confirmed_application_failure_repairs_and_resumes(self):
+    def test_application_failure_stops_at_verification_until_explicit_correction(self):
         self.target = Path("src/Reporting/fixture.cs")
         self.invoke()
-
-        def archive(revision):
-            if self.edit == "initial":
-                self.edit = "corrected"
-                raise w.stages.StageFailed("Failed: 1, Passed: 3", category="application")
-            return unit_result(revision)
-
-        self.edit = "initial"
-        with patch.object(w, "archive_units", side_effect=archive) as run_archive:
-            self.dispatch("approve", self.state()["version"], False, "guarded")
-        state = self.state()
-        self.assertEqual(state["archiveRepairs"], [state["approval"]])
-        self.assertEqual(state["phase"], "publish")
-        self.assertEqual(run_archive.call_count, 2)
+        error = w.stages.StageFailed("Failed: 1, Passed: 3", category="application")
+        with patch.object(w, "archive_units", side_effect=error) as archive:
+            with self.assertRaisesRegex(RuntimeError, "Failed: 1"):
+                self.approve_through_dispatch()
+            state = self.state()
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "correct the approved code"):
+                    self.dispatch("resume", None, False, None, "archive-units")
+            archive.assert_called_once_with(state["head"])
+        self.assertEqual(self.events, ["planning", "implementation"])
+        self.assertEqual(self.state()["phase"], "verification")
+        self.edit = "corrected"
+        self.invoke("rework", state["approval"])
+        self.assertEqual(self.state()["phase"], "publish")
+        self.assertEqual(self.state()["approval"], state["approval"])
         self.assertEqual(self.events, ["planning", "implementation", "implementation", "verification", "delivery"])
+
+    def test_repeated_application_failure_needs_a_new_correction_after_clean_rework(self):
+        self.target = Path("src/Reporting/fixture.cs")
+        self.invoke()
+        failure = w.stages.StageFailed("Failed: 1, Passed: 3", category="application")
+        with patch.object(w, "archive_units", side_effect=failure) as archive:
+            with self.assertRaisesRegex(RuntimeError, "Failed: 1"):
+                self.approve_through_dispatch()
+            token = self.state()["approval"]
+            self.edit = "first correction"
+            with self.assertRaisesRegex(RuntimeError, "Failed: 1"):
+                self.dispatch("rework", token, False, None)
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "clean rework already ran"):
+                    self.dispatch("rework", token, False, None)
+            self.assertEqual(archive.call_count, 2)
+        self.assertEqual(self.events, ["planning", "implementation", "implementation"])
+        self.assertEqual(self.state()["phase"], "verification")
+
+    def test_failed_review_is_bounded_across_runner_environment_changes(self):
+        self.invoke()
+        self.failed_phase = "verification"
+        with self.assertRaisesRegex(RuntimeError, "AC1 report verification"):
+            self.approve()
+        original = self.state()
+        for env in ("different runner", "yet another runner", "different runner"):
+            with patch.object(w, "agent_environment", return_value=env):
+                with self.assertRaisesRegex(RuntimeError, r"(?s)verification-review .*Fix the underlying condition"):
+                    self.invoke("resume")
+        final = self.state()
+        self.assertEqual(final["stages"]["verification-review"]["attempts"], 2)
+        self.assertEqual(final["stages"]["archive-units"], original["stages"]["archive-units"])
+        self.assertEqual(final["implementation"], original["implementation"])
+        self.assertEqual(final["approval"], original["approval"])
+        self.assertEqual(self.events, ["planning", "implementation", "verification", "verification"])
+
+    def test_unchanged_revision_feedback_cannot_cycle_through_planning(self):
+        self.invoke()
+        original = self.state()
+        self.invoke("revise", "First concern")
+        self.invoke("revise", "Second concern")
+        for feedback in ("FIRST CONCERN", "Second concern"):
+            self.invoke("revise", feedback)
+        with self.assertRaisesRegex(RuntimeError, "Repeated revisions produced the same brief"):
+            self.invoke("revise", "Same concern with different wording")
+        self.assertEqual(self.state()["version"], original["version"])
+        self.assertEqual(self.events, ["planning"] * 3)
+        self.issue["description"] = "Scope and evidence updated"
+        self.invoke("revise", "Review changed ticket scope")
+        self.assertNotEqual(self.state()["version"], original["version"])
+        self.assertEqual(self.events, ["planning"] * 4)
+
+    def test_retry_for_an_inactive_stage_never_dispatches_a_worker(self):
+        self.invoke()
+        self.failed_phase = "verification"
+        with self.assertRaises(RuntimeError):
+            self.approve()
+        state = self.state()
+        state["stages"]["planning-review"]["status"] = "failed"
+        w.save(self.folder, state)
+        with self.assertRaisesRegex(RuntimeError, "not awaiting a retry in the verification phase"):
+            self.invoke("resume", retry_stage="planning-review")
+        self.assertEqual(self.events, ["planning", "implementation", "verification"])
+        self.assertEqual(self.state(), state)
 
     def test_external_failure_preserves_checkpoint_and_never_reworks(self):
         self.target = Path("src/Reporting/fixture.cs")
@@ -1291,6 +1359,26 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.events.count("planning"), 1)
         self.assertEqual(self.events.count("implementation"), 1)
 
+    def test_interrupted_checkpoint_resumes_saved_implementation_before_commit(self):
+        self.invoke()
+        real_save = w.save
+
+        def stop_after_review(folder, state):
+            real_save(folder, state)
+            if state.get("reviewedDraft"):
+                raise KeyboardInterrupt
+
+        with patch.object(w, "save", side_effect=stop_after_review):
+            with self.assertRaises(KeyboardInterrupt):
+                self.approve()
+        saved = self.state()
+        self.assertEqual(saved["phase"], "implementation")
+        self.assertIn("pendingDraft", saved)
+        self.assertEqual(saved["stages"]["implementation-review"]["status"], "completed")
+        self.invoke("resume")
+        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
+        self.assertEqual(self.state()["phase"], "publish")
+
     def test_retry_failed_commit_only_with_unchanged_index(self):
         self.invoke()
         with patch.object(w, "ticket_commit", side_effect=RuntimeError("missing identity")):
@@ -1359,6 +1447,39 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
         self.assertEqual(sum(args[:2] == ("git", "push") for args in self.commands), 1)
         self.assertEqual(sum(args[:3] == ("gh", "pr", "create") for args in self.commands), 2)
+
+    def test_repeated_linear_failures_never_start_implementation(self):
+        self.invoke()
+        with patch.object(w, "linear", side_effect=TimeoutError("Linear unavailable")) as update:
+            with self.assertRaises(TimeoutError):
+                self.approve()
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "--retry-stage start-transition"):
+                    self.invoke("resume")
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "Fix the underlying condition"):
+                    self.invoke("resume", retry_stage="start-transition")
+            self.assertEqual(update.call_count, 2)
+        self.assertEqual(self.events, ["planning"])
+        self.assertEqual(self.state()["phase"], "implementation")
+        self.assertEqual(self.issue["state"]["name"], "Ready for AI")
+
+    def test_repeated_auto_merge_failure_is_bounded(self):
+        self.invoke(auto=True)
+        (self.folder.parent / "approved-ci.json").write_text(
+            '{"test/example":{"main":["conventions","Automated tests"]}}'
+        )
+        self.denied = True
+        self.approve()
+        for _ in range(3):
+            self.invoke("resume")
+        self.assertEqual(sum(args[:2] == ("api", "graphql") for args in self.commands), 1)
+        self.invoke("resume", retry_stage="auto-merge")
+        for _ in range(3):
+            self.invoke("resume", retry_stage="auto-merge")
+        self.assertEqual(sum(args[:2] == ("api", "graphql") for args in self.commands), 2)
+        self.assertIn("Fix the underlying condition", self.state()["mergeBlocker"])
+        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
 
     def test_transition_recovery(self):
         self.invoke()
@@ -1505,6 +1626,31 @@ if __name__ == "__main__":
         self.assertEqual(state("EX-4")["phase"], "review")
         self.assertNotIn("decision", state("EX-4"))
 
+    def test_repeated_worktree_failure_never_launches_planning(self):
+        real_git = w.git
+        attempts = []
+
+        def unavailable(*args):
+            if args[:2] == ("worktree", "add"):
+                attempts.append(args)
+                raise RuntimeError("worktree storage unavailable")
+            return real_git(*args)
+
+        with patch.object(w, "git", side_effect=unavailable):
+            with self.assertRaisesRegex(RuntimeError, "worktree storage unavailable"):
+                self.invoke()
+            self.invoke()
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "--retry-stage worktree-create"):
+                    self.invoke("resume")
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "Fix the underlying condition"):
+                    self.invoke("resume", retry_stage="worktree-create")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(self.state()["phase"], "creating")
+        self.assertEqual(self.events, [])
+
     def test_interrupted_creation_and_dirty_resume(self):
         with patch.object(w, "check", side_effect=TimeoutError):
             self.assertRaises(TimeoutError, self.invoke)
@@ -1567,7 +1713,8 @@ if __name__ == "__main__":
             self.assertRaises(TimeoutError, self.invoke, "resume")
         self.invoke("resume")
         self.assertEqual(self.events.count("verification"), 2)
-        self.assertEqual(self.commands[-1][:3], ("gh", "pr", "edit"))
+        self.assertEqual(sum(args[:3] == ("gh", "pr", "edit") for args in self.commands), 1)
+        self.assertEqual(self.state()["stages"]["pr-edit"]["status"], "completed")
         self.assertEqual(self.state()["verified"], w.git("-C", tree, "rev-parse", "HEAD"))
 
     def test_revalidate(self):
@@ -1659,7 +1806,7 @@ class LauncherRecovery(unittest.TestCase):
             "The changes stay within approved scope. No shared-file conflicts were reported.\n\n"
             "**AC1 fails.** Both Unix launchers are committed as `100644`. "
             "The approved implementation requires `100755`. Line endings are correct.\n\n"
-            "**AC2–AC3** have implementation and simulated test coverage.\n"
+            "**AC2â€“AC3** have implementation and simulated test coverage.\n"
         )
         blocked = (
             "## Implementation checkpoint\n\n"
@@ -1667,7 +1814,7 @@ class LauncherRecovery(unittest.TestCase):
             "extracted paths containing spaces, and loopback port release after shutdown. Preserved the "
             "previous commit and existing changelog entry.\n\n"
             "Commit: test(launcher): cover executable modes and startup lifecycle (WEE-35)\n\n"
-            "**Blocker — AC1**\n\n"
+            "**Blocker â€” AC1**\n\n"
             "Both Unix launchers remain committed as `100644`. Windows file-mode tracking is disabled "
             "and this implementation phase prohibits staging. The wrapper must apply "
             "`git add --chmod=+x -- START.command START.sh` when staging the correction "
@@ -1751,9 +1898,9 @@ class LauncherRecovery(unittest.TestCase):
             (missing + "\n**Correction.** AC1 passed. Build failure was the only blocker.\n", self.s["blocked"]),
             (missing, self.s["blocked"] + "\n**Correction.** The blocker was unrelated configuration.\n"),
             (missing.replace("**AC1 fails.**", "**AC1 passes.**"), self.s["blocked"]),
-            (missing, self.s["blocked"].replace("**Blocker — AC1**", "**Blocker — AC3**")),
-            (missing, self.s["blocked"].replace("**Blocker — AC1**",
-                                                "**Blocker — AC1**\n\n" + misleading)),
+            (missing, self.s["blocked"].replace("**Blocker â€” AC1**", "**Blocker â€” AC3**")),
+            (missing, self.s["blocked"].replace("**Blocker â€” AC1**",
+                                                "**Blocker â€” AC1**\n\n" + misleading)),
             (missing, "Cannot stage executable modes for START.command. START.sh is executable."),
             (missing, "Cannot stage executable modes for START.command and START.sh (100755 to 100644)"),
             ("Executable modes missing for START.command only", self.s["blocked"]),
