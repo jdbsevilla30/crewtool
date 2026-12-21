@@ -1,6 +1,6 @@
 # Crewtool
 
-Crewtool runs the Linear planning, approval, implementation, verification and PR lifecycle from a personal plugin. The plugin and marketplace definitions live in this private repository. A target checkout keeps its own tracked rules, test commands and CI.
+Crewtool runs Linear defect intake, ticket refinement, planning, approval, implementation, verification and PR delivery from a personal plugin. The plugin and marketplace definitions live in this private repository. A target checkout keeps its own tracked rules, test commands and CI.
 
 ## Install
 
@@ -34,7 +34,11 @@ Use `disable` to revoke opt-in. The allowlist lives in `~/.crewtool/repositories
 
 ## Run a ticket
 
-Use the installed project-plan or project-implement skill to start or continue a ticket. In Claude Code the commands appear as `/crewtool:project-plan` and `/crewtool:project-implement`. Codex can select the skills from its plugin. Both clients delegate the actual phases to the same native Codex CLI worker, preserving the wrapper's restricted sandbox and authenticated command evidence. Keep Git, GitHub CLI, Python, Node/npm, Codex CLI and gitleaks available locally. Set `LINEAR_API_KEY` in the host environment. The application profile also needs its project SDKs.
+- `report-issue` investigates a defect, checks for duplicates and requests approval of an exact Backlog draft before filing and exporting it.
+- `project-refine` reviews an existing Linear ticket read-only and maps proposed acceptance criteria to evidence before planning.
+- `project-plan` prepares a versioned brief and `project-implement` continues an existing checkpoint.
+
+In Claude Code use the `/crewtool:` prefix for each skill. In Codex select the skills from the Crewtool plugin. Defect intake and ticket refinement use the active client's authenticated Linear connector. Planning and implementation use the same native Codex CLI worker, preserving the wrapper's restricted sandbox and authenticated command evidence. Keep Git, GitHub CLI, Python, Node/npm, Codex CLI and gitleaks available locally. Set `LINEAR_API_KEY` in the host environment. The application profile also needs its project SDKs.
 
 The workflow still requires a human to approve the precise brief version and tier. Publication writes the normal PR and Linear evidence visible to collaborators. Plugin code, credentials and private registration stay out of the target Git history. Any launcher copies already committed to target history remain available there.
 

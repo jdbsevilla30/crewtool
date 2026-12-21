@@ -7,7 +7,7 @@
     {
       "name": "crewtool",
       "source": "./plugins/crewtool",
-      "description": "Private Linear planning, implementation, verification and pull request orchestration."
+      "description": "Private Linear defect intake, ticket refinement, planning, implementation, verification and pull request orchestration."
     }
   ],
   "description": "Personal Crewtool workflow plugins."
