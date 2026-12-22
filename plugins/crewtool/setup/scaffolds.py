@@ -153,7 +153,9 @@ def _check_source(directory, source):
             or any(part.lower() == "node_modules" or part.endswith(".") or _reserved(part)
                    for part in name.split("/"))):
         raise ValueError("Unsafe local npm source")
-    if not _ordinary(directory / name):
+    path = directory / name
+    _require_exact_case(directory, path)
+    if not _ordinary(path):
         raise ValueError("Missing local npm source")
 
 
@@ -220,6 +222,7 @@ def _custom(root, cwd, command):
 
     def read(name):
         path = directory / name
+        _require_exact_case(directory, path)
         if not _ordinary(path):
             raise ValueError(f"Missing {name}")
         data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=project.unique)
@@ -233,7 +236,8 @@ def _custom(root, cwd, command):
             or scripts.get("test") != json.loads(_template("node/package.json"))["scripts"]["test"]):
         raise ValueError("Expected locked npm ci and node --test")
     _check_lock(directory, package, lock)
-    if not any(_ordinary(path) for path in directory.glob("*.test.js")):
+    if not any(fnmatchcase(path.name, "*.test.js") and _ordinary(path)
+               for path in directory.iterdir()):
         raise ValueError("Missing Node tests")
 
 
@@ -252,6 +256,7 @@ def _write(root, files):
     index = root / OWNERS
     previous = {}
     try:
+        _require_exact_case(root, index)
         if _ordinary(index):
             raw = index.read_bytes()
             previous = json.loads(raw)["files"]
@@ -267,6 +272,7 @@ def _write(root, files):
     for name in files:
         path = root / name
         try:
+            _require_exact_case(root, path)
             if _ordinary(path):
                 existing.add(name)
                 if previous.get(name) != _digest(name, path.read_bytes()):
@@ -331,8 +337,11 @@ def generate(root, setup, *, custom=False):
     try:
         _require_exact_case(root, root / cwd)
         # npm gives shrinkwrap precedence over the reviewed package-lock.json.
-        if node and _ordinary(root / cwd / "npm-shrinkwrap.json"):
-            raise ValueError("Unexpected npm shrinkwrap")
+        if node:
+            shrinkwrap = root / cwd / "npm-shrinkwrap.json"
+            _require_exact_case(root, shrinkwrap)
+            if _ordinary(shrinkwrap):
+                raise ValueError("Unexpected npm shrinkwrap")
         if custom:
             _custom(root, cwd, command)
     except FileExistsError as error:

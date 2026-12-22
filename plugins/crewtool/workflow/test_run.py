@@ -3267,6 +3267,39 @@ class SetupScaffoldTests(unittest.TestCase):
         setup["project"]["cwd"] = "Apps"
         self.assertEqual(self.generate(self.root, setup, custom=True), [])
 
+    def test_generated_destinations_reject_wrong_case_before_writing(self):
+        workflow = self.root / ".GitHub" / "workflows"
+        workflow.mkdir(parents=True)
+        (workflow / "checks.yml").write_text("existing", encoding="utf8")
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "Incorrect case in project path"):
+            self.generate(self.root, self.python)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_custom_node_requires_exact_input_case_before_writing(self):
+        entry = self.locked_tarball("example")
+        self.write_custom_node({"dependencies": {"example": "1.0.0"}},
+                               {"node_modules/example": entry})
+        directory = self.root / "apps" / "ui"
+        for name, alternate in (("package.json", "Package.json"),
+                                ("package-lock.json", "Package-lock.json"),
+                                ("example.tgz", "Example.tgz")):
+            with self.subTest(name=name):
+                fixture = directory / name
+                intermediate = directory / "rename-temporary"
+                renamed = directory / alternate
+                fixture.rename(intermediate)
+                intermediate.rename(renamed)
+                before = self.snapshot()
+                try:
+                    with self.assertRaisesRegex(ValueError, "Incorrect case in project path"):
+                        self.generate(self.root, self.node, custom=True)
+                    self.assertEqual(self.snapshot(), before)
+                finally:
+                    renamed.rename(intermediate)
+                    intermediate.rename(fixture)
+        self.assertEqual(self.generate(self.root, self.node, custom=True), [])
+
     def test_custom_node_checks_locked_versions_before_publication(self):
         def dependency(key, requested, locked):
             root = {key: {"example": requested}}
