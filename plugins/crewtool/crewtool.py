@@ -55,7 +55,8 @@ def checkout(path):
 
 
 def install_digest():
-    paths = [PACKAGE / "crewtool.py", PACKAGE / "workflow/replay.py"]
+    paths = [PACKAGE / "crewtool.py", PACKAGE / "workflow/replay.py",
+             PACKAGE / "setup/plan.py", PACKAGE / "workflow/capabilities.py"]
     paths.extend(PACKAGE / "workflow" / name for name in
                  ("run.py", "scheduler.py", "conventions.py", "tier_policy.py", "stages.py", "usage.md",
                   "project_schema.py", "project.py", "implementation.py", "routing.py", "providers.py",
