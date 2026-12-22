@@ -1,0 +1,6 @@
+﻿{
+  "test": ["python", "-B", "-m", "unittest", "discover", "-s", "plugins/crewtool/workflow"],
+  "workflow": "crewtool-checks.yml",
+  "jobs": ["Crewtool tests"],
+  "linearStates": ["Todo", "In Progress", "Done"]
+}
