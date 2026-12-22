@@ -9,4 +9,6 @@ Find crewtool.py two directories above this SKILL.md in the installed Crewtool p
 
 For configured projects, require Guarded verification and manual merge. Report the archive result and each required hosted job for the reviewed revision. Follow the [configured project guide](../../workflow/usage.md#configured-projects) when the target or its verification contract changes.
 
+Use the [replanning guide](../../workflow/usage.md#replanning-after-a-prerequisite-merge) when a configured ticket stops before any implementation edits and the missing prerequisite lands on the published target. Present the new exact review before seeking approval.
+
 Use workflow status KEY for a read-only checkpoint report. For a pending review, use workflow approve KEY FULL_VERSION TIER only with the user's explicit approval of that exact version and eligible tier. Resume across conversations with the saved decision and preserve the wrapper's gates. Use the reported recovery action and retry only the named stage after correcting its cause. Escalate an exhausted checkpoint with its observed failure and next action. Never infer a tier, enable a checkout through this skill, implement directly, or publish outside the wrapper. Report the observed state, verification and PR evidence the wrapper returned.

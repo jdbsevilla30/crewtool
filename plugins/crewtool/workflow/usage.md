@@ -148,6 +148,16 @@ The wrapper saves the approved brief and acceptance IDs beside the checkpoint. M
 
 The wrapper verifies draft bytes and staged trees before retrying. After an interruption following a commit it verifies the parent, tree, message and implementation transcript before continuing to verification. Changed evidence requires inspection.
 
+### Replanning after a prerequisite merge
+
+For a configured ticket blocked in its first implementation review, the wrapper can fast-forward the assigned worktree to the published target and plan again. Use this when a shared prerequisite lands after the original approval. The worktree must be clean at its original baseline, with no saved draft, ticket commit, or published branch. The tracked project contract and Linear ticket inputs must still match.
+
+```sh
+python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" workflow replan-on-target EX-1 APPROVED_VERSION TARGET_COMMIT
+```
+
+Use the current approval version and the full commit of the published target. The wrapper records the previous approval and shows a new review bound to the target commit. The recorded tier is available if it still qualifies. Approve the new version before implementation. If interrupted during the fast-forward, repeat the command with the same version and target. If planning has already started, use the planning recovery action shown by `workflow status EX-1`.
+
 ### Correcting an approved implementation
 
 Use the published runner from the repository root. If an unpublished ticket already has an implementation and its current approved brief requires a correction, use the full version shown for that ticket.

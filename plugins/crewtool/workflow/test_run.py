@@ -19,6 +19,13 @@ import capabilities as cap
 
 class ConfiguredRuntimeTests(unittest.TestCase):
     def test_configured_runner_uses_guarded_routes_and_archived_evidence(self):
+        self.run_configured_ticket()
+
+    def test_replan_recovers_an_interrupted_fast_forward_and_requires_fresh_approval(self):
+        self.run_configured_ticket(replan=True)
+
+    def run_configured_ticket(self, *, replan=False):
+        implementation_blocked = replan
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.addCleanup(os.chdir, Path.cwd())
@@ -77,13 +84,17 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                                          decisions=[], components=[], expansion="", blocker="", resolution="")
             if phase == "implementation":
                 self.assertEqual(issue["state"]["name"], "Building")
-                Path("probe.py").write_text("print('verified probe')\n")
-                result.update(report="Commit: Test the probe (EX-7)", paths=["probe.py"])
+                if implementation_blocked:
+                    result.update(ok=False, report="Published baseline lacks the prerequisite")
+                    result["context"].update(blocker="dependencies", resolution="Publish prerequisite")
+                else:
+                    Path("probe.py").write_text("print('verified probe')\n")
+                    result.update(report="Commit: Test the probe (EX-7)", paths=["probe.py"])
             if phase == "verification":
                 self.assertIn("verified probe", job["archiveUnits"]["lines"])
                 result.update(report="Changelog: skip - no project changelog",
                               checks=[dict(id="AC1", command="python -B probe.py", result="verified probe")])
-            events = [dict(type="thread.started", thread_id=phase),
+            events = [dict(type="thread.started", thread_id=f"{phase}-{len(phases)}"),
                       dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(result))),
                       dict(type="turn.completed")]
             log.with_suffix(".jsonl").write_text("\n".join(map(json.dumps, events)), encoding="utf8")
@@ -115,15 +126,84 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 invoke("approve", state["version"], "guided")
             linear.assert_not_called()
             self.assertEqual(phases, ["planning"])
-            invoke("approve", state["version"], "guarded")
+            expected_phases = ["planning", "implementation", "verification", "delivery"]
+            if replan:
+                original_version = state["version"]
+                with self.assertRaisesRegex(RuntimeError, "lacks the prerequisite"):
+                    invoke("approve", original_version, "guarded")
+                blocked = scheduler.read(folder)
+                original_snapshot = folder / ("approved-" + original_version + ".json")
+                saved_approval = original_snapshot.read_bytes()
+                Path("prerequisite.txt").write_text("fixture prerequisite")
+                w.git("add", "prerequisite.txt")
+                w.git("commit", "-m", "Add fixture prerequisite")
+                target = w.head()
+                w.git("push", "origin", "trunk")
+                worktree = root / "target-worktrees" / key
+                with self.assertRaisesRegex(RuntimeError, "advanced target commit"):
+                    invoke("replan-on-target", "stale", target)
+                self.assertEqual(scheduler.read(folder), blocked)
+                with self.assertRaisesRegex(RuntimeError, "Target advanced"):
+                    invoke("replan-on-target", original_version, "f" * 40)
+                ticket_ref = "refs/heads/feature/" + key
+                w.git("push", "origin", f"{base}:{ticket_ref}")
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "Published ticket branch"):
+                        invoke("replan-on-target", original_version, target)
+                    self.assertEqual(scheduler.read(folder), blocked)
+                finally:
+                    w.git("push", "origin", ":" + ticket_ref)
+                draft = worktree / "local.txt"
+                draft.write_text("work in progress")
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "outstanding changes"):
+                        invoke("replan-on-target", original_version, target)
+                    self.assertEqual(draft.read_text(), "work in progress")
+                    self.assertEqual(scheduler.read(folder), blocked)
+                finally:
+                    draft.unlink()
+
+                save = w.save
+
+                def interrupt(folder, state):
+                    if state.get("phase") == "planning" and state.get("reviewBase"):
+                        raise RuntimeError("Interrupted before recording the fast-forward")
+                    save(folder, state)
+
+                with patch.object(w, "save", side_effect=interrupt):
+                    with self.assertRaisesRegex(RuntimeError, "Interrupted before recording"):
+                        invoke("replan-on-target", original_version, target)
+                self.assertEqual(w.git("-C", str(worktree), "rev-parse", "HEAD"), target)
+                self.assertEqual(scheduler.read(folder)["approval"], original_version)
+                with self.assertRaisesRegex(RuntimeError, "interrupted replan"):
+                    invoke("resume")
+                publish.assert_not_called()
+                invoke("replan-on-target", original_version, target)
+                review = scheduler.read(folder)
+                self.assertEqual(review["phase"], "review")
+                self.assertIsNone(review["approval"])
+                self.assertNotEqual(review["version"], original_version)
+                self.assertEqual(review["base"], target)
+                self.assertEqual(review["reviewBase"], target)
+                self.assertEqual(review["targetReplans"][0]["approval"], original_version)
+                self.assertEqual(original_snapshot.read_bytes(), saved_approval)
+                with self.assertRaisesRegex(RuntimeError, "Wrong version"):
+                    invoke("approve", original_version, "guarded")
+                self.assertEqual(phases, ["planning", "implementation", "planning"])
+                implementation_blocked = False
+                invoke("approve", review["version"])
+                expected_phases = ["planning", "implementation", *expected_phases]
+            else:
+                invoke("approve", state["version"], "guarded")
+                target = base
             state = scheduler.read(folder)
-            self.assertEqual(phases, ["planning", "implementation", "verification", "delivery"])
+            self.assertEqual(phases, expected_phases)
             self.assertEqual(state["phase"], "publish")
             self.assertEqual(state["status"], "Building")
             self.assertEqual(state["verified"], state["local"]["checks"][0]["archiveHead"])
             self.assertEqual(state["head"], state["verified"])
-            self.assertNotEqual(state["verified"], base)
-            self.assertEqual(w.head(), base)
+            self.assertNotEqual(state["verified"], target)
+            self.assertEqual(w.head(), target)
             self.assertEqual(w.git("status", "--porcelain"), "")
             linear.assert_called_once()
             scan.assert_called_once()
