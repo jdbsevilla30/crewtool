@@ -19,6 +19,22 @@ import project_schema as schema
 import capabilities as cap
 
 
+class RepositoryRootTests(unittest.TestCase):
+    def test_repository_root_discovery(self):
+        """Run the required root suite inside the same verified source archive."""
+        import subprocess
+        import sys
+
+        root = Path(__file__).resolve().parents[3]
+        command = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
+        result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=120)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertRegex(output, r"(?m)^Ran [1-9][0-9]* tests? in ")
+        print("Root suite passed: python -B -m unittest discover -s tests", flush=True)
+        print(output, end="", flush=True)
+
+
 class ConfiguredRuntimeTests(unittest.TestCase):
     def test_configured_runner_uses_guarded_routes_and_archived_evidence(self):
         self.run_configured_ticket()
@@ -3101,6 +3117,20 @@ class SetupScaffoldTests(unittest.TestCase):
         lock = dict(lockfileVersion=3, packages={"": root, **entries})
         (directory / "package.json").write_text(json.dumps(package))
         (directory / "package-lock.json").write_text(json.dumps(lock))
+
+    def test_custom_python_requires_discoverable_test_filename(self):
+        tests = self.root / "tests"
+        tests.mkdir()
+        for name in ("test-cache.py", "test_placeholder.py.txt"):
+            (tests / name).write_text("pass", encoding="utf8")
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "Missing Python tests"):
+            self.generate(self.root, self.python, custom=True)
+        self.assertEqual(self.snapshot(), before)
+
+        (tests / "test_cache.py").write_text("import unittest", encoding="utf8")
+        self.assertEqual(self.generate(self.root, self.python, custom=True), [])
+        self.assertTrue((self.root / ".github/workflows/checks.yml").is_file())
 
     def test_custom_node_checks_locked_versions_before_publication(self):
         def dependency(key, requested, locked):

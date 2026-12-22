@@ -193,7 +193,10 @@ def _custom(root, cwd, command):
         pattern = command[-1] if "-p" in command else "test*.py"
         if not _ordinary(discovery, directory=True):
             raise ValueError("Missing Python discovery directory")
-        if not any(_ordinary(path) for path in discovery.glob(pattern)):
+        if not any(
+            _ordinary(path) and re.fullmatch(r"[_a-z]\w*\.py", path.name, re.IGNORECASE)
+            for path in discovery.glob(pattern)
+        ):
             raise ValueError("Missing Python tests")
         return
 
