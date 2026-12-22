@@ -57,7 +57,7 @@ def checkout(path):
 def install_digest():
     paths = [PACKAGE / "crewtool.py", PACKAGE / "workflow/replay.py"]
     paths.extend(PACKAGE / "workflow" / name for name in
-                 ("run.py", "scheduler.py", "conventions.py", "tier_policy.py", "stages.py", "usage.md"))
+                 ("run.py", "scheduler.py", "conventions.py", "tier_policy.py", "stages.py", "usage.md", "project_schema.py"))
     paths.extend((PACKAGE / ".github/workflows").glob("*.yml"))
     for directory in (".agents/skills", "profiles", "skills"):
         paths.extend((PACKAGE / directory).rglob("*.md"))

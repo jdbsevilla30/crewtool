@@ -20,6 +20,19 @@ from workflow import run
 
 
 class CrewtoolTests(unittest.TestCase):
+    def test_schema_is_pinned_and_enrollment_is_isolated(self):
+        self.enable()
+        pinned = crewtool.install_digest()
+        real_read = Path.read_bytes
+        def changed(path):
+            data = real_read(path)
+            return data + b"changed" if path.name == "project_schema.py" else data
+        with patch.object(Path, "read_bytes", changed):
+            self.assertNotEqual(crewtool.install_digest(), pinned)
+            with self.assertRaisesRegex(ValueError, "files changed"):
+                self.command("info")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
