@@ -19,6 +19,7 @@ import sys
 import time
 import tempfile
 from threading import Thread
+from types import SimpleNamespace
 import urllib.request
 import uuid
 import zipfile
@@ -203,6 +204,8 @@ def brief_version(s, brief, criteria):
               policy.VERSION, s.get("plan"), s.get("recommendation")]
     if "project" in s:
         inputs.extend([s["project"], s["target"]])
+    if "reviewBase" in s:
+        inputs.append(s["reviewBase"])
     return digest(json.dumps(inputs, sort_keys=True))
 
 
@@ -2347,6 +2350,8 @@ def show(folder, s):
         print("Hosted workflow", config.workflow, "with required jobs", *config.jobs)
     else:
         print(policy.COMPARISON)
+    if "reviewBase" in s:
+        print("Reviewed baseline", s["reviewBase"])
     print("Requested auto-merge", s["auto"])
     print("Acceptance IDs", s["criteria"])
     if s.get("blocked"):
@@ -2810,6 +2815,62 @@ def stage_recovery(folder, s, retry=None):
     return stages.Recovery(folder, s, save, redact, retry, progress=progress)
 
 
+def replan_on_target(folder, s, version, target):
+    """Move a clean, unpublished ticket to a confirmed target and request a new review."""
+    require(crewtool_profile() == project.PROFILE and s["phase"] == "implementation"
+            and s["head"] == s["base"] and s["status"] == tracker_states(s)[1]
+            and not set(s).intersection({
+                "number", "pendingStatus", "pendingTree", "pendingDraft", "pendingResult",
+                "repairDraft", "reworkDraft", "launcherRepair", "revisionFrom",
+                "verified", "implementation", "verification", "delivery", "local",
+            })
+            and s.get("stages", {}).get("implementation-review", {}).get("status") == "failed",
+            "Replan on target requires a failed implementation review before any ticket changes")
+    require(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", target)
+            and target != s["base"] and version == s["approval"] == s["version"],
+            "Provide the existing approval version and an advanced target commit")
+    brief = approved(folder, s)
+    snapshot = json.loads((folder / ("approved-" + version + ".json")).read_text(encoding="utf8"))
+    require(snapshot == dict(ok=True, report=brief, criteria=s["criteria"]),
+            "Original approval snapshot changed")
+    latest = fetch_main(folder)
+    pending = s.get("pendingReplan")
+    receipt = dict(previousBase=s["base"], target=target, approval=version)
+    if pending is None:
+        require(latest == target, "Target advanced. Inspect the published commit before replanning.")
+    else:
+        require(pending == receipt, "Repeat replan-on-target with the original version and target")
+        git("merge-base", "--is-ancestor", target, latest)
+    git("merge-base", "--is-ancestor", s["base"], target)
+    project_contract(s, base=target)
+    current = head()
+    require(current == s["head"] or (pending and current == target),
+            "Assigned worktree has moved outside this replan")
+    check(dict(s, head=current))
+    require(not published_branch("refs/heads/" + s["branch"]),
+            "Published ticket branch requires its own recovery")
+    if pending is None:
+        s["pendingReplan"] = receipt
+        save(folder, s)
+    if current != target:
+        git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target)
+    require(head() == target, "Expected the confirmed target commit")
+    clean()
+    previous = dict(phase=s["phase"], inputs=s["inputs"], brief=brief,
+                    tier=dict(decision=s["decision"], seal=s["approvedDecision"]),
+                    fromTargetReplan=True)
+    history = dict(receipt, approvedAt=s["approvedAt"], tier=previous["tier"],
+                   implementationReview=s["stages"]["implementation-review"])
+    s.update(base=target, head=target, reviewBase=target, phase="planning", approval=None,
+             revisionFrom=previous,
+             feedback=f"Recheck the approved scope and prerequisites at published baseline {target}.",
+             targetReplans=[*s.get("targetReplans", []), history])
+    for field in ("pendingReplan", "approvedAt", "decision", "approvedDecision", "blocked",
+                  "implementationContext"):
+        s.pop(field, None)
+    save(folder, s)
+
+
 def workflow(folder, a):
     key = a.key
     state = folder / "state.json"
@@ -2821,6 +2882,11 @@ def workflow(folder, a):
     validate_history(s)
     if getattr(a, "launcher_base", None):
         project_contract(s, base=a.launcher_base)
+    if a.action == "replan-on-target":
+        replan_on_target(folder, s, a.value, a.replan_target)
+        a = SimpleNamespace(**dict(vars(a), action="resume", value=None))
+    else:
+        require("pendingReplan" not in s, "Finish the interrupted replan-on-target first")
     if a.action == "admit-repair":
         admit_repair(folder, s, a.value)
         return
@@ -3044,7 +3110,8 @@ def workflow(folder, a):
             previous = s.pop("revisionFrom", None)
             if previous:
                 s["lastRevision"] = dict(feedback=s["feedback"], inputs=s["inputs"])
-                if (s["inputs"] == previous["inputs"] and report == brief
+                if (not previous.get("fromTargetReplan")
+                        and s["inputs"] == previous["inputs"] and report == brief
                         and plan == s.get("plan") and result["criteria"] == s["criteria"]
                         and result["ok"] == (previous["phase"] != "review" or not s.get("blocked"))):
                     context = [s["version"], s["head"], s["inputs"]]
@@ -3235,7 +3302,7 @@ def launcher_preflight():
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument(
-        "action", choices=["admit-repair", "attest-guarded", "/project-plan", "prepare", "authorize", "approve", "revise", "reject", "resume", "rework", "status", "preflight"]
+        "action", choices=["admit-repair", "attest-guarded", "/project-plan", "prepare", "authorize", "approve", "revise", "reject", "resume", "rework", "status", "preflight", "replan-on-target"]
     )
     parser.add_argument("keys", nargs="*")
     parser.add_argument("--parallel", type=int)
@@ -3264,9 +3331,13 @@ def main():
     if a.action != "/project-plan":
         require(a.parallel is None and not a.auto_merge, "Planning options only")
         a.tier = None
+        if a.action == "replan-on-target":
+            require(len(a.keys) == 3, "Use replan-on-target KEY APPROVED_VERSION TARGET_COMMIT")
+            a.replan_target = a.keys.pop()
         if a.action == "approve" and len(a.keys) == 3:
             a.tier = a.keys.pop()
-        needs_value = a.action in ("admit-repair", "attest-guarded", "approve", "revise", "prepare", "authorize", "rework")
+        needs_value = a.action in ("admit-repair", "attest-guarded", "approve", "revise", "prepare", "authorize", "rework",
+                                  "replan-on-target")
         require(len(a.keys) == 1 + needs_value, "Expected one ticket and appropriate value")
         if needs_value:
             a.value = a.keys.pop()

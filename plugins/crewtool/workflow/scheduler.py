@@ -228,6 +228,10 @@ def status(root, key):
     s = read(root / key)
     w.require(s.get("key") == key, "Missing or unexpected checkpoint")
     print(key, s["phase"], s.get("version", ""))
+    if s.get("pendingReplan"):
+        pending = s["pendingReplan"]
+        print("Interrupted baseline advance. Repeat replan-on-target",
+              key, pending["approval"], pending["target"])
     if s.get("pendingDraft"):
         print("Saved unstaged draft. Read-only review pending.")
     if s.get("pendingTree"):
