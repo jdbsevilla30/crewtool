@@ -24,13 +24,20 @@ class CrewtoolTests(unittest.TestCase):
         self.enable()
         pinned = crewtool.install_digest()
         real_read = Path.read_bytes
+
         def changed(path):
             data = real_read(path)
-            return data + b"changed" if path.name == "project_schema.py" else data
-        with patch.object(Path, "read_bytes", changed):
-            self.assertNotEqual(crewtool.install_digest(), pinned)
-            with self.assertRaisesRegex(ValueError, "files changed"):
-                self.command("info")
+            return data + b"changed" if path == target else data
+
+        for name in ("project_schema.py", "project.py", "implementation.py", "routing.py",
+                     "providers.py", "telemetry.py", "worker.md"):
+            target = PLUGIN / "workflow" / name
+            with self.subTest(name=name), patch.object(Path, "read_bytes", changed):
+                self.assertNotEqual(crewtool.install_digest(), pinned)
+                with self.assertRaisesRegex(ValueError, "files changed"):
+                    self.command("info")
+        self.assertEqual(crewtool.install_digest(), pinned)
+        self.command("info")
         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def setUp(self):
@@ -81,6 +88,24 @@ class CrewtoolTests(unittest.TestCase):
         self.git("remote", "set-url", "--push", "origin", "https://github.com/example/target.git")
         with self.assertRaisesRegex(ValueError, "same GitHub repository"):
             self.command("info")
+
+    def test_configured_enrollment_is_guarded_and_target_bound(self):
+        with self.assertRaisesRegex(ValueError, "requires the configured profile"):
+            self.command("enable", "--profile", "guarded-npm", "--target", "trunk")
+        with self.assertRaisesRegex(ValueError, "check-ref-format"):
+            self.command("enable", "--profile", "configured", "--target", "../trunk")
+        self.command("enable", "--profile", "configured", "--target", "release/trunk")
+        with patch.object(crewtool.subprocess, "call", return_value=0) as invoke:
+            self.assertEqual(self.command("workflow", "preflight"), 0)
+            env = invoke.call_args.kwargs["env"]
+            self.assertEqual(env["CREWTOOL_PROFILE"], "configured")
+            self.assertEqual(env["CREWTOOL_TARGET"], "release/trunk")
+            for action in (("/project-plan", "EX-1", "--auto-merge"), ("authorize", "EX-1", "name"),
+                           ("attest-guarded", "EX-1", "version"), ("prepare", "EX-1", "name")):
+                with self.subTest(action=action), self.assertRaisesRegex(ValueError, "manual merge"):
+                    self.command("workflow", *action)
+            invoke.assert_called_once()
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_legacy_profile_stays_bound_to_its_origin_and_ticket_prefix(self):
         def fingerprint(value):

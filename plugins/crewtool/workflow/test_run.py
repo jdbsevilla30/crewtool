@@ -17,6 +17,210 @@ import project_schema as schema
 import capabilities as cap
 
 
+class ConfiguredRuntimeTests(unittest.TestCase):
+    def test_configured_runner_uses_guarded_routes_and_archived_evidence(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        root = Path(temporary.name).resolve()
+        repo = root / "target"
+        repo.mkdir()
+        os.chdir(repo)
+        w.git("init", "-b", "trunk")
+        w.git("config", "user.name", "Fixture")
+        w.git("config", "user.email", "fixture@example.test")
+        w.git("config", "commit.gpgsign", "false")
+        Path(".crewtool").mkdir()
+        Path(".github/workflows").mkdir(parents=True)
+        Path(".github/workflows/probe.yml").write_text("on: pull_request\n")
+        config = dict(test=["python", "-B", "probe.py"], workflow="probe.yml", jobs=["Probe"],
+                      linearStates=["Todo", "Building", "Shipped"])
+        Path(".crewtool/project.json").write_text(json.dumps(config))
+        Path("probe.py").write_text("print('old')\n")
+        w.git("add", ".")
+        w.git("commit", "-m", "Fixture")
+        base = w.head()
+        remote = root / "remote.git"
+        w.git("clone", "--bare", ".", str(remote))
+        w.git("remote", "add", "origin", str(remote))
+        route = root / "routes.json"
+        route.write_text("{}")
+        key = "EX-7"
+        states = [dict(name=name, type=kind, id=kind)
+                  for name, kind in zip(config["linearStates"], ("unstarted", "started", "completed"))]
+        issue = dict(identifier=key, id="7", url="fixture", title="Probe", description="AC1 probe",
+                     comments=dict(nodes=[]), inverseRelations=dict(nodes=[]), assignee=dict(id="user"),
+                     state=dict(name="Todo", type="unstarted"), team=dict(states=dict(nodes=states)))
+        folder = repo / ".git/ticket-runs" / key
+        phases = []
+
+        def update(_query, **values):
+            self.assertEqual(values["state"], "started")
+            issue["state"] = dict(name="Building", type="started")
+            return dict(issueUpdate=dict(success=True))
+
+        def execute(args, prompt, env, log):
+            self.assertNotIn("LINEAR_API_KEY", env)
+            job = json.loads(prompt.rsplit("\n\n", 1)[-1])
+            phase = job["phase"]
+            phases.append(phase)
+            self.assertEqual(Path.cwd(), root / "target-worktrees" / key)
+            result = dict(ok=True, paths=[], report="Verified probe", escalation="")
+            if phase == "planning":
+                self.assertEqual(job["availableTiers"], ["guarded"])
+                result.update(report="AC1 probe", paths=["probe.py"], criteria=["AC1"],
+                              units=True, hosted=True, impact="logic", reason="Probe behavior",
+                              render="", interaction="")
+            if phase in ("implementation", "verification"):
+                self.assertEqual(job["approval"], scheduler.read(folder)["approval"])
+                result["context"] = dict(inspected=["probe.py"], dependencies=[], symbols=[],
+                                         decisions=[], components=[], expansion="", blocker="", resolution="")
+            if phase == "implementation":
+                self.assertEqual(issue["state"]["name"], "Building")
+                Path("probe.py").write_text("print('verified probe')\n")
+                result.update(report="Commit: Test the probe (EX-7)", paths=["probe.py"])
+            if phase == "verification":
+                self.assertIn("verified probe", job["archiveUnits"]["lines"])
+                result.update(report="Changelog: skip - no project changelog",
+                              checks=[dict(id="AC1", command="python -B probe.py", result="verified probe")])
+            events = [dict(type="thread.started", thread_id=phase),
+                      dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(result))),
+                      dict(type="turn.completed")]
+            log.with_suffix(".jsonl").write_text("\n".join(map(json.dumps, events)), encoding="utf8")
+            return 0
+
+        def invoke(action, *args):
+            with patch.object(w.sys, "argv", ["run.py", action, key, *args]):
+                w.main()
+
+        with (
+            patch.dict(os.environ, CREWTOOL_PROFILE="configured", CREWTOOL_TARGET="trunk",
+                       CREWTOOL_ROUTING_FILE=str(route), CREWTOOL_CODEX_PROVIDER="openai",
+                       LINEAR_API_KEY="fixture-secret"),
+            patch.object(w, "origin", return_value="fixture/project"),
+            patch.object(w, "ticket", return_value=issue),
+            patch.object(w, "linear", side_effect=update) as linear,
+            patch.object(w, "prepare_worker", return_value=(["fixture"], {})),
+            patch.object(w, "execute_session", side_effect=execute),
+            patch.object(w, "scan", return_value=None) as scan,
+            patch.object(w, "publish") as publish,
+        ):
+            invoke("preflight")
+            invoke("/project-plan")
+            state = scheduler.read(folder)
+            self.assertEqual(state["phase"], "review")
+            with self.assertRaisesRegex(RuntimeError, "Wrong version"):
+                invoke("approve", "stale", "guarded")
+            with self.assertRaises(RuntimeError):
+                invoke("approve", state["version"], "guided")
+            linear.assert_not_called()
+            self.assertEqual(phases, ["planning"])
+            invoke("approve", state["version"], "guarded")
+            state = scheduler.read(folder)
+            self.assertEqual(phases, ["planning", "implementation", "verification", "delivery"])
+            self.assertEqual(state["phase"], "publish")
+            self.assertEqual(state["status"], "Building")
+            self.assertEqual(state["verified"], state["local"]["checks"][0]["archiveHead"])
+            self.assertEqual(state["head"], state["verified"])
+            self.assertNotEqual(state["verified"], base)
+            self.assertEqual(w.head(), base)
+            self.assertEqual(w.git("status", "--porcelain"), "")
+            linear.assert_called_once()
+            scan.assert_called_once()
+            publish.assert_called_once()
+
+    def test_loader_reads_only_the_named_revision(self):
+        import project
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(temporary.name)
+        w.git("init", "-b", "main")
+        w.git("config", "user.name", "Fixture")
+        w.git("config", "user.email", "fixture@example.test")
+        manifest = Path(project.MANIFEST)
+        workflow = Path(project.WORKFLOWS) / "checks.yml"
+        manifest.parent.mkdir()
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("on: pull_request\n", encoding="utf8")
+        Path("packages/app").mkdir(parents=True)
+        Path("packages/app/package.json").write_text("{}", encoding="utf8")
+
+        def commit(config):
+            manifest.write_bytes(schema.serialize_project(config))
+            w.git("add", ".")
+            w.git("commit", "-m", "Record fixture")
+            return w.head()
+
+        initial = dict(test=["python", "-B", "-m", "unittest", "discover", "-s", "tests"],
+                       workflow=workflow.name, jobs=["Python tests"])
+        base = commit(initial)
+        first = project.load(base)
+        self.assertEqual(first.argv, tuple(initial["test"]))
+        self.assertEqual(first.cwd, ".")
+        self.assertEqual(first.jobs, ("Python tests",))
+        nested = dict(initial, test=["npm", "test"], cwd="packages/app", jobs=["Node tests"],
+                      linearStates=["Todo", "In Progress", "Done"])
+        head = commit(nested)
+        manifest.write_text("unpublished", encoding="utf8")
+        workflow.write_text("unpublished", encoding="utf8")
+        current = project.load(head)
+        self.assertEqual(current.argv, ("npm", "test"))
+        self.assertEqual(current.cwd, "packages/app")
+        self.assertEqual(current.states, tuple(nested["linearStates"]))
+        self.assertNotEqual(first.digest, current.digest)
+        self.assertEqual(project.load(base), first)
+        self.assertFalse(project.allowed_paths([project.MANIFEST], [project.MANIFEST]))
+        self.assertFalse(project.allowed_paths([workflow.as_posix()], [workflow.as_posix()]))
+        self.assertFalse(project.allowed_paths(["unreviewed.py"], ["app.py"]))
+
+        for field, value in (("cwd", "../outside"), ("cwd", "missing"),
+                             ("jobs", ["Tests", "Tests"]), ("workflow", "missing.yml")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                project.load(commit(dict(nested, **{field: value})))
+
+    def test_model_routes_use_host_configuration_and_preserve_budget(self):
+        import routing
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "checkout"
+            tree.mkdir()
+            config = tree / "routing.json"
+            config.write_text("{}", encoding="utf8")
+            with patch.dict(os.environ, CREWTOOL_ROUTING_FILE=str(config)):
+                with self.assertRaisesRegex(ValueError, "outside"):
+                    routing.load(tree)
+            host = Path(tmp) / "host.json"
+            rule = dict(provider="chatgpt", model="fixture", effort="medium")
+            host.write_text(json.dumps(dict(tiers=dict(standard=[rule]),
+                                            budget=dict(task_attempts=1))), encoding="utf8")
+            task = "implementation-review"
+            with patch.dict(os.environ, CREWTOOL_ROUTING_FILE=str(host),
+                            CREWTOOL_CODEX_PROVIDER="openai"):
+                settings = routing.load(tree)
+                routes, limits = routing.select(task, settings, paths=["app.py"])
+                high, _ = routing.select(task, settings, paths=["workflow/stages.py"])
+            self.assertEqual(list(high), ["advanced"])
+            route = routes["standard"][0]
+            self.assertEqual(route.model, "fixture")
+            self.assertEqual(route.adapter.name, "codex")
+            saved = routing.reserve([], "run", task, "standard", route, "initial", limits)
+            with self.assertRaisesRegex(w.stages.StageFailed, "budget"):
+                routing.reserve([saved], "run", task, "advanced", high["advanced"][0], "reasoning", limits)
+
+    def test_provider_failure_keeps_category_and_recommendation(self):
+        import providers
+
+        denied = SimpleNamespace(returncode=1, stdout="", stderr="")
+        route = SimpleNamespace(provider="chatgpt")
+        with patch.object(providers, "probe", return_value=denied):
+            with self.assertRaises(w.stages.StageFailed) as caught:
+                providers.ADAPTERS["codex"].authenticate("fixture", {}, Path.cwd(), route)
+        self.assertEqual(caught.exception.category, "provider")
+        self.assertIn("login status", caught.exception.recommendation)
+
+
 class CapabilityContractTests(unittest.TestCase):
     def test_capability_matrix_without_vendor_types(self):
         class Fake:

@@ -29,6 +29,7 @@ Use `disable` to revoke opt-in. The allowlist lives in `~/.crewtool/repositories
 
 ## Profiles
 
+- `configured` reads the test command, working directory, hosted jobs and Linear states from the published target. It uses Guarded verification and manual merge. See [configured projects](plugins/crewtool/workflow/usage.md#configured-projects) for setup, model routing and recovery.
 - `legacy` is restricted to the original project and preserves its tiers and hosted evidence contract. The plugin ships the workflow and phase instructions. The project still supplies its npm scripts, CI, and project rules. One-off recovery of archived incidents requires the original private launcher. Existing checkouts can continue to use the embedded launcher during migration.
 - `guarded-npm` can be enabled for another GitHub checkout. Workflow use requires a published `origin/main`, a root `npm test` script, the Linear states Ready for AI, In Progress and Done, and `.github/workflows/conventions.yml`. The pull request workflow must use the run title `PR <number> at <base SHA>..<head SHA>` and report jobs named `conventions` and `Automated tests`. Keep the workflow on a trusted main branch, run commit checks and npm test, and require both checks before manually creating a merge commit. The exact reviewed base and head must be the merge parents. This profile uses Guarded and manual merge. Review changes to hosted CI separately from these ticket runs. Repositories with different test or hosted evidence contracts need a profile for those contracts.
 

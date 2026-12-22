@@ -39,8 +39,10 @@ RESOLUTION = {
 
 
 class StageFailed(RuntimeError):
-    def __init__(self, message, *, persistent=False, category="workflow"):
-        super().__init__(message)
+    def __init__(self, message, *, persistent=False, category="workflow", recommendation=None, action=None):
+        super().__init__(f"{message}\nRecommended action: {recommendation}" if recommendation else message)
+        self.recommendation = recommendation
+        self.action = action
         self.persistent = persistent
         self.category = category
 

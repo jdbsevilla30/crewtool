@@ -6,6 +6,32 @@ Install Python 3.10+, Git, Codex CLI with a native executable (set CODEX_BIN if 
 
 Configure Git `user.name` and `user.email` for the target checkout before implementation. Use the noreply address from your own GitHub email settings for privacy. If the commit stops for missing identity, configure Git and follow the saved retry command. The staged files stay in place.
 
+## Configured projects
+
+Publish the target's verification contract before enrolling it. A root Python project can use the following `.crewtool/project.json` when its workflow has a job named `Python tests`.
+
+```json
+{
+  "test": ["python", "-B", "-m", "unittest", "discover", "-s", "tests"],
+  "workflow": "checks.yml",
+  "jobs": ["Python tests"],
+  "linearStates": ["Todo", "In Progress", "Done"]
+}
+```
+
+Use an existing workflow filename under `.github/workflows/` and distinct displayed job names. Check out the pull request head and name the run `PR <number> at <base>..<head>` with full event SHAs. The runner matches each required check to the latest run for that revision. The manual merge commit must have the reviewed base and head as its ordered parents and reach the selected target.
+
+The host runs the literal `test` arguments from a clean Git archive. Set `cwd` to a tracked directory for a nested project. A project needing dependencies must include locked setup in its own test entry point. The command must emit evidence and return zero. Optional `changelog` identifies the release notes file. Optional `.crewtool/project.md` supplies project guidance. The three state names designate unstarted, started and completed Linear states in that order. The defaults are Ready for AI, In Progress and Done.
+
+```text
+python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" enable --profile configured --target trunk
+python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" workflow preflight EX-1
+```
+
+Omitting `--target` selects `main`. The launcher reads the published target and pins its verification contract in the ticket. Changes to the selected target, manifest, guidance or workflow stop an active run. Keep those files and archive attributes under separate review.
+
+Configured projects use host model routes from `~/.crewtool/routing.json` or an absolute `CREWTOOL_ROUTING_FILE` outside the worktree. With no file, the runner selects the packaged Codex defaults. Check the route and provider login if a launch fails. Model launch budgets apply alongside the existing stage limits. Correct the reported cause before using the named retry. The npm checks and optional auto-merge instructions below apply only to profiles that support them.
+
 ## Human controls
 
 The slash command belongs to this wrapper. From Bash, use `./linear-plan.sh /project-plan EX-1 EX-2` or run the Python entry point directly. Native Codex skills are $project-plan and $project-implement. Run from the worktree root. Choose one entry command.
