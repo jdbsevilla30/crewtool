@@ -14,6 +14,88 @@ from types import SimpleNamespace
 import run as w
 import scheduler
 import project_schema as schema
+import capabilities as cap
+
+
+class CapabilityContractTests(unittest.TestCase):
+    def test_capability_matrix_without_vendor_types(self):
+        class Fake:
+            def __init__(self, kind):
+                self.kind = kind
+                self.records = {}
+
+            def create(self, scope, name):
+                identity = cap.Identity("fake", scope, self.kind, name)
+                record = cap.Record(identity, "1", {"name": name})
+                self.records[identity] = record
+                return cap.Result(cap.Outcome.FOUND, record)
+
+            def create_project(self, scope, name):
+                return self.create(scope, name)
+
+            def create_repository(self, scope, name):
+                return self.create(scope, name)
+
+            def create_team(self, scope, name):
+                return cap.Result(cap.Outcome.UNSUPPORTED)
+
+            def create_workspace(self, name):
+                return cap.Result(cap.Outcome.FORBIDDEN)
+
+            def listing(self, scope):
+                return cap.Result(cap.Outcome.FOUND, cap.Listing(
+                    "fake", scope, self.kind,
+                    tuple(r for r in self.records.values() if r.identity.scope == scope), True))
+
+            list_projects = listing
+            list_repositories = listing
+
+            def read(self, identity):
+                record = self.records.get(identity)
+                return cap.Result(cap.Outcome.FOUND, record) if record else cap.Result(cap.Outcome.ABSENT)
+
+            def update(self, precondition, fields):
+                old = self.records.get(precondition.identity)
+                if old is None:
+                    return cap.Result(cap.Outcome.ABSENT)
+                if old.revision != precondition.revision:
+                    return cap.Result(cap.Outcome.CONFLICT)
+                record = cap.Record(old.identity, "2", dict(fields))
+                self.records[old.identity] = record
+                return cap.Result(cap.Outcome.FOUND, record)
+
+        tracker: cap.Tracker = Fake("project")
+        source: cap.SourceControl = Fake("repository")
+        self.assertEqual(tracker.create_team("org", "team").outcome, cap.Outcome.UNSUPPORTED)
+        self.assertEqual(tracker.create_workspace("org").outcome, cap.Outcome.FORBIDDEN)
+        for provider, create, listing in ((tracker, tracker.create_project, tracker.list_projects),
+                                          (source, source.create_repository, source.list_repositories)):
+            record = create("org", "example").value
+            self.assertEqual(listing("org").value.find(record.identity).value, record)
+            self.assertEqual(provider.read(record.identity).value, record)
+            guard = cap.Precondition(record.identity, record.revision)
+            updated = provider.update(guard, {"name": "new"}).value
+            self.assertEqual(provider.read(record.identity).value, updated)
+            self.assertEqual(provider.update(guard, {}).outcome, cap.Outcome.CONFLICT)
+            other_scope = cap.Identity("fake", "other", record.identity.kind, "example")
+            self.assertEqual(provider.read(other_scope).outcome, cap.Outcome.ABSENT)
+        with self.assertRaises(ValueError):
+            cap.Result(cap.Outcome.ABSENT, record)
+
+    def test_incomplete_listing_is_not_absence(self):
+        identity = cap.Identity("fake", "org", "project", "missing")
+        self.assertEqual(cap.Listing("fake", "org", "project", (), False).find(identity).outcome, cap.Outcome.INCONCLUSIVE)
+        listing = cap.Listing("fake", "org", "project", (), True)
+        self.assertEqual(listing.find(identity).outcome, cap.Outcome.ABSENT)
+        for other in (cap.Identity("other", "org", "project", "missing"),
+                      cap.Identity("fake", "other", "project", "missing"),
+                      cap.Identity("fake", "org", "team", "missing")):
+            with self.subTest(identity=other):
+                self.assertEqual(listing.find(other).outcome, cap.Outcome.INCONCLUSIVE)
+                with self.assertRaises(ValueError):
+                    cap.Listing("fake", "org", "project", (cap.Record(other, "1", {}),), True)
+        record = cap.Record(identity, "1", {})
+        self.assertEqual(cap.Listing("fake", "org", "project", (record,), False).find(identity).value, record)
 
 
 class ProjectSchemaTests(unittest.TestCase):
