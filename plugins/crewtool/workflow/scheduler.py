@@ -47,7 +47,13 @@ def valid(key):
 
 def queued(folder, a, s):
     t = w.ticket(a.key)
-    w.eligible(t, "Ready for AI", a.key, intake=True)
+    target = w.target_branch()
+    configured = w.crewtool_profile() == w.project.PROFILE
+    if configured:
+        w.require(not getattr(a, "auto_merge", False) and not s.get("auto"),
+                  "The configured profile requires manual merge")
+    else:
+        w.eligible(t, "Ready for AI", a.key, intake=True)
     deps = dependencies(t)
     for key in deps:
         valid(key)
@@ -58,6 +64,11 @@ def queued(folder, a, s):
     base = w.fetch_main(folder)
     if getattr(a, "launcher_base", None) and base != a.launcher_base:
         w.require_published_launcher(base)
+    config = w.project_config(base) if configured else None
+    ready = w.check_intake(t, a.key, config) if config else "Ready for AI"
+    if s.get("target"):
+        w.require(s["target"] == target, "Queued target changed")
+    s.update(target=target)
     s.update(dependencies=list(deps), waiting=[], merges=[])
     for key, status in deps.items():
         prior = read(folder.parent / key)
@@ -69,9 +80,10 @@ def queued(folder, a, s):
             s["waiting"].append(key)
         elif prior:
             w.require(prior["repo"] == s["repo"], "Different dependency repository")
+            w.require(prior.get("target", "main") == target, "Different dependency target")
             s["merges"].append(prior["mergeSHA"])
         else:
-            prs = w.gh("pr", "list", "-R", s["repo"], "--base", "main",
+            prs = w.gh("pr", "list", "-R", s["repo"], "--base", target,
                        "--head", "feature/" + key, "--state", "merged",
                        "--json", "mergeCommit,isCrossRepository")
             if len(prs) == 1 and not prs[0]["isCrossRepository"]:
@@ -82,18 +94,21 @@ def queued(folder, a, s):
     if s["waiting"]:
         print(a.key, "waiting for confirmed merges", *s["waiting"])
         return
-    w.eligible(t, "Ready for AI", a.key)
+    w.eligible(t, ready, a.key)
     root = folder.parent.parent.parent
     tree = root.parent / (root.name + "-worktrees") / a.key
     branch = "feature/" + a.key
+    w.require(branch != target, "Ticket branch conflicts with target")
     w.require(not tree.exists(), f"Existing path {tree}")
     w.require(not w.git("ls-remote", "--heads", "origin", "refs/heads/" + branch),
               "Remote ticket branch exists")
     for sha in s["merges"]:
         w.git("merge-base", "--is-ancestor", sha, base)
     s.update(phase="creating", worktree=str(tree), base=base, head=base,
-             target="main", branch=branch, status="Ready for AI", inputs=w.fingerprint(t),
+             target=target, branch=branch, status=ready, inputs=w.fingerprint(t),
              approval=None, revision=0, sessions=[], transitions=[])
+    if config:
+        s["project"] = config.digest
     w.save(folder, s)
 
 
@@ -110,6 +125,8 @@ def worker(root, a):
         if (folder / "running").exists():
             raise FileExistsError("Legacy running lock exists")
         s = read(folder)
+        if s.get("worktree"):
+            w.project_contract(s, base=getattr(a, "launcher_base", None))
         if getattr(a, "retry_stage", None):
             w.stages.Recovery(folder, s, w.save, w.redact, a.retry_stage).validate_retry(s.get("phase"))
         if a.action == "wake" and s.get("phase") != "queued":

@@ -14,7 +14,7 @@ PACKAGE = Path(__file__).resolve().parent
 LEGACY_ORIGIN = "616dbcd768c878b2dd88369db9671d246386e70aba2b7cb4460686b19b72f041"
 LEGACY_PROFILE = "a4b8feb250b19f71287376ac304e2ff9712d7894dd0bbcd6ea118fec50e5436c"
 LEGACY_TEAM = "e43306c5ca7bcaf8a37315ac8a4507f89d3cd559857aa38a18af208f9ff1bc39"
-PROFILES = ("legacy", "guarded-npm")
+PROFILES = ("legacy", "guarded-npm", "configured")
 GITHUB = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
                     r"([\w.-]+/[\w.-]+?)(?:\.git)?", re.IGNORECASE)
 
@@ -57,7 +57,9 @@ def checkout(path):
 def install_digest():
     paths = [PACKAGE / "crewtool.py", PACKAGE / "workflow/replay.py"]
     paths.extend(PACKAGE / "workflow" / name for name in
-                 ("run.py", "scheduler.py", "conventions.py", "tier_policy.py", "stages.py", "usage.md", "project_schema.py"))
+                 ("run.py", "scheduler.py", "conventions.py", "tier_policy.py", "stages.py", "usage.md",
+                  "project_schema.py", "project.py", "implementation.py", "routing.py", "providers.py",
+                  "telemetry.py", "worker.md"))
     paths.extend((PACKAGE / ".github/workflows").glob("*.yml"))
     for directory in (".agents/skills", "profiles", "skills"):
         paths.extend((PACKAGE / directory).rglob("*.md"))
@@ -88,6 +90,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     enable = commands.add_parser("enable", help="Opt in this checkout and pin this installed wrapper")
     enable.add_argument("--profile", type=profile_name, choices=PROFILES, required=True)
+    enable.add_argument("--target", help="Published target branch for the configured profile (default: main)")
     commands.add_parser("disable", help="Remove this checkout from the personal allowlist")
     commands.add_parser("info", help="Show this checkout's local enrollment")
     workflow = commands.add_parser("workflow", help="Run a wrapped workflow command")
@@ -104,8 +107,19 @@ def main(argv=None):
     if args.command == "enable":
         if (args.profile == "legacy") != (hashlib.sha256(remote.encode()).hexdigest() == LEGACY_ORIGIN):
             raise ValueError("The legacy profile is reserved for its original checkout")
-        save(path, dict(origin=remote, profile=args.profile, install=install_digest()))
+        record = dict(origin=remote, profile=args.profile, install=install_digest())
+        if args.profile == "configured":
+            target = args.target if args.target is not None else "main"
+            git(repo, "check-ref-format", "refs/heads/" + target)
+            record["target"] = target
+        elif args.target is not None:
+            raise ValueError("--target requires the configured profile")
+        save(path, record)
         print(f"Enabled {remote} locally with {args.profile}")
+        if args.profile == "configured":
+            print("For the first ticket, add an unstarted workflow status in Linear or choose an existing one. "
+                  "Publish its name in .crewtool/project.json under linearStates, "
+                  "then run workflow preflight KEY.")
         return 0
     if not path.is_file():
         raise ValueError("This checkout needs personal opt-in. Run Crewtool enable with the intended profile.")
@@ -117,20 +131,23 @@ def main(argv=None):
     if record["install"] != install_digest():
         raise ValueError("Crewtool files changed. Review the update and run enable to pin it.")
     if args.command == "info":
-        print(f"{remote} is enabled locally with {profile}")
+        target = f" targeting {record['target']}" if profile == "configured" else ""
+        print(f"{remote} is enabled locally with {profile}{target}")
         return 0
     if not args.args:
         workflow.error("expected a workflow action")
     if profile == "legacy" and args.args[0] == "admit-repair":
         raise ValueError("A historical repair requires the original private launcher")
-    if profile == "guarded-npm" and (
+    if profile in ("guarded-npm", "configured") and (
         args.args[0] in {"admit-repair", "attest-guarded", "prepare", "authorize"}
         or "--auto-merge" in args.args
         or any(legacy_ticket(arg) for arg in args.args)
     ):
-        raise ValueError("The guarded-npm profile supports manual merge and Guarded verification only. "
+        raise ValueError(f"The {profile} profile supports manual merge and Guarded verification only. "
                          "Reserved tickets require the legacy profile.")
     env = dict(os.environ, CREWTOOL_PROFILE=profile)
+    if profile == "configured":
+        env["CREWTOOL_TARGET"] = record["target"]
     return subprocess.call([sys.executable, "-B", str(PACKAGE / "workflow/run.py"), *args.args],
                            cwd=repo, env=env)
 
