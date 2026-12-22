@@ -3128,6 +3128,7 @@ class SetupScaffoldTests(unittest.TestCase):
         result = w.archive_units(revision, config=config)
         self.assertEqual(result["command"], config.command)
         self.assertEqual(result["exit_code"], 0)
+        print(f"Passed generated PR workflow and archive parity for {name}", flush=True)
         return result["aggregated_output"]
 
     def check_hosted_jobs(self, config, revision):
