@@ -2641,5 +2641,103 @@ class ReplayRecovery(unittest.TestCase):
         self.assertEqual(record["replay"]["evidence"], replay_fixture.evidence(self.source, 91, 1, 12))
 
 
+class StandardsGeneratorTests(unittest.TestCase):
+    def test_standards_cover_evidence_and_dependencies(self):
+        import conventions
+        import standards
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(standards.generate(tmp), [])
+            expected = {"README.md", "AGENTS.md", "CONTRIBUTING.md",
+                        "specs/product-requirements.md", "specs/acceptance-criteria.md",
+                        "specs/decision-log.md", ".github/pull_request_template.md",
+                        "CHANGELOG.md"}
+            self.assertEqual(set(standards.DOCUMENTS), expected)
+            docs = {name: (Path(tmp) / name).read_text(encoding="utf8")
+                    for name in expected}
+            for name, terms in {
+                "README.md": ("lockfile", "clean install"),
+                "AGENTS.md": ("dependencies", "worktree", "Gitleaks", "actual outcomes"),
+                "CONTRIBUTING.md": ("lockfile", "conventions.py", "Gitleaks", "named tests",
+                                    "rationale", "merge evidence"),
+                "specs/product-requirements.md": ("requirements", "dependencies"),
+                "specs/acceptance-criteria.md": ("criteria", "named tests", "revision"),
+                "specs/decision-log.md": ("rationale", "revisions", "merge evidence"),
+                ".github/pull_request_template.md": ("actual outcomes", "Gitleaks", "merge evidence"),
+                "CHANGELOG.md": ("Unreleased",),
+            }.items():
+                for term in terms:
+                    self.assertIn(term.lower(), docs[name].lower(), name)
+
+            guide = docs["CONTRIBUTING.md"]
+            self.assertIn("The PR title must use the same scope and ticket key as the commits.", guide)
+            self.assertIn("Use a scoped PR title with the same ticket key and scope as the commits.",
+                          docs[".github/pull_request_template.md"])
+            prefix = "Use a scoped Conventional Commit with the ticket key, for example `"
+            self.assertIn(prefix, guide)
+            example, end, _ = guide.partition(prefix)[2].partition("`.")
+            self.assertTrue(end)
+            conventions.validate(example, "EX-1")
+            conventions.validate(example, "EX-1", title=True)
+
+    def test_shared_and_copied_documents_are_collisions(self):
+        import standards
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(standards.generate(root), [])
+            readme = root / "README.md"
+            agents = root / "AGENTS.md"
+            original = readme.read_bytes()
+            agents.unlink()
+            agents.hardlink_to(readme)
+            with patch.dict(standards.DOCUMENTS, {"README.md": "# Revised\n"}):
+                self.assertEqual(standards.generate(root), ["README.md", "AGENTS.md"])
+            self.assertEqual(readme.read_bytes(), original)
+            self.assertEqual(agents.read_bytes(), original)
+
+            agents.unlink()
+            agents.write_bytes(original)
+            self.assertEqual(standards.generate(root), ["AGENTS.md"])
+            self.assertEqual(agents.read_bytes(), original)
+
+    def test_existing_docs_preserved_on_rerun(self):
+        import standards
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("existing", encoding="utf8")
+            self.assertEqual(standards.generate(root), ["README.md"])
+            original = {name: (root / name).read_bytes() for name in standards.DOCUMENTS}
+            # Evidence and convention guidance must survive a repeat render too.
+            evidence = {
+                "AGENTS.md": (b"tested revision", b"actual outcomes"),
+                "CONTRIBUTING.md": (b"workflow/conventions.py", b"validate commit and PR conventions",
+                                    b"tested revision", b"review and merge evidence"),
+                "specs/decision-log.md": (b"subsequent revisions", b"merge evidence"),
+                ".github/pull_request_template.md": (b"Tested revision:", b"Review and merge evidence:"),
+            }
+            for name, phrases in evidence.items():
+                for phrase in phrases:
+                    self.assertIn(phrase, original[name], name)
+            self.assertEqual(standards.generate(root), ["README.md"])
+            self.assertEqual(original, {name: (root / name).read_bytes() for name in standards.DOCUMENTS})
+            edited = root / "AGENTS.md"
+            edited.write_bytes(edited.read_bytes() + b"user edit\n")
+            with patch.dict(standards.DOCUMENTS, {"CONTRIBUTING.md": "# Revised\n"}):
+                self.assertEqual(standards.generate(root), ["README.md", "AGENTS.md"])
+            self.assertTrue(edited.read_bytes().endswith(b"user edit\n"))
+            self.assertEqual((root / "README.md").read_text(encoding="utf8"), "existing")
+            self.assertIn(b"# Revised", (root / "CONTRIBUTING.md").read_bytes())
+
+    def test_blocked_parent_paths_are_collisions(self):
+        import standards
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "specs").write_text("keep", encoding="utf8")
+            self.assertEqual(set(standards.generate(root)), {
+                "specs/product-requirements.md", "specs/acceptance-criteria.md",
+                "specs/decision-log.md"})
+            self.assertEqual((root / "specs").read_text(encoding="utf8"), "keep")
+            self.assertTrue((root / "README.md").is_file())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
