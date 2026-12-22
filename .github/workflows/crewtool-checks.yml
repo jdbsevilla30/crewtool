@@ -1,0 +1,29 @@
+﻿name: Crewtool checks
+run-name: PR ${{ github.event.pull_request.number }} at ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Crewtool tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Run portable workflow integration tests
+        working-directory: plugins/crewtool
+        run: python -B -m unittest discover -s workflow -p test_run.py
+      - name: Run stage tests
+        working-directory: plugins/crewtool
+        run: python -B -m unittest discover -s workflow -p test_stages.py
+      - name: Run launcher tests
+        run: python -B -m unittest discover -s tests
