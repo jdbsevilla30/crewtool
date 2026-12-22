@@ -4,6 +4,7 @@ import json
 import ntpath
 from pathlib import Path, PureWindowsPath
 import re
+from fnmatch import fnmatchcase
 import stat
 
 from workflow import conventions, implementation, project, project_schema as schema, standards
@@ -194,8 +195,10 @@ def _custom(root, cwd, command):
         if not _ordinary(discovery, directory=True):
             raise ValueError("Missing Python discovery directory")
         if not any(
-            _ordinary(path) and re.fullmatch(r"[_a-z]\w*\.py", path.name, re.IGNORECASE)
-            for path in discovery.glob(pattern)
+            fnmatchcase(path.name, pattern)
+            and _ordinary(path)
+            and re.fullmatch(r"[_a-z]\w*\.py", path.name, re.IGNORECASE)
+            for path in discovery.iterdir()
         ):
             raise ValueError("Missing Python tests")
         return

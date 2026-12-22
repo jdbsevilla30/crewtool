@@ -3121,7 +3121,7 @@ class SetupScaffoldTests(unittest.TestCase):
     def test_custom_python_requires_discoverable_test_filename(self):
         tests = self.root / "tests"
         tests.mkdir()
-        for name in ("test-cache.py", "test_placeholder.py.txt"):
+        for name in ("test-cache.py", "test_placeholder.py.txt", "Test_upper.py", "test_upper_extension.PY"):
             (tests / name).write_text("pass", encoding="utf8")
         before = self.snapshot()
         with self.assertRaisesRegex(ValueError, "Missing Python tests"):
