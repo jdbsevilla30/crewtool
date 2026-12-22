@@ -253,6 +253,15 @@ def _record(files):
 
 
 def _write(root, files):
+    # Check the entire plan before writes, including aliases on an empty target.
+    spellings = {}
+    for name in (*files, OWNERS):
+        prefix = []
+        for part in name.split("/"):
+            prefix.append(part)
+            path = "/".join(prefix)
+            if spellings.setdefault(path.casefold(), path) != path:
+                raise ValueError("Conflicting case in planned scaffold paths")
     index = root / OWNERS
     previous = {}
     try:

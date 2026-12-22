@@ -3267,6 +3267,20 @@ class SetupScaffoldTests(unittest.TestCase):
         setup["project"]["cwd"] = "Apps"
         self.assertEqual(self.generate(self.root, setup, custom=True), [])
 
+    def test_empty_target_rejects_case_aliases_between_planned_paths(self):
+        setup = deepcopy(self.node)
+        setup["project"]["cwd"] = "Workflow/ui"
+        with self.assertRaisesRegex(ValueError, "Conflicting case in planned scaffold paths"):
+            self.generate(self.root, setup)
+        self.assertEqual(self.snapshot(), {})
+        setup["project"]["cwd"] = "workflow/ui"
+        self.assertEqual(self.generate(self.root, setup), [])
+        files = self.snapshot()
+        self.assertIn("workflow/conventions.py", files)
+        self.assertIn("workflow/ui/package.json", files)
+        self.assertEqual(self.generate(self.root, setup), [])
+        self.assertEqual(self.snapshot(), files)
+
     def test_generated_destinations_reject_wrong_case_before_writing(self):
         workflow = self.root / ".GitHub" / "workflows"
         workflow.mkdir(parents=True)
