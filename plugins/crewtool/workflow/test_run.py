@@ -13,6 +13,81 @@ from unittest.mock import patch
 from types import SimpleNamespace
 import run as w
 import scheduler
+import project_schema as schema
+
+
+class ProjectSchemaTests(unittest.TestCase):
+    discovery = ["python", "-B", "-m", "unittest", "discover", "-s", "workflow", "-p", "test_run.py"]
+
+    def test_legacy_project_round_trip(self):
+        raw = b'\xef\xbb\xbf{"test":["python"],"cwd":"workflow"}\r\n'
+        project = schema.load_project(raw)
+        self.assertEqual(schema.serialize_project(project, raw), raw)
+        self.assertEqual(schema.serialize_project(project), schema.serialize_project(dict(project)))
+        schema.validate_project({"test": ["echo", "$HOME", "token"], "cwd": "../legacy"})
+        schema.validate_setup({"version": 1, "stack": "pending"})
+        for version in (0, 2, True):
+            with self.assertRaises(ValueError):
+                schema.validate_setup({"version": version, "stack": "pending"})
+
+    def test_manifest_rejects_secrets_and_unsafe_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "project.json"
+            target.write_bytes(b"existing")
+
+            def rejected(setup, existing=None):
+                with self.subTest(setup=setup, existing=existing):
+                    with self.assertRaises(ValueError):
+                        project = schema.publish_project(setup, existing, root=tmp)
+                        target.write_bytes(schema.serialize_project(project))
+                    self.assertEqual(target.read_bytes(), b"existing")
+
+            def configured(**project):
+                return {"version": 1, "stack": "configured", "project": project}
+
+            rejected({"version": 1, "stack": "pending", "extra": "x"})
+            rejected({"version": 2, "stack": "pending"})
+            header = "Authorization: Bearer example"
+            rejected(configured(jobs=[header]))
+            rejected(configured(linearStates=[header]))
+            rejected(configured(workflow=header))
+            for path in ("../escape", "/absolute", "C:/escape", "a/../../b", "$(whoami)",
+                         header, "token=synthetic", "AKIAIOSFODNN7EXAMPLE123456789012"):
+                rejected(configured(cwd=path))
+            rejected(configured(test=["invented"]))
+            for extra in (header, "--config=../outside", "--config=/outside", "$(whoami)", 1):
+                rejected(configured(test=["npm", "test", extra]))
+                rejected(configured(test=[*self.discovery, extra]))
+            unsafe = self.discovery.copy()
+            unsafe[unsafe.index("-s") + 1] = "../outside"
+            rejected(configured(test=unsafe))
+            rejected(configured(test=self.discovery), existing={"cwd": "../outside"})
+
+            link = Path(tmp) / "src" / "workflow"
+            link.parent.mkdir()
+            try:
+                link.symlink_to(Path(tmp).parent, target_is_directory=True)
+            except OSError:
+                pass
+            else:
+                rejected(configured(cwd="src/workflow/escape"))
+                rejected(configured(cwd="src", test=self.discovery))
+                rejected(configured(test=self.discovery), existing={"cwd": "src"})
+
+    def test_pending_stack_omits_runtime_contract(self):
+        setup = {"version": 1, "stack": "pending", "local": {"workspace": "local"},
+                 "project": {"test": ["npm", "test"], "cwd": "src", "jobs": ["checks"]}}
+        self.assertEqual(schema.publish_project(setup), {"jobs": ["checks"]})
+        existing = {"test": ["python"], "cwd": "workflow"}
+        self.assertEqual(schema.publish_project(setup, existing), dict(existing, jobs=["checks"]))
+        setup["stack"] = "configured"
+        self.assertEqual(schema.publish_project(setup), setup["project"])
+        setup["project"] = {
+            "test": self.discovery,
+            "cwd": "plugins/crewtool", "workflow": "crewtool-checks.yml",
+            "jobs": ["Crewtool tests"], "linearStates": ["Todo", "In Progress", "Done"],
+        }
+        self.assertEqual(schema.publish_project(setup), setup["project"])
 
 
 def command_event(command, output, code=0):
