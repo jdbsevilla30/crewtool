@@ -3482,7 +3482,10 @@ class SetupScaffoldTests(unittest.TestCase):
             (target / "apps").symlink_to(other, target_is_directory=True)
         except OSError:
             return
-        self.assertEqual(self.generate(target, self.node), ["apps"])
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "path escapes workspace"):
+            self.generate(target, self.node)
+        self.assertEqual(self.snapshot(), before)
         self.assertFalse((other / "ui").exists())
 
 
