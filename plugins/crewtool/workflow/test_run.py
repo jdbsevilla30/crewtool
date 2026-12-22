@@ -24,6 +24,22 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from workflow import capabilities as cap
 
 
+class RepositoryRootTests(unittest.TestCase):
+    def test_repository_root_discovery(self):
+        """Run the required root suite inside the same verified source archive."""
+        import subprocess
+        import sys
+
+        root = Path(__file__).resolve().parents[3]
+        command = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
+        result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=120)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertRegex(output, r"(?m)^Ran [1-9][0-9]* tests? in ")
+        print("Root suite passed: python -B -m unittest discover -s tests", flush=True)
+        print(output, end="", flush=True)
+
+
 class ConfiguredRuntimeTests(unittest.TestCase):
     def test_configured_runner_uses_guarded_routes_and_archived_evidence(self):
         self.run_configured_ticket()
