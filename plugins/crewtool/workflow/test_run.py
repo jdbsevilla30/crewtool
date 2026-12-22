@@ -3147,31 +3147,76 @@ class SetupScaffoldTests(unittest.TestCase):
                     self.generate(self.root, self.node, custom=True)
                 self.assertEqual(self.snapshot(), before)
 
-    def test_custom_node_requires_complete_locked_dependencies(self):
+    def locked_tarball(self, name, **fields):
         directory = self.root / "apps/ui"
-        directory.mkdir(parents=True)
+        directory.mkdir(parents=True, exist_ok=True)
+        archive = directory / (name + ".tgz")
+        data = json.dumps(dict(name=name, version="1.0.0", **fields)).encode()
+        with tarfile.open(archive, "w:gz") as tar:
+            info = tarfile.TarInfo("package/package.json")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        digest = hashlib.sha512(archive.read_bytes()).digest()
+        return dict(version="1.0.0", resolved="file:" + archive.name,
+                    integrity="sha512-" + base64.b64encode(digest).decode(), **fields)
 
-        def locked(name, **fields):
-            archive = directory / (name + ".tgz")
-            data = json.dumps(dict(name=name, version="1.0.0", **fields)).encode()
-            with tarfile.open(archive, "w:gz") as tar:
-                info = tarfile.TarInfo("package/package.json")
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
-            digest = hashlib.sha512(archive.read_bytes()).digest()
-            return dict(version="1.0.0", resolved="file:" + archive.name,
-                        integrity="sha512-" + base64.b64encode(digest).decode(), **fields)
+    def test_custom_node_checks_resolved_sources_before_publication(self):
+        root = dict(dependencies={"example": "1.0.0"})
+        entry = self.locked_tarball("example")
+        directory = self.root / "apps/ui"
+        vendor = directory / "vendor"
+        vendor.mkdir()
+        archive = (directory / "example.tgz").rename(vendor / "example.tgz")
+        (directory.parent / "outside.tgz").write_bytes(archive.read_bytes())
+        for source in ("file:../outside.tgz", "file:../../../outside.tgz", "file:missing.tgz",
+                       "file:/outside.tgz", "file:C:/outside.tgz", "file://server/share/example.tgz",
+                       r"file:..\outside.tgz", "file:%2e%2e/outside.tgz", "file:~/example.tgz",
+                       "../outside.tgz", "FILE:../outside.tgz", None, 1):
+            with self.subTest(source=source):
+                self.write_custom_node(root, {"node_modules/example": dict(entry, resolved=source)})
+                before = self.snapshot()
+                with self.assertRaisesRegex(ValueError, "source"):
+                    self.generate(self.root, self.node, custom=True)
+                self.assertEqual(self.snapshot(), before)
 
+        for source in ("file:vendor/example.tgz", "file:./vendor/example.tgz",
+                       "https://registry.npmjs.org/example/-/example-1.0.0.tgz"):
+            with self.subTest(source=source):
+                self.write_custom_node(root, {"node_modules/example": dict(entry, resolved=source)})
+                self.assertEqual(self.generate(self.root, self.node, custom=True), [])
+
+    def test_custom_node_blocks_linked_tarballs_before_publication(self):
+        root = dict(dependencies={"example": "1.0.0"})
+        entry = self.locked_tarball("example")
+        self.write_custom_node(root, {"node_modules/example": entry})
+        archive = self.root / "apps/ui/example.tgz"
+        other = self.root / "other.tgz"
+        other.hardlink_to(archive)
+        before = self.snapshot()
+        self.assertEqual(self.generate(self.root, self.node, custom=True), ["apps/ui/example.tgz"])
+        self.assertEqual(self.snapshot(), before)
+        archive.unlink()
+        with self.subTest(link="symbolic"):
+            try:
+                archive.symlink_to(other)
+            except OSError:
+                self.skipTest("Symbolic links unavailable")
+            self.assertEqual(self.generate(self.root, self.node, custom=True), ["apps/ui/example.tgz"])
+            self.assertEqual(self.snapshot(), before)
+
+    def test_custom_node_requires_complete_locked_dependencies(self):
         root = dict(dependencies={"parent": "1.0.0"})
-        parent = locked("parent", dependencies={"child": "^1.0.0"})
+        parent = self.locked_tarball("parent", dependencies={"child": "^1.0.0"})
         # The peer points back to an already visited package.
-        child = locked("child", dependencies={"leaf": "1.0.0"}, peerDependencies={"parent": "^1.0.0"})
-        leaf = locked("leaf")
+        child = self.locked_tarball("child", dependencies={"leaf": "1.0.0"},
+                                    peerDependencies={"parent": "^1.0.0"})
+        leaf = self.locked_tarball("leaf")
         entries = {"node_modules/parent": parent, "node_modules/child": child}
         nested = "node_modules/child/node_modules/leaf"
         for change in ({}, {nested: dict(leaf, version="2.0.0")},
                        {nested: dict(leaf, version="2.0.0"), "node_modules/leaf": leaf},
                        {nested: dict(leaf, integrity="sha512-bad")},
+                       {nested: dict(leaf, resolved="file:../../../outside.tgz")},
                        {nested: dict(leaf, link=True)},
                        {"node_modules/parent/node_modules/leaf": leaf},
                        {"node_modules/child": dict(child, dependencies=["leaf"])},

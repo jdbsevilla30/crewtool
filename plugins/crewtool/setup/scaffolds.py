@@ -121,7 +121,28 @@ def _dependency_path(packages, path, name, *, peer):
         prefix = prefix.rpartition("node_modules/")[0]
 
 
-def _check_lock(package, lock):
+def _check_source(directory, source):
+    """Resolve local tarballs from the lockfile directory, even for nested entries."""
+    if not isinstance(source, str):
+        raise ValueError("Invalid locked npm source")
+    if re.fullmatch(r"https?://[^/\\\s]+/[^\\\s]+", source):
+        return
+    if not source.startswith("file:"):
+        raise ValueError("Unsupported locked npm source")
+
+    # Accept literal relative paths only. URL escapes and home expansion can
+    # otherwise make npm open a different file from the one checked here.
+    name = source.removeprefix("file:").removeprefix("./")
+    if (not implementation.repo_path(name)
+            or not re.fullmatch(r"[\w@./-]+\.(?:tgz|tar|tar\.gz)", name)
+            or any(part.lower() == "node_modules" or part.endswith(".") or _reserved(part)
+                   for part in name.split("/"))):
+        raise ValueError("Unsafe local npm source")
+    if not _ordinary(directory / name):
+        raise ValueError("Missing local npm source")
+
+
+def _check_lock(directory, package, lock):
     packages = lock.get("packages")
     if (lock.get("lockfileVersion") not in (2, 3) or not isinstance(packages, dict)
             or not isinstance(packages.get(""), dict)):
@@ -144,6 +165,8 @@ def _check_lock(package, lock):
             raise ValueError("Unsupported locked npm dependency")
         if path and not _valid_integrity(entry.get("integrity")):
             raise ValueError("Invalid locked npm dependency integrity")
+        if "resolved" in entry:
+            _check_source(directory, entry["resolved"])
         for key in groups:
             dependencies = entry.get(key, {})
             if not isinstance(dependencies, dict):
@@ -188,7 +211,7 @@ def _custom(root, cwd, command):
     if (not isinstance(scripts, dict) or "pretest" in scripts or "posttest" in scripts
             or scripts.get("test") != json.loads(_template("node/package.json"))["scripts"]["test"]):
         raise ValueError("Expected locked npm ci and node --test")
-    _check_lock(package, lock)
+    _check_lock(directory, package, lock)
     if not any(_ordinary(path) for path in directory.glob("*.test.js")):
         raise ValueError("Missing Node tests")
 
