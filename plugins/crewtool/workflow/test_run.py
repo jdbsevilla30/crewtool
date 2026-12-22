@@ -33,10 +33,10 @@ class ProjectSchemaTests(unittest.TestCase):
     def test_manifest_rejects_secrets_and_unsafe_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "project.json"
-            target.write_bytes(b"existing")
 
             def rejected(setup, existing=None):
                 with self.subTest(setup=setup, existing=existing):
+                    target.write_bytes(b"existing")
                     with self.assertRaises(ValueError):
                         project = schema.publish_project(setup, existing, root=tmp)
                         target.write_bytes(schema.serialize_project(project))
@@ -51,6 +51,8 @@ class ProjectSchemaTests(unittest.TestCase):
             rejected(configured(jobs=[header]))
             rejected(configured(linearStates=[header]))
             rejected(configured(workflow=header))
+            rejected(configured(jobs=["Bearer example"]))
+            rejected(configured(linearStates=["Todo", "bEaReR sample", "Done"]))
             for path in ("../escape", "/absolute", "C:/escape", "a/../../b", "$(whoami)",
                          header, "token=synthetic", "AKIAIOSFODNN7EXAMPLE123456789012"):
                 rejected(configured(cwd=path))
@@ -62,6 +64,7 @@ class ProjectSchemaTests(unittest.TestCase):
             unsafe[unsafe.index("-s") + 1] = "../outside"
             rejected(configured(test=unsafe))
             rejected(configured(test=self.discovery), existing={"cwd": "../outside"})
+            rejected(configured(cwd="src"), existing={"test": unsafe})
 
             link = Path(tmp) / "src" / "workflow"
             link.parent.mkdir()
@@ -73,6 +76,7 @@ class ProjectSchemaTests(unittest.TestCase):
                 rejected(configured(cwd="src/workflow/escape"))
                 rejected(configured(cwd="src", test=self.discovery))
                 rejected(configured(test=self.discovery), existing={"cwd": "src"})
+                rejected(configured(cwd="src"), existing={"test": self.discovery})
 
     def test_pending_stack_omits_runtime_contract(self):
         setup = {"version": 1, "stack": "pending", "local": {"workspace": "local"},
@@ -80,6 +84,17 @@ class ProjectSchemaTests(unittest.TestCase):
         self.assertEqual(schema.publish_project(setup), {"jobs": ["checks"]})
         existing = {"test": ["python"], "cwd": "workflow"}
         self.assertEqual(schema.publish_project(setup, existing), dict(existing, jobs=["checks"]))
+        working = dict(existing, workflow="current.yml", jobs=["Current checks"],
+                       linearStates=["Todo", "In Progress", "Done"])
+        pending = dict(setup, project=dict(setup["project"], workflow="other.yml",
+                                           linearStates=["Ready", "Started", "Completed"]))
+        original = schema.serialize_project(working)
+        self.assertEqual(schema.serialize_project(schema.publish_project(pending, working)), original)
+        self.assertEqual(schema.serialize_project(working), original)
+        defaults = {"test": ["npm", "test"], "workflow": "current.yml", "jobs": ["Current checks"]}
+        self.assertEqual(schema.publish_project(pending, defaults), defaults)
+        moved = {"version": 1, "stack": "configured", "project": {"cwd": "src"}}
+        self.assertEqual(schema.publish_project(moved, defaults), dict(defaults, cwd="src"))
         setup["stack"] = "configured"
         self.assertEqual(schema.publish_project(setup), setup["project"])
         setup["project"] = {

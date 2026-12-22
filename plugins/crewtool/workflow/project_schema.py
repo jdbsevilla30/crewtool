@@ -6,7 +6,9 @@ import re
 PROJECT_KEYS = frozenset(("test", "cwd", "workflow", "jobs", "linearStates"))
 SETUP_KEYS = frozenset(("version", "stack", "project", "local"))
 _DISCOVERY = ("python", "-B", "-m", "unittest", "discover", "-s", "workflow", "-p", "test_run.py")
-_SENSITIVE = re.compile(r"(?i:secret|password|token|api[_-]?key|private[_-]?key)|[A-Za-z0-9_+/=-]{32,}")
+_SENSITIVE = re.compile(
+    r"(?i:secret|password|token|(?:api|private)[_ -]?key|\bbearer\s+\S)|[A-Za-z0-9_+/=-]{32,}"
+)
 
 
 def _text(value, pattern):
@@ -91,12 +93,19 @@ def serialize_project(project, original=None):
 
 def publish_project(setup, existing=None, root=None):
     validate_setup(setup, root=root)
-    result = dict(validate_project(existing or {}))
+    result = {} if existing is None else dict(validate_project(existing))
     incoming = setup.get("project", {})
-    # A new command may inherit a different working directory from a legacy project.
-    if setup["stack"] == "configured" and "test" in incoming and "cwd" not in incoming and "cwd" in result:
-        validate_project({"test": incoming["test"], "cwd": result["cwd"]}, strict=True, root=root)
-    for key in PROJECT_KEYS:
-        if key in incoming and (setup["stack"] == "configured" or key not in ("test", "cwd")):
-            result[key] = incoming[key]
-    return validate_project(result)
+    if setup["stack"] == "pending":
+        # Leave a working project intact, including its implicit defaults.
+        if not {"test", "workflow", "jobs"} <= result.keys():
+            for key in ("workflow", "jobs", "linearStates"):
+                if key in incoming:
+                    result.setdefault(key, incoming[key])
+        return result
+
+    result.update(incoming)
+    # A partial update can inherit either half of the runtime contract.
+    if "test" in incoming or "cwd" in incoming:
+        runtime = {key: result[key] for key in ("test", "cwd") if key in result}
+        validate_project(runtime, strict=True, root=root)
+    return result
