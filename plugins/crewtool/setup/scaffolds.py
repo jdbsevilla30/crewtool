@@ -1,0 +1,214 @@
+"""Generate a testable configured project in a disposable target."""
+import json
+import ntpath
+from pathlib import Path, PureWindowsPath
+import re
+import stat
+
+from workflow import conventions, implementation, project, project_schema as schema, standards
+
+
+TEMPLATES = Path(__file__).parent / "templates"
+OWNERS = ".crewtool/scaffolds.json"
+VALIDATOR = "workflow/conventions.py"
+NODE_SETUP = """      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.x'
+"""
+
+
+def _template(name):
+    return (TEMPLATES / (name + ".tmpl")).read_text(encoding="utf8")
+
+
+def _starters(cwd, command):
+    if command == ["npm", "test"]:
+        return {(Path(cwd) / name).as_posix(): _template("node/" + name).encode("utf8")
+                for name in ("package.json", "package-lock.json", "index.js", "index.test.js")}
+    if cwd == "." and tuple(command) == schema.PYTHON_TESTS:
+        return {"app.py": _template("python/app.py").encode("utf8"),
+                "tests/test_app.py": _template("python/test_app.py").encode("utf8")}
+    raise ValueError("Use custom setup for an existing Python project")
+
+
+def _workflow(config, node):
+    job = "Node tests" if node else "Python tests"
+    body = (_template("common/checks.yml")
+            .replace("@@JOB@@", job)
+            .replace("@@NODE@@", NODE_SETUP if node else "")
+            .replace("@@CWD@@", json.dumps(config["cwd"], ensure_ascii=False))
+            .replace("@@TEST@@", " ".join(config["test"])))
+    displayed = re.findall(r"^    name: (.+)$", body, re.M)
+    if displayed != [job] or config["jobs"] != displayed:
+        raise ValueError("Required jobs must match unique workflow job names")
+    return body.encode("utf8")
+
+
+def _ordinary(path, *, directory=False):
+    """Allow missing destinations, but never descend through a link or file."""
+    for item in (*reversed(path.parents), path):
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            return False
+        if (stat.S_ISLNK(info.st_mode) or
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise FileExistsError(item)
+        if item == path and not directory:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise FileExistsError(item)
+        elif not stat.S_ISDIR(info.st_mode):
+            raise FileExistsError(item)
+    return True
+
+
+def _custom(root, cwd, command):
+    """Check reviewed inputs without running any target code or installing packages."""
+    directory = root / cwd
+    if command != ["npm", "test"]:
+        discovery = directory / command[command.index("-s") + 1]
+        pattern = command[-1] if "-p" in command else "test*.py"
+        if not _ordinary(discovery, directory=True):
+            raise ValueError("Missing Python discovery directory")
+        if not any(_ordinary(path) for path in discovery.glob(pattern)):
+            raise ValueError("Missing Python tests")
+        return
+
+    def read(name):
+        path = directory / name
+        if not _ordinary(path):
+            raise ValueError(f"Missing {name}")
+        data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=project.unique)
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid {name}")
+        return data
+
+    package, lock = read("package.json"), read("package-lock.json")
+    scripts = package.get("scripts")
+    if (not isinstance(scripts, dict) or "pretest" in scripts or "posttest" in scripts
+            or scripts.get("test") != json.loads(_template("node/package.json"))["scripts"]["test"]):
+        raise ValueError("Expected locked npm ci and node --test")
+    packages = lock.get("packages")
+    if (lock.get("lockfileVersion") not in (2, 3) or not isinstance(packages, dict)
+            or not isinstance(packages.get(""), dict)):
+        raise ValueError("Invalid npm lockfile")
+    for key in ("name", "version", "dependencies", "devDependencies", "optionalDependencies"):
+        if package.get(key) != packages[""].get(key):
+            raise ValueError("Stale npm lockfile")
+    for key in ("dependencies", "devDependencies", "optionalDependencies"):
+        dependencies = package.get(key, {})
+        if not isinstance(dependencies, dict):
+            raise ValueError("Invalid npm dependencies")
+        for name in dependencies:
+            entry = packages.get("node_modules/" + name)
+            if (not isinstance(entry, dict) or not entry.get("version")
+                    or not entry.get("integrity") or entry.get("link")):
+                raise ValueError("Missing locked npm dependency")
+    if not any(_ordinary(path) for path in directory.glob("*.test.js")):
+        raise ValueError("Missing Node tests")
+
+
+def _digest(name, data):
+    return standards.digest(name, data).decode("ascii")
+
+
+def _record(files):
+    # Keep ownership outside the payloads, including strict JSON and the copied validator.
+    data = json.dumps(files, sort_keys=True).encode("utf8")
+    record = {"files": files, "digest": _digest(OWNERS, data)}
+    return (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf8")
+
+
+def _write(root, files):
+    index = root / OWNERS
+    previous = {}
+    try:
+        if _ordinary(index):
+            raw = index.read_bytes()
+            previous = json.loads(raw)["files"]
+            if not isinstance(previous, dict) or not previous or raw != _record(previous):
+                return [OWNERS]
+    except (FileExistsError, ValueError, TypeError, KeyError):
+        return [OWNERS]
+
+    # Preflight the complete contract before publishing even one of its files.
+    collisions = []
+    existing = set()
+    for name in files:
+        path = root / name
+        try:
+            if _ordinary(path):
+                existing.add(name)
+                if previous.get(name) != _digest(name, path.read_bytes()):
+                    collisions.append(name)
+        except FileExistsError:
+            collisions.append(name)
+    if collisions:
+        return collisions
+
+    files[OWNERS] = _record({name: _digest(name, data) for name, data in files.items()})
+    if previous:
+        existing.add(OWNERS)
+    for name, data in files.items():
+        path = root / name
+        if name in existing:
+            if path.read_bytes() != data:
+                path.write_bytes(data)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as stream:
+                stream.write(data)
+    return []
+
+
+def _reserved(part):
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(part)
+    return PureWindowsPath(part).is_reserved()
+
+
+def generate(root, setup, *, custom=False):
+    """Render a version 1 setup and return colliding paths. Custom targets supply tests.
+
+    Select the stack with project.test and its repository-relative project.cwd.
+    Pending setups stay local, including any job names retained by publish_project.
+    """
+    root = Path(root).absolute()
+    config = schema.publish_project(setup, root=root)
+    if setup["stack"] == "pending":
+        return []
+    cwd = config.setdefault("cwd", ".")
+    if cwd != "." and (not implementation.repo_path(cwd)
+                       or (cwd.lower() + "/").startswith(VALIDATOR + "/")
+                       or any(part.lower() in (".crewtool", ".github") or part.endswith(".")
+                              or _reserved(part) for part in cwd.split("/"))):
+        raise ValueError("Unsafe project directory")
+    workflow = config.setdefault("workflow", "checks.yml")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+\.ya?ml", workflow) or _reserved(workflow):
+        raise ValueError("Invalid workflow filename")
+    states = config.get("linearStates", project.LINEAR_STATES)
+    if len(set(states)) != 3 or len(states) != 3 or not all(map(project.text, states)):
+        raise ValueError("Expected three distinct Linear states")
+    command = config.get("test")
+    if not command:
+        raise ValueError("Missing reviewed test command")
+    node = command == ["npm", "test"]
+    config.setdefault("jobs", ["Node tests" if node else "Python tests"])
+    manifest = schema.serialize_project(config)
+    if len(manifest) > 8192:
+        raise ValueError("Project manifest too large")
+
+    try:
+        # npm gives shrinkwrap precedence over the reviewed package-lock.json.
+        if node and _ordinary(root / cwd / "npm-shrinkwrap.json"):
+            raise ValueError("Unexpected npm shrinkwrap")
+        if custom:
+            _custom(root, cwd, command)
+    except FileExistsError as error:
+        item = error.args[0]
+        return [item.relative_to(root).as_posix() if item.is_relative_to(root) else "."]
+    files = {} if custom else _starters(cwd, command)
+    files[VALIDATOR] = Path(conventions.__file__).read_bytes()
+    files[project.WORKFLOWS + workflow] = _workflow(config, node)
+    files[project.MANIFEST] = manifest
+    return _write(root, files)

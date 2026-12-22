@@ -1,0 +1,7 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { greet } = require('./index');
+
+test('greeting', () => {
+  assert.equal(greet('world'), 'Hello, world!');
+});

@@ -480,18 +480,22 @@ def unit_result(head, output="1 passed\n"):
     return dict(command_event("npm test", output)["item"], head=head)
 
 
-def hosted_fixture(base, head):
+def hosted_fixture(base, head, config=None):
+    workflow = config.workflow if config else "conventions.yml"
+    names = config.jobs if config else ("conventions", "Automated tests")
     jobs = [dict(name=name, run_id=42, head_sha=head, status="completed", conclusion="success",
                  html_url=f"https://github.com/test/example/actions/runs/42/job/{i}")
-            for i, name in enumerate(("conventions", "Automated tests"), 1)]
+            for i, name in enumerate(names, 1)]
     checks = [dict(name=j["name"], detailsUrl=j["html_url"], status="COMPLETED",
                    conclusion="SUCCESS") for j in jobs]
     run = dict(id=42, event="pull_request", head_sha=head, status="completed",
                conclusion="success", display_title=f"PR 1 at {base}..{head}")
+    if config:
+        run["path"] = w.project.WORKFLOWS + workflow
     responses = {
-        f"/actions/workflows/conventions.yml/runs?event=pull_request&head_sha={head}&per_page=1":
+        f"/actions/workflows/{workflow}/runs?event=pull_request&head_sha={head}&per_page=1":
             dict(workflow_runs=[run]),
-        "/actions/runs/42/jobs?filter=latest": dict(total_count=2, jobs=jobs),
+        "/actions/runs/42/jobs?filter=latest": dict(total_count=len(jobs), jobs=jobs),
         "/commits/merge": dict(sha="merge", parents=[dict(sha=base), dict(sha=head)]),
     }
     return checks, responses
@@ -2923,6 +2927,199 @@ class ReplayRecovery(unittest.TestCase):
             self.assertEqual(record[key]["conclusion"], "failure")
             self.assertTrue(any("logDigest" in job for job in record[key]["jobs"].values()))
         self.assertEqual(record["replay"]["evidence"], replay_fixture.evidence(self.source, 91, 1, 12))
+
+
+class SetupScaffoldTests(unittest.TestCase):
+    python = dict(version=1, stack="configured", project=dict(
+        test=["python", "-B", "-m", "unittest", "discover", "-s", "tests"]))
+    node = dict(version=1, stack="configured", project=dict(test=["npm", "test"], cwd="apps/ui"))
+
+    def setUp(self):
+        with patch.object(w.sys, "path", [str(Path(__file__).resolve().parents[1]), *w.sys.path]):
+            from setup import scaffolds
+        self.generate = scaffolds.generate
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def snapshot(self):
+        return {path.relative_to(self.root).as_posix(): path.read_bytes()
+                for path in self.root.rglob("*") if path.is_file()}
+
+    def configured_archive(self, setup, name):
+        self.assertEqual(self.generate(self.root, setup), [])
+        files = self.snapshot()
+        self.assertEqual(self.generate(self.root, setup), [])
+        self.assertEqual(files, self.snapshot())
+        self.assertEqual(files["workflow/conventions.py"], Path(w.conventions.__file__).read_bytes())
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.root)
+        w.git("init", "-b", "main")
+        w.git("add", ".")
+        w.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+              "-c", "commit.gpgsign=false", "commit", "-m", "Initial setup")
+        revision = w.head()
+        config = w.project.load(revision)
+        self.assertEqual(config.argv, tuple(setup["project"]["test"]))
+        self.assertEqual(config.cwd, setup["project"].get("cwd", "."))
+        self.assertEqual(config.jobs, (name,))
+        workflow = files[w.project.WORKFLOWS + config.workflow].decode()
+        self.assertIn("working-directory: " + json.dumps(config.cwd) + "\n", workflow)
+        self.assertIn("run: " + config.command + "\n", workflow)
+        self.assertEqual(w.re.findall(r"^    name: (.+)$", workflow, w.re.M), list(config.jobs))
+        self.assertIn("on:\n  pull_request:\n", workflow)
+        self.assertNotIn("pull_request_target", workflow)
+        self.assertIn("permissions:\n  contents: read\n\njobs:", workflow)
+        self.assertNotIn("write", workflow)
+        self.assertIn("run-name: PR ${{ github.event.pull_request.number }} at "
+                      "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}\n",
+                      workflow)
+        self.assertIn("ref: ${{ github.event.pull_request.head.sha }}", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("fetch-depth: 0", workflow)
+        for key, field in (("PR_TITLE", "title"), ("HEAD_SHA", "head.sha"), ("BASE_SHA", "base.sha")):
+            self.assertIn(key + ": ${{ github.event.pull_request." + field + " }}", workflow)
+        self.assertIn("workflow/conventions.py --pr", workflow)
+        self.assertIn('gitleaks" git --redact --no-banner --log-opts "$BASE_SHA..$HEAD_SHA"', workflow)
+        actions = w.re.findall(r"uses: (.+)", workflow)
+        for action in actions:
+            self.assertRegex(action, r"^actions/[\w-]+@[a-f0-9]{40}$")
+        expected = ["actions/checkout", "actions/setup-python"]
+        if config.argv[0] == "npm":
+            expected.append("actions/setup-node")
+        self.assertEqual([action.split("@")[0] for action in actions], expected)
+        self.check_hosted_jobs(config, revision)
+        result = w.archive_units(revision, config=config)
+        self.assertEqual(result["command"], config.command)
+        self.assertEqual(result["exit_code"], 0)
+        return result["aggregated_output"]
+
+    def check_hosted_jobs(self, config, revision):
+        state = dict(base="a" * 40, verified=revision, number=1)
+        checks, responses = hosted_fixture(state["base"], revision, config)
+        pr = dict(state="OPEN", baseRefOid=state["base"], statusCheckRollup=checks)
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "api", side_effect=lambda _, path: responses[path])):
+            self.assertTrue(w.hosted_revision(state, pr))
+            result = responses["/actions/runs/42/jobs?filter=latest"]
+            result["jobs"].append(dict(result["jobs"][0]))
+            result["total_count"] += 1
+            self.assertFalse(w.hosted_revision(state, pr))
+
+    def test_python_root_clean_checkout(self):
+        output = self.configured_archive(self.python, "Python tests")
+        self.assertIn("Ran 1 test", output)
+        self.assertIn("OK", output)
+
+    def test_nested_node_lock_and_ci_parity(self):
+        output = self.configured_archive(self.node, "Node tests")
+        self.assertIn("npm ci --ignore-scripts --no-audit --no-fund && node --test", output)
+        self.assertIn("greeting", output)
+        lock = json.loads(w.git("show", "HEAD:apps/ui/package-lock.json"))
+        self.assertEqual(lock["lockfileVersion"], 3)
+        self.assertFalse((self.root / "package.json").exists())
+
+    def test_pending_stack_resumes_without_placeholder_ci(self):
+        pending = dict(version=1, stack="pending", project=dict(
+            self.node["project"], jobs=["Deferred"], workflow="later.yml"))
+        self.assertEqual(schema.publish_project(pending)["jobs"], ["Deferred"])
+        with patch.object(w.subprocess, "run", side_effect=AssertionError("Unexpected installation")):
+            self.assertEqual(self.generate(self.root, pending), [])
+            self.assertEqual(self.snapshot(), {})
+            self.assertEqual(self.generate(self.root, self.node), [])
+            configured = self.snapshot()
+            self.assertEqual(self.generate(self.root, pending), [])
+            self.assertEqual(self.generate(self.root, self.node), [])
+            self.assertEqual(self.snapshot(), configured)
+            self.assertNotIn(".github/workflows/later.yml", configured)
+            self.assertEqual(json.loads(configured[w.project.MANIFEST])["jobs"], ["Node tests"])
+
+    def test_rejects_invalid_contract_before_writes(self):
+        for change in (dict(cwd="../outside"), dict(cwd=".git/hooks"), dict(cwd="a//b"),
+                       dict(cwd="workflow/conventions.py"), dict(cwd="con/src"),
+                       dict(cwd="a/./b"), dict(workflow="nested/checks.yml"),
+                       dict(jobs=["Node tests", "Node tests"]), dict(jobs=["Missing"]),
+                       dict(linearStates=["Todo", "Todo", "Done"]),
+                       dict(test=["npm", "test", "--silent"]),
+                       dict(test=[*self.python["project"]["test"], "-v"])):
+            setup = dict(self.node, project=dict(self.node["project"], **change))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.generate(self.root, setup)
+            self.assertEqual(self.snapshot(), {})
+
+    def test_custom_projects_require_tests_and_locked_install(self):
+        directory = self.root / "apps/ui"
+        directory.mkdir(parents=True)
+        (directory / "sample.test.js").write_text("require('node:test')('sample', () => {})\n")
+        package = directory / "package.json"
+        lock = directory / "package-lock.json"
+        package.write_text(json.dumps(dict(scripts=dict(test="node --test"))))
+        with self.assertRaisesRegex(ValueError, "package-lock"):
+            self.generate(self.root, self.node, custom=True)
+        lock.write_text(json.dumps(dict(lockfileVersion=3, packages={"": {}})))
+        with self.assertRaisesRegex(ValueError, "npm ci"):
+            self.generate(self.root, self.node, custom=True)
+        script = "npm ci --ignore-scripts --no-audit --no-fund && node --test"
+        deps = {"example": "1.0.0"}
+        package.write_text(json.dumps(dict(scripts=dict(test=script), dependencies=deps)))
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.generate(self.root, self.node, custom=True)
+        lock.write_text(json.dumps(dict(lockfileVersion=3, packages={"": {"dependencies": deps}})))
+        with self.assertRaisesRegex(ValueError, "Missing locked"):
+            self.generate(self.root, self.node, custom=True)
+        lock.write_text(json.dumps(dict(lockfileVersion=3, packages={"": {}})))
+        package.write_text(json.dumps(dict(scripts=dict(test=script))))
+        shrinkwrap = directory / "npm-shrinkwrap.json"
+        shrinkwrap.write_bytes(lock.read_bytes())
+        with self.assertRaisesRegex(ValueError, "shrinkwrap"):
+            self.generate(self.root, self.node, custom=True)
+        shrinkwrap.unlink()
+        before = self.snapshot()
+        self.assertEqual(self.generate(self.root, self.node, custom=True), [])
+        for path, data in before.items():
+            self.assertEqual((self.root / path).read_bytes(), data)
+        self.assertFalse((directory / "index.js").exists())
+
+        other = self.root / "other"
+        setup = dict(self.python, project=dict(self.python["project"], cwd="src"))
+        with self.assertRaises(ValueError):
+            self.generate(other, setup, custom=True)
+        tests = other / "src/tests"
+        tests.mkdir(parents=True)
+        (tests / "test_existing.py").write_text("import unittest\n")
+        self.assertEqual(self.generate(other, setup, custom=True), [])
+        self.assertFalse((other / "src/app.py").exists())
+
+    def test_collisions_preserve_the_entire_target(self):
+        self.assertEqual(self.generate(self.root, self.node), [])
+        package = self.root / "apps/ui/package.json"
+        lock = package.with_name("package-lock.json")
+        lock.write_bytes(package.read_bytes())
+        package.write_bytes(package.read_bytes() + b" ")
+        before = self.snapshot()
+        self.assertEqual(set(self.generate(self.root, self.node)),
+                         {"apps/ui/package.json", "apps/ui/package-lock.json"})
+        self.assertEqual(self.snapshot(), before)
+        (self.root / ".crewtool/scaffolds.json").write_bytes(b"{}")
+        self.assertEqual(self.generate(self.root, self.node), [".crewtool/scaffolds.json"])
+
+    def test_links_and_non_files_block_publication(self):
+        (self.root / "tests").write_text("keep")
+        (self.root / "app.py").mkdir()
+        self.assertEqual(set(self.generate(self.root, self.python)), {"app.py", "tests/test_app.py"})
+        self.assertEqual(self.snapshot(), {"tests": b"keep"})
+        other = self.root / "other"
+        self.assertEqual(self.generate(other, self.python), [])
+        (other / "copy").hardlink_to(other / "app.py")
+        self.assertEqual(self.generate(other, self.python), ["app.py"])
+        target = self.root / "target"
+        target.mkdir()
+        try:
+            (target / "apps").symlink_to(other, target_is_directory=True)
+        except OSError:
+            return
+        self.assertEqual(self.generate(target, self.node), ["apps"])
+        self.assertFalse((other / "ui").exists())
 
 
 class StandardsGeneratorTests(unittest.TestCase):
