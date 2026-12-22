@@ -1,10 +1,12 @@
 """Local integration tests. No live issue, model, push or PR."""
 
+import base64
 import hashlib
 import json
 import io
 import os
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -3090,18 +3092,22 @@ class SetupScaffoldTests(unittest.TestCase):
         self.assertEqual(self.generate(other, setup, custom=True), [])
         self.assertFalse((other / "src/app.py").exists())
 
-    def test_custom_node_checks_locked_versions_before_publication(self):
+    def write_custom_node(self, root, entries):
         directory = self.root / "apps/ui"
-        directory.mkdir(parents=True)
+        directory.mkdir(parents=True, exist_ok=True)
         (directory / "sample.test.js").write_text("require('node:test')('sample', () => {})\n")
         script = "npm ci --ignore-scripts --no-audit --no-fund && node --test"
+        package = dict(root, scripts=dict(test=script))
+        lock = dict(lockfileVersion=3, packages={"": root, **entries})
+        (directory / "package.json").write_text(json.dumps(package))
+        (directory / "package-lock.json").write_text(json.dumps(lock))
 
+    def test_custom_node_checks_locked_versions_before_publication(self):
         def dependency(key, requested, locked):
             root = {key: {"example": requested}}
-            package = dict(root, scripts=dict(test=script))
-            packages = {"": root, "node_modules/example": dict(version=locked, integrity="sha512-example")}
-            (directory / "package.json").write_text(json.dumps(package))
-            (directory / "package-lock.json").write_text(json.dumps(dict(lockfileVersion=3, packages=packages)))
+            digest = hashlib.sha512(b"example").digest()
+            entry = dict(version=locked, integrity="sha512-" + base64.b64encode(digest).decode())
+            self.write_custom_node(root, {"node_modules/example": entry})
 
         for key, requested, locked in (
                 ("dependencies", "1.0.0", "2.0.0"),
@@ -3127,6 +3133,59 @@ class SetupScaffoldTests(unittest.TestCase):
             with self.subTest(requested=requested, locked=locked):
                 dependency("dependencies", requested, locked)
                 self.assertEqual(self.generate(self.root, self.node, custom=True), [])
+
+    def test_custom_node_rejects_invalid_integrity_before_publication(self):
+        root = dict(dependencies={"example": "1.0.0"})
+        for integrity in (True, 1, ["sha512"], "sha512-example", "sha512-YQ==",
+                          "unknown-" + "A" * 64, "sha512-" + "!" * 86 + "==",
+                          "sha512-" + "A" * 85 + "B=="):
+            with self.subTest(integrity=integrity):
+                entry = dict(version="1.0.0", integrity=integrity)
+                self.write_custom_node(root, {"node_modules/example": entry})
+                before = self.snapshot()
+                with self.assertRaisesRegex(ValueError, "integrity"):
+                    self.generate(self.root, self.node, custom=True)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_custom_node_requires_complete_locked_dependencies(self):
+        directory = self.root / "apps/ui"
+        directory.mkdir(parents=True)
+
+        def locked(name, **fields):
+            archive = directory / (name + ".tgz")
+            data = json.dumps(dict(name=name, version="1.0.0", **fields)).encode()
+            with tarfile.open(archive, "w:gz") as tar:
+                info = tarfile.TarInfo("package/package.json")
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            digest = hashlib.sha512(archive.read_bytes()).digest()
+            return dict(version="1.0.0", resolved="file:" + archive.name,
+                        integrity="sha512-" + base64.b64encode(digest).decode(), **fields)
+
+        root = dict(dependencies={"parent": "1.0.0"})
+        parent = locked("parent", dependencies={"child": "^1.0.0"})
+        # The peer points back to an already visited package.
+        child = locked("child", dependencies={"leaf": "1.0.0"}, peerDependencies={"parent": "^1.0.0"})
+        leaf = locked("leaf")
+        entries = {"node_modules/parent": parent, "node_modules/child": child}
+        nested = "node_modules/child/node_modules/leaf"
+        for change in ({}, {nested: dict(leaf, version="2.0.0")},
+                       {nested: dict(leaf, version="2.0.0"), "node_modules/leaf": leaf},
+                       {nested: dict(leaf, integrity="sha512-bad")},
+                       {nested: dict(leaf, link=True)},
+                       {"node_modules/parent/node_modules/leaf": leaf},
+                       {"node_modules/child": dict(child, dependencies=["leaf"])},
+                       {nested: leaf, "node_modules/child": dict(child, peerDependencies={"peer": "1.0.0"})},
+                       {nested: leaf, "node_modules/child": dict(child, peerDependencies={"parent": "2.0.0"})}):
+            with self.subTest(change=change):
+                self.write_custom_node(root, {**entries, **change})
+                before = self.snapshot()
+                with self.assertRaises(ValueError):
+                    self.generate(self.root, self.node, custom=True)
+                self.assertEqual(self.snapshot(), before)
+
+        self.write_custom_node(root, {**entries, nested: leaf})
+        self.assertEqual(self.generate(self.root, self.node, custom=True), [])
 
     def test_workflow_rename_preserves_existing_checks_and_ownership(self):
         setup = dict(self.python, project=dict(self.python["project"], workflow="review.yaml"))

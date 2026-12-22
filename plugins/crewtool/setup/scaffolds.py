@@ -1,4 +1,5 @@
 """Generate a testable configured project in a disposable target."""
+import base64
 import json
 import ntpath
 from pathlib import Path, PureWindowsPath
@@ -88,6 +89,79 @@ def _locked_version_matches(requested, locked):
     return actual == minimum
 
 
+def _valid_integrity(value):
+    """Accept one canonical SRI digest. npm ci checks the actual tarball."""
+    if not isinstance(value, str):
+        return False
+    algorithm, _, encoded = value.partition("-")
+    size = {"sha256": 32, "sha384": 48, "sha512": 64}.get(algorithm)
+    if not size or len(encoded) > 88:
+        return False
+    try:
+        digest = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return False
+    return len(digest) == size and base64.b64encode(digest).decode("ascii") == encoded
+
+
+def _dependency_path(packages, path, name, *, peer):
+    """Find the nearest installed copy, including scoped and hoisted packages."""
+    if not re.fullmatch(r"(?:@[\w-][\w.-]*/)?[\w-][\w.-]*", name, re.ASCII):
+        raise ValueError("Unsupported npm dependency name")
+    prefix = path + "/" if path else ""
+    if peer:
+        # A peer must be visible alongside the dependent, not inside it.
+        prefix = prefix.rpartition("node_modules/")[0]
+    while True:
+        candidate = prefix + "node_modules/" + name
+        if candidate in packages:
+            return candidate
+        if not prefix:
+            raise ValueError("Missing locked npm dependency")
+        prefix = prefix.rpartition("node_modules/")[0]
+
+
+def _check_lock(package, lock):
+    packages = lock.get("packages")
+    if (lock.get("lockfileVersion") not in (2, 3) or not isinstance(packages, dict)
+            or not isinstance(packages.get(""), dict)):
+        raise ValueError("Invalid npm lockfile")
+    root = packages[""]
+    groups = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+    for key in ("name", "version", *groups):
+        if (key in package) != (key in root) or package.get(key) != root.get(key):
+            raise ValueError("Stale npm lockfile")
+    if package.get("workspaces") or package.get("overrides"):
+        raise ValueError("Unsupported npm dependency layout")
+
+    # Check every incoming version constraint, but expand each package only once.
+    pending = [""]
+    seen = {""}
+    while pending:
+        path = pending.pop()
+        entry = packages[path]
+        if entry.get("link") or entry.get("inBundle"):
+            raise ValueError("Unsupported locked npm dependency")
+        if path and not _valid_integrity(entry.get("integrity")):
+            raise ValueError("Invalid locked npm dependency integrity")
+        for key in groups:
+            dependencies = entry.get(key, {})
+            if not isinstance(dependencies, dict):
+                raise ValueError("Invalid npm dependencies")
+            for name, requested in dependencies.items():
+                target = _dependency_path(packages, path, name, peer=key == "peerDependencies")
+                locked = packages[target]
+                if not isinstance(locked, dict) or not locked.get("version"):
+                    raise ValueError("Missing locked npm dependency")
+                if not _locked_version_matches(requested, locked["version"]):
+                    raise ValueError("Incompatible locked npm dependency version")
+                if target not in seen:
+                    seen.add(target)
+                    pending.append(target)
+    if seen != packages.keys():
+        raise ValueError("Unexpected npm lockfile entries")
+
+
 def _custom(root, cwd, command):
     """Check reviewed inputs without running any target code or installing packages."""
     directory = root / cwd
@@ -114,24 +188,7 @@ def _custom(root, cwd, command):
     if (not isinstance(scripts, dict) or "pretest" in scripts or "posttest" in scripts
             or scripts.get("test") != json.loads(_template("node/package.json"))["scripts"]["test"]):
         raise ValueError("Expected locked npm ci and node --test")
-    packages = lock.get("packages")
-    if (lock.get("lockfileVersion") not in (2, 3) or not isinstance(packages, dict)
-            or not isinstance(packages.get(""), dict)):
-        raise ValueError("Invalid npm lockfile")
-    for key in ("name", "version", "dependencies", "devDependencies", "optionalDependencies"):
-        if package.get(key) != packages[""].get(key):
-            raise ValueError("Stale npm lockfile")
-    for key in ("dependencies", "devDependencies", "optionalDependencies"):
-        dependencies = package.get(key, {})
-        if not isinstance(dependencies, dict):
-            raise ValueError("Invalid npm dependencies")
-        for name, requested in dependencies.items():
-            entry = packages.get("node_modules/" + name)
-            if (not isinstance(entry, dict) or not entry.get("version")
-                    or not entry.get("integrity") or entry.get("link")):
-                raise ValueError("Missing locked npm dependency")
-            if not _locked_version_matches(requested, entry["version"]):
-                raise ValueError("Incompatible locked npm dependency version")
+    _check_lock(package, lock)
     if not any(_ordinary(path) for path in directory.glob("*.test.js")):
         raise ValueError("Missing Node tests")
 
