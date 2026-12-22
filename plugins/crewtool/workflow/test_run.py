@@ -3090,6 +3090,53 @@ class SetupScaffoldTests(unittest.TestCase):
         self.assertEqual(self.generate(other, setup, custom=True), [])
         self.assertFalse((other / "src/app.py").exists())
 
+    def test_custom_node_checks_locked_versions_before_publication(self):
+        directory = self.root / "apps/ui"
+        directory.mkdir(parents=True)
+        (directory / "sample.test.js").write_text("require('node:test')('sample', () => {})\n")
+        script = "npm ci --ignore-scripts --no-audit --no-fund && node --test"
+
+        def dependency(key, requested, locked):
+            root = {key: {"example": requested}}
+            package = dict(root, scripts=dict(test=script))
+            packages = {"": root, "node_modules/example": dict(version=locked, integrity="sha512-example")}
+            (directory / "package.json").write_text(json.dumps(package))
+            (directory / "package-lock.json").write_text(json.dumps(dict(lockfileVersion=3, packages=packages)))
+
+        for key, requested, locked in (
+                ("dependencies", "1.0.0", "2.0.0"),
+                ("dependencies", "^1.2.3", "2.0.0"),
+                ("devDependencies", "^1.2.3", "1.2.2"),
+                ("optionalDependencies", "^0.2.3", "0.3.0"),
+                ("dependencies", "^0.0.3", "0.0.4"),
+                ("dependencies", "~1.2.3", "1.3.0"),
+                ("dependencies", "^1.2.3", "1.3.0-beta.1"),
+                ("dependencies", "^1.2.3", "1.03.0"),
+                ("dependencies", "^1.2.3", "1.9007199254740992.0"),
+                ("dependencies", "latest", "1.0.0"),
+                ("dependencies", 1, 1)):
+            with self.subTest(key=key, requested=requested, locked=locked):
+                dependency(key, requested, locked)
+                before = self.snapshot()
+                with self.assertRaisesRegex(ValueError, "version"):
+                    self.generate(self.root, self.node, custom=True)
+                self.assertEqual(self.snapshot(), before)
+
+        for requested, locked in (("1.0.0", "1.0.0"), ("^1.2.3", "1.10.0"),
+                                  ("^0.2.3", "0.2.4"), ("~1.2.3", "1.2.4")):
+            with self.subTest(requested=requested, locked=locked):
+                dependency("dependencies", requested, locked)
+                self.assertEqual(self.generate(self.root, self.node, custom=True), [])
+
+    def test_workflow_rename_preserves_existing_checks_and_ownership(self):
+        setup = dict(self.python, project=dict(self.python["project"], workflow="review.yaml"))
+        self.assertEqual(self.generate(self.root, setup), [])
+        before = self.snapshot()
+        self.assertEqual(self.generate(self.root, self.python), [".github/workflows/review.yaml"])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.generate(self.root, setup), [])
+        self.assertEqual(self.snapshot(), before)
+
     def test_collisions_preserve_the_entire_target(self):
         self.assertEqual(self.generate(self.root, self.node), [])
         package = self.root / "apps/ui/package.json"

@@ -62,6 +62,32 @@ def _ordinary(path, *, directory=False):
     return True
 
 
+def _locked_version_matches(requested, locked):
+    """Support stable x.y.z pins, caret and tilde ranges without invoking npm."""
+    def version(value):
+        fields = value.split(".")
+        if len(fields) != 3 or not all(re.fullmatch(r"0|[1-9][0-9]{0,15}", field) for field in fields):
+            raise ValueError("Unsupported npm dependency version")
+        parts = tuple(map(int, fields))
+        # npm represents each component as a JavaScript safe integer.
+        if max(parts) > 2**53 - 1:
+            raise ValueError("Invalid npm dependency version")
+        return parts
+
+    if not isinstance(requested, str) or not isinstance(locked, str):
+        return False
+    operator = requested[:1] if requested.startswith(("^", "~")) else ""
+    minimum = version(requested.removeprefix(operator))
+    actual = version(locked)
+    if operator == "~":
+        return actual >= minimum and actual[:2] == minimum[:2]
+    if operator == "^":
+        # A caret fixes all components through the first nonzero component.
+        fixed = next((i + 1 for i, part in enumerate(minimum) if part), 3)
+        return actual >= minimum and actual[:fixed] == minimum[:fixed]
+    return actual == minimum
+
+
 def _custom(root, cwd, command):
     """Check reviewed inputs without running any target code or installing packages."""
     directory = root / cwd
@@ -99,11 +125,13 @@ def _custom(root, cwd, command):
         dependencies = package.get(key, {})
         if not isinstance(dependencies, dict):
             raise ValueError("Invalid npm dependencies")
-        for name in dependencies:
+        for name, requested in dependencies.items():
             entry = packages.get("node_modules/" + name)
             if (not isinstance(entry, dict) or not entry.get("version")
                     or not entry.get("integrity") or entry.get("link")):
                 raise ValueError("Missing locked npm dependency")
+            if not _locked_version_matches(requested, entry["version"]):
+                raise ValueError("Incompatible locked npm dependency version")
     if not any(_ordinary(path) for path in directory.glob("*.test.js")):
         raise ValueError("Missing Node tests")
 
@@ -132,7 +160,8 @@ def _write(root, files):
         return [OWNERS]
 
     # Preflight the complete contract before publishing even one of its files.
-    collisions = []
+    # A rename would leave the old workflow running without an ownership record.
+    collisions = [name for name in previous if name.startswith(project.WORKFLOWS) and name not in files]
     existing = set()
     for name in files:
         path = root / name
