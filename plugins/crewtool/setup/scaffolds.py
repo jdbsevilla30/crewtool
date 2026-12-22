@@ -64,6 +64,20 @@ def _ordinary(path, *, directory=False):
     return True
 
 
+def _require_exact_case(root, path):
+    """Reject existing aliases that a case-sensitive checkout cannot resolve."""
+    current = root
+    for part in path.relative_to(root).parts:
+        if not _ordinary(current, directory=True):
+            return
+        names = {entry.name for entry in current.iterdir()}
+        if part not in names:
+            if any(name.casefold() == part.casefold() for name in names):
+                raise ValueError("Incorrect case in project path")
+            return
+        current /= part
+
+
 def _locked_version_matches(requested, locked):
     """Support stable x.y.z pins, caret and tilde ranges without invoking npm."""
     def version(value):
@@ -192,6 +206,7 @@ def _custom(root, cwd, command):
     if command != ["npm", "test"]:
         discovery = directory / command[command.index("-s") + 1]
         pattern = command[-1] if "-p" in command else "test*.py"
+        _require_exact_case(root, discovery)
         if not _ordinary(discovery, directory=True):
             raise ValueError("Missing Python discovery directory")
         if not any(
@@ -314,6 +329,7 @@ def generate(root, setup, *, custom=False):
         raise ValueError("Project manifest too large")
 
     try:
+        _require_exact_case(root, root / cwd)
         # npm gives shrinkwrap precedence over the reviewed package-lock.json.
         if node and _ordinary(root / cwd / "npm-shrinkwrap.json"):
             raise ValueError("Unexpected npm shrinkwrap")

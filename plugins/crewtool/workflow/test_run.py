@@ -3250,6 +3250,23 @@ class SetupScaffoldTests(unittest.TestCase):
         self.assertEqual(self.generate(self.root, self.python, custom=True), [])
         self.assertTrue((self.root / ".github/workflows/checks.yml").is_file())
 
+    def test_custom_python_rejects_wrong_case_in_directories(self):
+        for path in ("Apps/tests", "Other/Tests"):
+            tests = self.root / path
+            tests.mkdir(parents=True)
+            (tests / "test_app.py").write_text("import unittest", encoding="utf8")
+        before = self.snapshot()
+        for cwd in ("apps", "Other"):
+            with self.subTest(cwd=cwd):
+                setup = deepcopy(self.python)
+                setup["project"]["cwd"] = cwd
+                with self.assertRaisesRegex(ValueError, "Incorrect case in project path"):
+                    self.generate(self.root, setup, custom=True)
+                self.assertEqual(self.snapshot(), before)
+        setup = deepcopy(self.python)
+        setup["project"]["cwd"] = "Apps"
+        self.assertEqual(self.generate(self.root, setup, custom=True), [])
+
     def test_custom_node_checks_locked_versions_before_publication(self):
         def dependency(key, requested, locked):
             root = {key: {"example": requested}}
