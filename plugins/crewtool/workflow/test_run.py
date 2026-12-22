@@ -5,16 +5,23 @@ import json
 import io
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import replace
 from threading import Barrier
 from unittest.mock import patch
 from types import SimpleNamespace
 import run as w
 import scheduler
 import project_schema as schema
-import capabilities as cap
+
+# Use the same capability classes as the installed planner under direct discovery.
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    from setup import plan
+    from workflow import capabilities as cap
 
 
 class ConfiguredRuntimeTests(unittest.TestCase):
@@ -380,6 +387,117 @@ class CapabilityContractTests(unittest.TestCase):
                     cap.Listing("fake", "org", "project", (cap.Record(other, "1", {}),), True)
         record = cap.Record(identity, "1", {})
         self.assertEqual(cap.Listing("fake", "org", "project", (record,), False).find(identity).value, record)
+
+
+class SetupPlanTests(unittest.TestCase):
+    @staticmethod
+    def found(value):
+        return cap.Result(cap.Outcome.FOUND, value)
+
+    def setUp(self):
+        def identity(kind, key):
+            return cap.Identity("fake", "org", kind, key)
+
+        account = identity("user", "alice")
+        self.repo = identity("repository", "demo")
+        self.project = identity("project", "demo")
+        self.file = identity("file", "demo/.crewtool/project.json")
+        self.policy = identity("policy", "demo/main")
+        self.selection = plan.Selection("configured", {"fake": account}, ("git",), (
+            plan.Operation(self.repo, {"name": "demo"}),
+            plan.Operation(self.project, {"name": "demo"}),
+            plan.Operation(self.file, {"content": "new"}),
+            plan.Operation(self.policy, {"reviews": "1", "required_checks": '["tests"]'}),
+            plan.Operation(identity("review", "ci"), {}, "manual"),
+            plan.Operation(identity("stack", "publish"), {}, "deferred"),
+        ), {"branch": "main"})
+        found = self.found
+        self.records = {
+            self.project: cap.Record(self.project, "1", {"name": "demo"}),
+            self.file: cap.Record(self.file, "2", {"content": "old"}),
+            self.policy: cap.Record(self.policy, "3", {"reviews": "2", "required_checks": '["lint"]'}),
+        }
+        self.discovery = plan.Discovery(
+            accounts={"fake": found(account)},
+            access={key: found(True) for key in (self.repo, *self.records)},
+            tools={"git": found("2")}, active_runs=found(()), conflicts=found(()),
+            compatible_profiles=found(("configured",)), merge_methods=found(("merge",)),
+            reads={key: found(record) for key, record in self.records.items()},
+            listings={("fake", "org", "repository"): found(cap.Listing("fake", "org", "repository", (), True))})
+
+    def test_dry_run_has_zero_side_effects(self):
+        before = deepcopy((self.selection, self.discovery, self.records))
+        # No checkout, personal enrollment or ticket state is available.
+        with (patch.object(Path, "home", side_effect=AssertionError("enrollment")),
+              patch.object(Path, "cwd", side_effect=AssertionError("checkout")),
+              patch("builtins.open", side_effect=AssertionError("file access")),
+              patch("io.open", side_effect=AssertionError("file access")),
+              patch("subprocess.Popen", side_effect=AssertionError("external command"))):
+            result = plan.preview(self.selection, self.discovery)
+            self.assertEqual(result, plan.preview(self.selection, self.discovery))
+            self.assertFalse(result.blockers)
+            self.assertIsNotNone(result.scope)
+            self.assertEqual([s.action for s in result.steps],
+                             ["create", "reuse", "change", "change", "manual", "deferred"])
+            self.assertEqual(result.steps[2].diffs, (plan.Diff("content", "old", "new"),))
+            self.assertEqual(result.steps[3].diffs,
+                             (plan.Diff("required_checks", '["lint"]', '["lint", "tests"]'),))
+            self.assertEqual(result.steps[3].precondition, cap.Precondition(self.policy, "3"))
+            for field, value in (
+                ("accounts", {"fake": self.found(replace(self.selection.accounts["fake"], key="bob"))}),
+                ("access", {**self.discovery.access, self.repo: self.found(False)}),
+                ("tools", {}), ("active_runs", self.found(("run",))),
+                ("conflicts", self.found(("overlap",))), ("compatible_profiles", self.found(("legacy",))),
+                ("merge_methods", self.found(("squash", "rebase"))),
+            ):
+                with self.subTest(field=field):
+                    blocked = plan.preview(self.selection, replace(self.discovery, **{field: value}))
+                    self.assertTrue(blocked.blockers)
+                    self.assertIsNone(blocked.scope)
+        self.assertEqual(before, (self.selection, self.discovery, self.records))
+
+    def test_scope_drift_requires_delta_review(self):
+        selection, discovery = self.selection, self.discovery
+        consent = plan.Consent(plan.preview(selection, discovery).scope, True)
+        validate = plan.validate_consent
+        writes = validate(selection, discovery, consent)
+        self.assertEqual([s.target for s in writes], [self.repo, self.file, self.policy])
+        self.assertEqual(validate(selection, discovery, consent, targets=(self.file,)), writes[1:2])
+        ops = selection.operations
+        for target in (self.project, ops[4].target, ops[5].target, replace(self.repo, scope="other")):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "delta"):
+                validate(selection, discovery, consent, targets=(target,))
+
+        def change_operation(index, **changes):
+            updated = replace(ops[index], **changes)
+            return replace(selection, operations=(*ops[:index], updated, *ops[index + 1:]))
+
+        for changed in (
+            replace(selection, inputs={"branch": "release"}),
+            replace(selection, operations=ops[:-1]),
+            replace(selection, operations=(*ops, plan.Operation(replace(self.repo, key="extra"), {}, "manual"))),
+            change_operation(0, target=replace(self.repo, key="other")),
+            change_operation(2, fields={"content": "other"}),
+            change_operation(3, fields=dict(ops[3].fields, reviews="2")),
+            change_operation(5, mode="manual"),
+        ):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "delta"):
+                validate(changed, discovery, consent)
+        revised = self.found(replace(self.records[self.file], revision="4"))
+        for changed in (replace(discovery, reads={**discovery.reads, self.file: revised}),
+                        replace(discovery, tools={"git": self.found("3")}),
+                        replace(discovery, active_runs=self.found(("run",)))):
+            with self.assertRaisesRegex(ValueError, "delta"):
+                validate(selection, changed, consent, targets=(self.repo,))
+        with patch.object(plan, "SCOPE_VERSION", 2), self.assertRaisesRegex(ValueError, "delta"):
+            validate(selection, discovery, consent)
+
+    def test_tier_is_not_provisioning_authority(self):
+        scope = plan.preview(self.selection, self.discovery).scope
+        for other in (None, "guarded", {"approval": scope}, {"profile": "configured", "install": "pinned"},
+                      scope, plan.Consent(scope, False), plan.Consent(scope, 1)):
+            with self.subTest(authority=type(other)), self.assertRaisesRegex(ValueError, "explicit setup"):
+                plan.validate_consent(self.selection, self.discovery, other)
 
 
 class ProjectSchemaTests(unittest.TestCase):
