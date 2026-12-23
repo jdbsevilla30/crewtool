@@ -105,14 +105,15 @@ class ConfiguredProjects(unittest.TestCase):
             version = state["version"] = w.brief_version(state, planned["report"], state["criteria"])
             w.approve_review(folder, state, version, "guarded")
             state.update(phase="verification", implementation="Saved implementation", verified=old_head,
-                         verification="Old verification", local={"head": old_head})
+                         verification="Old verification", local={"head": old_head},
+                         materialInputs="old material", requirementsInputs="old requirements")
             w.save(folder, state)
             snapshot = (folder / f"approved-{version}.json").read_bytes()
             args = SimpleNamespace(action="replan-on-target", key=key, value=version,
                                    replan_target=target, launcher_base=target)
             plan = dict(planned, archiveChecks=["comparison"])
             with patch.object(w, "fetch_main", return_value=target), patch.object(w, "ticket", return_value=issue), \
-                    patch.object(w, "fingerprint", return_value=state["inputs"]), \
+                    patch.object(w, "fingerprint", return_value="updated-fixture-inputs"), \
                     patch.object(w, "planning_review", return_value=plan) as review, \
                     patch.object(w, "published_branch", return_value=None) as published:
                 with self.assertRaises(RuntimeError):
@@ -144,11 +145,12 @@ class ConfiguredProjects(unittest.TestCase):
             self.assertEqual(updated["base"], target)
             self.assertEqual(updated["head"], w.head())
             self.assertEqual(updated["project"], w.project_config(target).digest)
+            self.assertEqual(updated["inputs"], "updated-fixture-inputs")
             self.assertEqual(updated["implementation"], state["implementation"])
             self.assertEqual(updated["plan"]["archiveChecks"], ["comparison"])
             self.assertEqual(updated["targetReplans"][0]["approval"], version)
             self.assertEqual((folder / f"approved-{version}.json").read_bytes(), snapshot)
-            for field in ("verified", "verification", "local"):
+            for field in ("verified", "verification", "local", "materialInputs", "requirementsInputs"):
                 self.assertNotIn(field, updated)
             with self.assertRaisesRegex(RuntimeError, "Wrong version"):
                 w.approve_review(folder, updated, version, None)
