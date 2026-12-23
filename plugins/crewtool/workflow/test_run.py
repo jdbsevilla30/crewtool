@@ -1523,18 +1523,18 @@ class Workflow(unittest.TestCase):
         self.assertRaisesRegex(RuntimeError, "Stale archive", w.archive_units, revision)
         self.assertRaisesRegex(RuntimeError, "test failed", w.archive_units, w.head())
 
-    def invoke(self, action="/project-plan", value=None, auto=False, tier=None, retry_stage=None):
+    def invoke(self, action="/project-plan", value=None, auto=False, tier=None, retry_stage=None, *, rework=False):
         with patch.object(w, "archive_units", side_effect=unit_result) as runner:
-            self.dispatch(action, value, auto, tier, retry_stage)
+            self.dispatch(action, value, auto, tier, retry_stage, rework=rework)
             self.archive_calls = runner.call_count
             if self.ui:
                 runner.assert_not_called()
 
-    def dispatch(self, action, value, auto, tier, retry_stage=None):
+    def dispatch(self, action, value, auto, tier, retry_stage=None, *, rework=False):
         scheduler.worker(
             self.folder.parent,
             SimpleNamespace(action=action, tier=tier, key="EX-1", value=value, auto_merge=auto, parallel=2,
-                            keys=["EX-1"], retry_stage=retry_stage),
+                            keys=["EX-1"], retry_stage=retry_stage, rework=rework),
         )
 
     def state(self):
@@ -2043,6 +2043,48 @@ class Workflow(unittest.TestCase):
         self.invoke("rework", current["version"])
         self.assertEqual(self.events[-3:], ["implementation", "verification", "delivery"])
         self.assertEqual(self.state()["verified"], self.state()["head"])
+
+    def test_approve_rework_starts_with_implementation_and_verifies_the_new_head(self):
+        self.invoke()
+        first = self.state()["version"]
+        with self.assertRaisesRegex(RuntimeError, "approved unpublished version"):
+            self.invoke("approve", first, tier="guarded", rework=True)
+        self.assertEqual(self.state()["phase"], "review")
+
+        self.failed_phase = "verification"
+        self.assertRaises(RuntimeError, self.approve)
+        old = self.state()
+        self.plan_update = " with a changed criterion"
+        self.invoke("revise", "clarify the new criterion")
+        version = self.state()["version"]
+        self.assertNotEqual(version, first)
+        with self.assertRaisesRegex(RuntimeError, "Wrong version"):
+            self.invoke("approve", first, rework=True)
+
+        extra = Path(old["worktree"]) / "extra.txt"
+        extra.write_text("operator draft", encoding="utf8")
+        with self.assertRaisesRegex(RuntimeError, "outstanding changes"):
+            self.invoke("approve", version, rework=True)
+        self.assertEqual(self.state()["phase"], "review")
+        self.assertIsNone(self.state()["approval"])
+        self.assertEqual(extra.read_text(encoding="utf8"), "operator draft")
+        extra.unlink()
+
+        self.failed_phase = ""
+        self.edit = "revised"
+        offset = len(self.events)
+        self.invoke("approve", version, rework=True)
+        current = self.state()
+        self.assertEqual(self.events[offset:], ["implementation", "verification", "delivery"])
+        self.assertEqual(self.archive_calls, 1)
+        self.assertEqual(current["approval"], version)
+        self.assertEqual(current["reworkHistory"][-1]["cleanApproval"], version)
+        self.assertNotEqual(current["head"], old["head"])
+        self.assertEqual(current["verified"], current["head"])
+
+        self.invoke("approve", version, rework=True)
+        self.assertEqual(self.events[offset:], ["implementation", "verification", "delivery"])
+        self.assertEqual(self.state()["reworkHistory"], current["reworkHistory"])
 
     def test_rework_review_and_reverification(self):
         self.invoke()
