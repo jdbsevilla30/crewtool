@@ -193,7 +193,13 @@ Use the published runner from the repository root. If an unpublished ticket alre
 python -B workflow/run.py rework EX-1 FULL_VERSION
 ```
 
-This also applies when a revised approval goes straight to verification because a prior implementation exists. Use the named stage retry for a corrected transient failure, or ordinary resume after a clean descendant commit. Changed requirements require approval of the revised brief.
+When a revised brief requires correcting an existing unpublished implementation, append `--rework` to the exact-version approval. This starts rework in the clean assigned worktree before verifying the corrected commit.
+
+```text
+python -B workflow/run.py approve EX-1 FULL_VERSION guarded --rework
+```
+
+Resume an interrupted rework with its saved approval. Use the named stage retry for a corrected transient failure, or ordinary resume after a clean descendant commit. Changed requirements require approval of the revised brief.
 
 - A clean checkout allows one explicit rework session for the current approval. If a correction fails again, inspect the cause and prepare changed files in the assigned checkout. With existing edits, first inspect the ticket diff. The wrapper only accepts unstaged modifications to approved tracked files and starts a read-only review of that draft. It rejects staged, untracked, deleted or out-of-scope files and checks the reviewed contents again before committing.
 - If a saved unstaged implementation still needs code changes after read-only review, `rework` can repair that exact sealed draft under the existing approval. The wrapper checks its recorded bytes before starting the edit session and seals the result again. Use this path for code defects, not for sandbox or host failures.

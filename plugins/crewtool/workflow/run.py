@@ -238,7 +238,7 @@ def prior_selection(s):
     return decision
 
 
-def approve_review(folder, s, version, tier):
+def approve_review(folder, s, version, tier, *, rework=False):
     require(s.get("plan"), "Legacy brief. Revise before approval.")
     require(s["phase"] == "review" and not s.get("blocked") and version == s["version"],
             "Wrong version or blocked")
@@ -257,9 +257,11 @@ def approve_review(folder, s, version, tier):
                      approvedDecision=digest(policy.canonical(candidate["decision"])),
                      phase="verification" if "implementation" in s else "implementation")
     approved(folder, candidate)
+    candidate.pop("priorTier", None)
+    if rework:
+        prepare_rework(folder, candidate, version, clean_only=True)
     snapshot = folder / ("approved-" + version + ".json")
     snapshot.write_text(json.dumps(dict(ok=True, report=brief, criteria=s["criteria"])), encoding="utf8")
-    candidate.pop("priorTier", None)
     save(folder, candidate)
     s.update(candidate)
     s.pop("priorTier", None)
@@ -2365,6 +2367,8 @@ def show(folder, s):
     if (prior and prior["policy"] == policy.VERSION and (not guarded_only() or prior["tier"] == "guarded")
             and policy.eligible(s["key"], s["plan"], prior["tier"])):
         print("Use the recorded", prior["tier"], "tier with: approve", s["key"], s["version"])
+    if "implementation" in s and "number" not in s and not s.get("launcherRepair"):
+        print("If this brief requires changes to the unpublished implementation, append --rework to approve.")
     print('Use revise KEY "material change" or reject KEY to update the review.')
 
 
@@ -2472,7 +2476,7 @@ def review_files(s):
     return {name: git("hash-object", "--", name) for name in paths}
 
 
-def begin_rework(folder, s, version):
+def prepare_rework(folder, s, version, *, clean_only=False):
     require(not s.get("launcherRepair"), "Preserve the sealed launcher repair for investigation")
     require(s["phase"] in ("verification", "delivery", "implementation")
             and s["status"] == tracker_states(s)[1] and "number" not in s
@@ -2480,7 +2484,9 @@ def begin_rework(folder, s, version):
             and s["version"] == version, "Rework requires the approved unpublished version")
     approved(folder, s)
     evidence(folder, s, "implementation")
-    draft = review_files(s) if git("status", "--porcelain") else None
+    dirty = git("status", "--porcelain")
+    require(not clean_only or not dirty, "Approval with --rework requires a clean assigned worktree")
+    draft = review_files(s) if dirty else None
     check(s, draft=draft)
     git("merge-base", "--is-ancestor", s["base"], fetch_main(folder))
     if not draft:
@@ -2503,9 +2509,8 @@ def begin_rework(folder, s, version):
         s["reworkDraft"] = True
     else:
         history["cleanApproval"] = s["approval"]
-    s.setdefault("reworkHistory", []).append(history)
+    s["reworkHistory"] = [*s.get("reworkHistory", ()), history]
     s["phase"] = "implementation"
-    save(folder, s)
     return draft_files(s) if draft else None
 
 
@@ -2935,7 +2940,8 @@ def workflow(folder, a):
             s["repairDraft"] = True
         save(folder, s)
     elif a.action == "rework":
-        draft = begin_rework(folder, s, a.value)
+        draft = prepare_rework(folder, s, a.value)
+        save(folder, s)
     repair = bool(s.get("repairDraft"))
     if (a.action == "resume" and s["phase"] in ("publish", "closing") and "number" in s
             and not s.get("revalidatingPR") and not s.get("pendingStatus")
@@ -3023,7 +3029,7 @@ def workflow(folder, a):
         exception(folder, s, a.action, a.value)
         return
     if a.action == "approve":
-        approve_review(folder, s, a.value, getattr(a, "tier", None))
+        approve_review(folder, s, a.value, getattr(a, "tier", None), rework=getattr(a, "rework", False))
     if s["phase"] == "review":
         require(s.get("plan"), "Legacy brief. Revise before approval.")
         show(folder, s)
@@ -3308,7 +3314,10 @@ def main():
     parser.add_argument("--parallel", type=int)
     parser.add_argument("--auto-merge", action="store_true")
     parser.add_argument("--retry-stage", choices=sorted(set().union(*stages.PHASE_STAGES.values())))
+    parser.add_argument("--rework", action="store_true",
+                        help="Start correcting an unpublished implementation after approving a revised brief")
     a = parser.parse_args()
+    require(not a.rework or a.action == "approve", "--rework is only available with approve")
     if crewtool_profile() == project.PROFILE:
         require(not a.auto_merge and a.action not in ("admit-repair", "attest-guarded", "prepare", "authorize"),
                 "The configured profile requires manual merge and Guarded verification")

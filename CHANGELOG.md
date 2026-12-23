@@ -10,4 +10,5 @@
 
 ### Fixed
 
+- Let exact-version approval of a revised brief start unpublished rework directly, skipping verification of the superseded implementation.
 - Bound workflow retries across runner input changes, stop at the failed phase, and reuse completed reviews and verification during recovery.
