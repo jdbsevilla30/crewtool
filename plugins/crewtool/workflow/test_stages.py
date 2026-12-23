@@ -142,6 +142,22 @@ class StageRecovery(unittest.TestCase):
         archive.assert_called_once_with()
         self.assertEqual(review.call_count, 2)
 
+    def test_configured_review_survives_interrupted_final_suite(self):
+        review = Mock(return_value={"ok": True})
+        archive = Mock(side_effect=[KeyboardInterrupt, "passed"])
+        first = self.recovery()
+        first.run("verification-review", ["head", "policy"], review)
+        with self.assertRaises(KeyboardInterrupt):
+            first.run("archive-units", ["head", "sdk"], archive)
+        retry = self.recovery("archive-units")
+        retry.validate_retry("verification")
+        retry.run("verification-review", ["head", "policy"], review)
+        self.assertEqual(retry.run("archive-units", ["head", "sdk"], archive), "passed")
+        retry.require_retry_reached()
+        review.assert_called_once()
+        self.assertEqual(archive.call_count, 2)
+        self.assertIsNone(retry.completed("verification-review", ["head", "changed"]))
+
     def test_persistent_environment_failure_stops_until_inputs_change(self):
         execute = Mock(side_effect=stages.StageFailed("protected storage", persistent=True))
         with self.assertRaisesRegex(stages.StageFailed, "protected storage"):

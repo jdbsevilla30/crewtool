@@ -190,9 +190,11 @@ class ConfiguredProjects(unittest.TestCase):
     def exercise(self, target, manifest, source, changed, fixtures, output, subject):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()), patch.dict(
             os.environ, CREWTOOL_PROFILE="configured", CREWTOOL_TARGET=target,
+            CREWTOOL_ROUTING_FILE=str(Path(tmp).resolve() / "routes.json"), CREWTOOL_CODEX_PROVIDER="openai",
             LINEAR_API_KEY="fixture-unused-by-tests",
         ):
             root = Path(tmp)
+            self.write(root / "routes.json", "{}")
             repo = root / "checkout"
             repo.mkdir()
             with chdir(repo):
@@ -271,9 +273,18 @@ class ConfiguredProjects(unittest.TestCase):
                         self.write(manifest["changelog"], "# Package history\n\nLabel formatting.\n")
                     w.git("add", ".")
                     w.git("commit", "-m", subject)
-                    state.update(head=w.head(), phase="verification")
+                    state.update(head=w.head(), phase="verification", paths=paths)
                     w.check_commits(base, state["head"], state["key"])
                     recovery = w.stages.Recovery(folder, state, w.save, w.redact)
+                    config = w.project_contract(state)
+                    review = dict(ok=True, report="Checked label formatting",
+                                  checks=[dict(id="AC1", command=config.command, result="")])
+                    w.verify_checks(state, review, [], defer_archive=True)
+                    inputs = w.configured_review_inputs(state, w.agent_environment())
+                    recovery.run("verification-review", inputs, lambda: review)
+                    final = w.final_verification(state, recovery, review, paths)
+                    self.assertNotIn("local", review)
+                    self.assertTrue(w.local_host_evidence(state, final["local"], "guarded", paths))
                     units, extras = w.run_host_checks(state, recovery, paths)
                     line = next(line for line in units["aggregated_output"].splitlines() if line.startswith(output))
                     decision = "updated" if manifest.get("changelog") else "skip - no project changelog"

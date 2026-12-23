@@ -62,6 +62,15 @@ def checksum(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
+def completed_stage(state, name, inputs):
+    record = state.get("stages", {}).get(name)
+    if record and record.get("input") == checksum(inputs) and record.get("status") == "completed":
+        if "result" not in record or checksum(record["result"]) != record.get("resultDigest"):
+            raise StageFailed(f"{name}: stored evidence changed", persistent=True)
+        return record
+    return None
+
+
 def tool_identity(executable):
     if not executable:
         return None
@@ -136,12 +145,7 @@ class Recovery:
             raise StageFailed(f"{self.retry} was not reached. Inspect the current checkpoint with status.")
 
     def completed(self, name, inputs):
-        record = self.state.get("stages", {}).get(name)
-        if record and record["input"] == checksum(inputs) and record["status"] == "completed":
-            if checksum(record["result"]) != record["resultDigest"]:
-                raise StageFailed(f"{name}: stored evidence changed", persistent=True)
-            return record
-        return None
+        return completed_stage(self.state, name, inputs)
 
     def reconcile(self, name, inputs, result):
         """Record an externally observed effect after the caller validates its exact identity."""
@@ -161,9 +165,9 @@ class Recovery:
             self.retried = True
         self.save(self.folder, self.state)
 
-    def run(self, name, inputs, execute):
+    def run(self, name, inputs, execute, *, accept_cached=None):
         completed = self.completed(name, inputs)
-        if completed:
+        if completed and (accept_cached is None or accept_cached(completed["result"])):
             return completed["result"]
         if self.retry and not self.retried and name != self.retry:
             raise StageFailed(f"{name} must run before {self.retry}. Resume the current checkpoint.")

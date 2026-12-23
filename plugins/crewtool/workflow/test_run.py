@@ -6,6 +6,7 @@ import json
 import io
 import os
 from pathlib import Path
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -13,7 +14,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import patch
 from types import SimpleNamespace
 import run as w
@@ -57,13 +58,23 @@ class ConfiguredRuntimeTests(unittest.TestCase):
     def test_configured_runner_uses_guarded_routes_and_archived_evidence(self):
         self.run_configured_ticket()
 
+    def test_localized_finding_precedes_the_only_full_suite(self):
+        self.run_configured_ticket(scenario="localized")
+
+    def test_unrelated_correction_still_needs_the_final_suite(self):
+        self.run_configured_ticket(scenario="unrelated")
+
     def test_replan_recovers_an_interrupted_fast_forward_and_requires_fresh_approval(self):
         self.run_configured_ticket(replan=True)
 
     def test_required_archive_checks_reach_review_and_delivery_after_retry(self):
         self.run_configured_ticket(additional=True)
 
-    def run_configured_ticket(self, *, replan=False, additional=False):
+    def test_archive_drift_after_lost_push_reply_recovers_before_pr_creation(self):
+        self.run_configured_ticket(interrupted_push=True)
+
+    def run_configured_ticket(self, *, replan=False, scenario="normal", baseline=False, additional=False,
+                              interrupted_push=False):
         implementation_blocked = replan
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -83,16 +94,17 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                       linearStates=["Todo", "Building", "Shipped"])
         Path(".crewtool/project.json").write_text(json.dumps(config))
         Path("probe.py").write_text("print('old')\n")
+        Path("notes.md").write_text("old\n")
         w.git("add", ".")
         w.git("commit", "-m", "Fixture")
         if additional:
-            baseline = w.head()
+            benchmark_base = w.head()
             Path("checks").mkdir()
             Path("checks/compare.py").write_text(
                 "import os\nfrom pathlib import Path\n"
                 "assert Path(os.environ['CREWTOOL_BASELINE'], 'probe.py').read_text().strip() == \"print('old')\"\n"
                 "assert Path('../probe.py').read_text().strip() == \"print('verified probe')\"\n"
-                f"assert os.environ['CREWTOOL_BASELINE_REVISION'] == '{baseline}'\n"
+                f"assert os.environ['CREWTOOL_BASELINE_REVISION'] == '{benchmark_base}'\n"
                 "assert len(os.environ['CREWTOOL_SOURCE_REVISION']) == 40\n"
                 "assert 'LINEAR_API_KEY' not in os.environ\n"
                 "print('matched comparison')\n",
@@ -100,7 +112,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             config["checks"] = {
                 "standalone": {"command": ["python", "-B", "-c", "print('standalone passed')"]},
                 "comparison": {"command": ["python", "-B", "compare.py"], "cwd": "checks",
-                               "baseline": baseline, "required": False},
+                               "baseline": benchmark_base, "required": False},
                 "unselected": {"command": ["python", "-B", "unexpected.py"], "required": False},
             }
             Path(".crewtool/project.json").write_text(json.dumps(config))
@@ -121,7 +133,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
         folder = repo / ".git/ticket-runs" / key
         phases = []
         archive_calls = []
-        archive = w.archive_units
+        real_archive = w.archive_units
 
         def run_archive(revision, *args, **kwargs):
             check = kwargs.get("check")
@@ -130,7 +142,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 archive_calls.append(name)
                 raise w.stages.StageFailed("Fixture interrupted before comparison", category="timeout")
             archive_calls.append(name)
-            return archive(revision, *args, **kwargs)
+            return real_archive(revision, *args, **kwargs)
 
         def update(_query, **values):
             self.assertEqual(values["state"], "started")
@@ -146,7 +158,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             result = dict(ok=True, paths=[], report="Verified probe", escalation="")
             if phase == "planning":
                 self.assertEqual(job["availableTiers"], ["guarded"])
-                result.update(report="AC1 probe", paths=["probe.py"], criteria=["AC1"],
+                result.update(report="AC1 probe", paths=["probe.py", "notes.md"], criteria=["AC1"],
                               units=True, hosted=True, impact="logic", reason="Probe behavior",
                               render="", interaction="")
                 if additional:
@@ -161,23 +173,31 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                     result.update(ok=False, report="Published baseline lacks the prerequisite")
                     result["context"].update(blocker="dependencies", resolution="Publish prerequisite")
                 else:
-                    Path("probe.py").write_text("print('verified probe')\n")
-                    result.update(report="Commit: Test the probe (EX-7)", paths=["probe.py"])
+                    paths = ["probe.py"]
+                    if job["reviewDraft"]:
+                        paths = ["notes.md" if scenario == "unrelated" else "probe.py"]
+                    else:
+                        Path("probe.py").write_text("print('verified probe')\n")
+                    result.update(report="Commit: Test the probe (EX-7)", paths=paths)
             if phase == "verification":
-                self.assertIn("verified probe", job["archiveUnits"]["lines"])
-                result.update(report="Changelog: skip - no project changelog",
-                              checks=[dict(id="AC1", command="python -B probe.py", result="verified probe")])
-                if additional:
-                    checks = job["archiveChecks"]
-                    self.assertEqual([entry["name"] for entry in checks], ["standalone", "comparison"])
-                    self.assertEqual({entry["head"] for entry in checks}, {job["head"]})
-                    self.assertEqual(checks[1]["baseline"], baseline)
-                    self.assertEqual(checks[1]["cwd"], "checks")
-                    for entry, line in zip(checks, ("standalone passed", "matched comparison")):
-                        self.assertIn(line, entry["lines"])
-                        result["checks"].append(dict(id="AC1", command=entry["command"], result=line))
+                if baseline:
+                    self.assertIn("verified probe", job["archiveUnits"]["lines"])
                 else:
-                    self.assertNotIn("archiveChecks", job)
+                    self.assertNotIn("archiveUnits", job)
+                    self.assertEqual(job["pendingArchive"]["command"], "python -B probe.py")
+                result.update(report="Changelog: skip - no project changelog",
+                              checks=[dict(id="AC1", command="python -B probe.py",
+                                           result="verified probe" if baseline else "")])
+                if scenario != "normal" and phases.count(phase) == 1:
+                    result.update(ok=False, report="Review finding")
+                    result["context"].update(blocker="application", resolution="Correct fixture")
+                if additional:
+                    checks = job["pendingArchiveChecks"]
+                    self.assertEqual([entry["name"] for entry in checks], ["standalone", "comparison"])
+                    self.assertEqual(checks[1]["baseline"], benchmark_base)
+                    self.assertEqual(checks[1]["cwd"], "checks")
+                    for entry in checks:
+                        result["checks"].append(dict(id="AC1", command=entry["command"], result=""))
             events = [dict(type="thread.started", thread_id=f"{phase}-{len(phases)}"),
                       dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(result))),
                       dict(type="turn.completed")]
@@ -197,9 +217,9 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             patch.object(w, "linear", side_effect=update) as linear,
             patch.object(w, "prepare_worker", return_value=(["fixture"], {})),
             patch.object(w, "execute_session", side_effect=execute),
-            patch.object(w, "archive_units", side_effect=run_archive),
+            patch.object(w, "archive_units", side_effect=run_archive) as archive,
             patch.object(w, "scan", return_value=None) as scan,
-            patch.object(w, "publish") as publish,
+            patch.object(w, "publish", wraps=w.publish if interrupted_push else None) as publish,
         ):
             invoke("preflight")
             invoke("/project-plan")
@@ -282,11 +302,28 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 implementation_blocked = False
                 invoke("approve", review["version"])
                 expected_phases = ["planning", "implementation", *expected_phases]
+            elif scenario != "normal":
+                with self.assertRaisesRegex(RuntimeError, "Review finding"):
+                    invoke("approve", state["version"], "guarded")
+                failed = scheduler.read(folder)
+                self.assertEqual(archive.call_count, int(baseline))
+                self.assertNotIn("verified", failed)
+                tree = Path(failed["worktree"])
+                if scenario == "unrelated":
+                    (tree / "notes.md").write_text("clarification\n")
+                else:
+                    (tree / "probe.py").write_text("print('verified probe', flush=True)\n")
+                invoke("rework", state["version"])
+                expected_phases[3:3] = ["implementation", "verification"]
+                target = base
+            elif interrupted_push:
+                self.check_push_recovery(invoke, folder, state["version"], phases, archive_calls)
+                return
             else:
                 if additional:
                     with self.assertRaisesRegex(RuntimeError, "Fixture interrupted before comparison"):
                         invoke("approve", state["version"], "guarded")
-                    self.assertEqual(phases, ["planning", "implementation"])
+                    self.assertEqual(phases, ["planning", "implementation", "verification"])
                     self.assertEqual(scheduler.read(folder)["stages"]["archive-check-comparison"]["status"], "failed")
                     publish.assert_not_called()
                     invoke("resume", "--retry-stage", "archive-check-comparison")
@@ -299,6 +336,10 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             self.assertEqual(state["phase"], "publish")
             self.assertEqual(state["status"], "Building")
             self.assertEqual(state["verified"], state["local"]["checks"][0]["archiveHead"])
+            self.assertEqual(state["local"]["checks"][0]["result"], "verified probe")
+            self.assertEqual(archive.call_count, 4 if additional else 2 if baseline and scenario != "normal" else 1)
+            self.assertEqual(archive.call_args.args[0], state["head"])
+            self.assertEqual("local" in state["stages"]["verification-review"]["result"], baseline)
             self.assertEqual(state["head"], state["verified"])
             self.assertNotEqual(state["verified"], target)
             self.assertEqual(w.head(), target)
@@ -313,11 +354,55 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 self.assertFalse(w.local_host_evidence(
                     state, dict(local, checks=local["checks"][:-1]), "guarded", ["probe.py"]))
                 stale = deepcopy(local)
-                stale["checks"][-1]["archiveHead"] = baseline
+                stale["checks"][-1]["archiveHead"] = benchmark_base
                 self.assertFalse(w.local_host_evidence(state, stale, "guarded", ["probe.py"]))
                 stale["checks"][-1]["archiveHead"] = state["head"]
                 stale["checks"][-1]["inputDigest"] = "wrong"
                 self.assertFalse(w.local_host_evidence(state, stale, "guarded", ["probe.py"]))
+
+    def check_push_recovery(self, invoke, folder, version, phases, archive_calls):
+        run = w.run
+        attempts = []
+
+        def interrupt(*args, **kwargs):
+            if args[:3] == ("gh", "pr", "create"):
+                attempts.append("create")
+                raise TimeoutError("lost PR reply")
+            result = run(*args, **kwargs)
+            if args[:2] == ("git", "push"):
+                attempts.append("push")
+                raise TimeoutError("lost push reply")
+            return result
+
+        with (patch.object(w, "gh", return_value=[]), patch.object(w, "run", side_effect=interrupt),
+              patch.object(w, "archive_environment", return_value="first") as environment):
+            with self.assertRaisesRegex(TimeoutError, "lost push reply"):
+                invoke("approve", version, "guarded")
+            pushed = scheduler.read(folder)
+            self.assertEqual(pushed["stages"]["branch-push"]["status"], "failed")
+            self.assertIn("prEvidence", pushed)
+            self.assertNotIn("pr-create", pushed["stages"])
+            self.assertNotIn("number", pushed)
+
+            environment.return_value = "second"
+            with self.assertRaisesRegex(TimeoutError, "lost PR reply"):
+                invoke("resume")
+            creating = scheduler.read(folder)
+            self.assertEqual(creating["stages"]["branch-push"]["status"], "completed")
+            self.assertEqual(creating["stages"]["pr-create"]["status"], "failed")
+            self.assertEqual(creating["stages"]["verification-review"], pushed["stages"]["verification-review"])
+            self.assertNotEqual(creating["stages"]["archive-units"]["input"],
+                                pushed["stages"]["archive-units"]["input"])
+            self.assertEqual(creating["verified"], pushed["head"])
+
+            # A lost creation reply may already have left a live PR.
+            environment.return_value = "third"
+            with self.assertRaisesRegex(RuntimeError, "Stale verification"):
+                invoke("resume")
+            self.assertEqual(scheduler.read(folder)["prEvidence"], creating["prEvidence"])
+            self.assertEqual(phases, ["planning", "implementation", "verification", "delivery"])
+            self.assertEqual(archive_calls, ["units", "units"])
+            self.assertEqual(attempts, ["push", "create"])
 
     def test_loader_reads_only_the_named_revision(self):
         import project
@@ -419,6 +504,409 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 providers.ADAPTERS["codex"].authenticate("fixture", {}, Path.cwd(), route)
         self.assertEqual(caught.exception.category, "provider")
         self.assertIn("login status", caught.exception.recommendation)
+
+
+class GuardedVerification(unittest.TestCase):
+    def setUp(self):
+        self.routes = {tier: (w.routing.Route("chatgpt", tier, "medium"),) for tier in w.routing.TIERS}
+        self.tasks = {}
+        self.limits = dict(task_attempts=3, ticket_units=48, escalations=1)
+        routing = patch.object(w, "routing_config", return_value=(self.routes, self.tasks, self.limits))
+        routing.start()
+        self.addCleanup(routing.stop)
+        self.config = w.project.Project(w.implementation.CREW_SUITE, "plugins/crewtool",
+                                        "crewtool-checks.yml", ("Crewtool tests",), None,
+                                        w.project.LINEAR_STATES, "", "manifest")
+        self.state = dict(head="first", base="base", approval="approved", approvedDecision="guarded",
+                          worktree="assigned", criteria=["AC1"], phase="verification")
+        self.paths = ["plugins/crewtool/workflow/run.py"]
+        self.state.update(key="EX-7", paths=self.paths, inputs="ticket", revision=1, target="main")
+        self.recovery = w.stages.Recovery(None, self.state, lambda *_: None, w.redact)
+
+    def test_select_only_known_diagnostics_and_widen_to_full(self):
+        select = w.implementation.focused_command
+        self.assertIn("Transcript", select(self.config, self.paths))
+        self.assertIn("test_stages.py", select(self.config, ["plugins/crewtool/workflow/stages.py"]))
+        for path in ("unknown.py", "requirements.txt", ".gitattributes", "new/test.py"):
+            self.assertIsNone(select(self.config, self.paths + [path]))
+        self.assertIsNone(select(replace(self.config, cwd="."), self.paths))
+        self.assertIsNone(select(replace(self.config, jobs=("Other",)), self.paths))
+
+    def test_diagnostic_inputs_include_modes_tests_and_unknown_dependencies(self):
+        tree = w.implementation.focused_tree
+        def fingerprint(*entries):
+            raw = "".join(item + "\0" for item in entries).encode()
+            with patch.object(w.policy, "git_bytes", return_value=raw):
+                return tree("ref")
+        src = "100644 blob a\trun.py"
+        original = fingerprint(src)
+        self.assertEqual(original, fingerprint(src, "100644 blob b\tREADME.md"))
+        for item in ("100755 blob b\tREADME.md", "100644 blob a\ttest_run.py",
+                     "100644 blob b\tunknown", "100644 blob c\tsetup.cfg"):
+            self.assertNotEqual(original, fingerprint(src, item))
+        self.assertNotEqual(original, fingerprint(src.replace("644", "755")))
+
+    def test_join_before_recording_and_keep_original_provenance(self):
+        started, release, finished = Event(), Event(), Event()
+        def run(head, *, config, focused):
+            self.assertTrue(focused)
+            started.set()
+            self.assertTrue(release.wait(5))
+            finished.set()
+            return dict(unit_result(head, "Ran 4 tests in 1s\nOK"), command=config.command)
+
+        def review():
+            self.assertTrue(started.wait(5))
+            self.assertNotIn("archive-focused", self.state.get("stages", {}))
+            release.set()
+            return dict(ok=False), [], None
+
+        def invoke(callback):
+            return w.reviewed_with_focus(None, self.state, self.config, self.paths, callback)[0]
+
+        with (patch.object(w, "stage_recovery", return_value=self.recovery),
+              patch.object(w, "check_checkout"), patch.object(w, "archive_environment", return_value="sdk"),
+              patch.object(w.implementation, "focused_tree", return_value="inputs") as tree,
+              patch.object(w, "archive_units", side_effect=run) as archive):
+            self.assertFalse(invoke(review)["ok"])
+            self.assertTrue(finished.is_set())
+            self.state.update(head="docs")
+            result = invoke(lambda: (dict(ok=True), [], None))
+            self.assertEqual(result["focused"]["sourceHead"], "first")
+            self.assertEqual(result["focused"]["appliedHead"], "docs")
+            archive.assert_called_once()
+            tree.return_value = "changed"
+            invoke(lambda: (dict(ok=True), [], None))
+            self.assertEqual(archive.call_count, 2)
+            tree.side_effect = ["new", "drift"]
+            with self.assertRaisesRegex(RuntimeError, "inputs changed"):
+                invoke(lambda: (dict(ok=True), [], None))
+            self.assertNotIn("archive-units", self.state["stages"])
+
+    def test_failed_or_stale_final_results_cannot_publish(self):
+        s, config = self.state, self.config
+        good = dict(unit_result(s["head"], "Ran 5 tests in 1s\nOK\n"), command=config.command)
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "agent_environment", return_value="agent") as agent,
+              patch.object(w, "archive_environment", return_value="sdk") as environment):
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), good)
+            self.assertIsNone(w.current_archive(s, config))
+            with self.assertRaisesRegex(RuntimeError, "verification review"):
+                w.run_host_checks(s, self.recovery, self.paths)
+            inputs = w.configured_review_inputs(s, agent.return_value)
+            review = dict(ok=True, report="checked", observations=[dict(id="AC1", command=config.command)])
+            for change in (dict(report=" "), dict(observations=[]), dict(ok=False),
+                           dict(observations=[dict(id="AC1", command="focused")])):
+                s.pop("stages")
+                self.recovery.reconcile("verification-review", inputs, dict(review, **change))
+                self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), good)
+                self.assertIsNone(w.current_archive(s, config))
+            for status in ("failed", "running"):
+                s.pop("stages")
+                self.recovery.reconcile("verification-review", inputs, review)
+                s["stages"]["verification-review"]["status"] = status
+                self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), good)
+                self.assertIsNone(w.current_archive(s, config))
+            s.pop("stages")
+            self.recovery.run("verification-review", inputs, lambda: review)
+            self.assertTrue(w.successful_archive(s, config, dict(good, aggregated_output=(
+                "Ran 5 tests in 0.2s\r\n\r\nOK (skipped=1)\r\nbuffered fixture output\r\n"))))
+            for change in (dict(head="other"), dict(command="echo"), dict(status="failed"),
+                           dict(exit_code=1), dict(aggregated_output=" "),
+                           dict(aggregated_output="Ran 5 tests in 1s\nOK\nRan 0 tests in 1s\nOK")):
+                s["stages"].pop("archive-units", None)
+                self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config),
+                                        dict(good, **change))
+                self.assertIsNone(w.current_archive(s, config))
+            s["stages"].pop("archive-units")
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), good)
+            self.assertTrue(w.current_archive(s, config))
+            for name in ("verification-review", "archive-units"):
+                with self.subTest(stage=name), patch.dict(s["stages"][name], resultDigest="wrong"):
+                    with self.assertRaisesRegex(w.stages.StageFailed, "stored evidence changed"):
+                        w.current_archive(s, config)
+            with patch.object(w.policy, "VERSION", "other"):
+                self.assertIsNone(w.current_archive(s, config))
+            agent.return_value = "changed"
+            self.assertIsNone(w.current_archive(s, config))
+            agent.return_value = "agent"
+            with patch.dict(review, report="altered"):
+                with self.assertRaisesRegex(w.stages.StageFailed, "stored evidence changed"):
+                    w.current_archive(s, config)
+            with self.assertRaisesRegex(RuntimeError, "verification review"):
+                w.final_verification(s, self.recovery, dict(review, report="different"), self.paths)
+            for key in ("head", "base", "approval", "approvedDecision", "worktree"):
+                with patch.dict(s, {key: "other"}):
+                    self.assertIsNone(w.current_archive(s, config))
+            self.assertIsNone(w.current_archive(s, replace(config, digest="other")))
+            environment.return_value = "new"
+            self.assertIsNone(w.current_archive(s, config))
+            environment.return_value = "sdk"
+            good["exit_code"] = 1
+            with self.assertRaisesRegex(w.stages.StageFailed, "stored evidence changed"):
+                w.current_archive(s, config)
+
+    def test_focus_failure_and_unresolved_findings_do_not_launch_final_checks(self):
+        with (patch.object(w, "stage_recovery", return_value=self.recovery),
+              patch.object(w, "check_checkout"), patch.object(w, "focused_inputs", return_value=["input"]),
+              patch.object(w, "project_contract", return_value=self.config),
+              patch.object(w, "archive_units", side_effect=w.stages.StageFailed(
+                  "failed regression", category="application")) as archive):
+            with self.assertRaisesRegex(w.stages.StageFailed, "failed regression"):
+                w.reviewed_with_focus(None, self.state, self.config, self.paths, lambda: (dict(ok=True), [], None))
+            self.assertNotIn("stages", self.state)
+            with self.assertRaisesRegex(RuntimeError, "Resolve review findings"):
+                w.final_verification(self.state, self.recovery, dict(ok=False), self.paths)
+            archive.assert_called_once()
+            self.assertTrue(archive.call_args.kwargs["focused"])
+
+    def test_configured_hosted_evidence_requires_the_reviewed_run_and_job(self):
+        s = self.state
+        s.update(number=1, verified=s["head"])
+        checks, responses = hosted_fixture(s["base"], s["head"], self.config)
+        pull = dict(state="OPEN", baseRefOid=s["base"], statusCheckRollup=checks)
+        runs, results, _ = responses.values()
+        run = runs["workflow_runs"][0]
+        job = results["jobs"][0]
+        with (patch.object(w, "project_contract", return_value=self.config),
+              patch.object(w, "api", side_effect=lambda state, path: responses[path])):
+            self.assertTrue(w.hosted_revision(s, pull))
+            for update in (dict(path="other.yml"), dict(event="push"), dict(display_title="PR 1 at old..first"),
+                           dict(head_sha="other"), dict(conclusion="failure")):
+                with self.subTest(run=update), patch.dict(run, update):
+                    self.assertFalse(w.hosted_revision(s, pull))
+            for update in (dict(head_sha="stale"), dict(conclusion="failure"), dict(run_id=41),
+                           dict(name="Other"), dict(html_url="different")):
+                with self.subTest(job=update), patch.dict(job, update):
+                    self.assertFalse(w.hosted_revision(s, pull))
+
+    def test_resume_invalidates_only_from_the_first_changed_stage(self):
+        s = self.state
+        # Without a focused command, changing the suite toolchain affects only the archive.
+        s.update(paths=["unknown.py"], phase="delivery", verified="first", verification="report", local={})
+        with (patch.object(w, "project_contract", return_value=self.config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "archive_environment", return_value="old") as env,
+              patch.object(w, "agent_environment", return_value="review") as agent,
+              patch.object(w, "save")):
+            review = dict(ok=True, report="checked", observations=[dict(id="AC1", command=self.config.command)])
+            inputs = w.configured_review_inputs(s, agent.return_value)
+            self.recovery.reconcile("verification-review", inputs, review)
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, self.config),
+                                    dict(unit_result("first", "Ran 1 test in 1s\nOK"), command=self.config.command))
+            w.restore_verification(None, s)
+            self.assertEqual(s["phase"], "delivery")
+            env.return_value = "new"
+            w.restore_verification(None, s)
+            self.assertEqual(s["phase"], "verification")
+            self.assertNotIn("verified", s)
+            self.assertEqual(w.current_review(s)["result"], review)
+            self.assertIsNone(w.current_archive(s, self.config))
+            agent.return_value = "changed"
+            self.assertIsNone(w.current_review(s))
+
+    def test_resume_checks_only_effective_verification_routes_and_limits(self):
+        s, config = self.state, self.config
+        s.update(phase="delivery", verified=s["head"], plan=dict(paths=["probe.py"]))
+        review = dict(ok=True, report="checked", observations=[dict(id="AC1", command=config.command)])
+        units = dict(unit_result(s["head"], "Ran 1 test in 1s\nOK"), command=config.command)
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "agent_environment", return_value="agent"),
+              patch.object(w, "archive_environment", return_value="sdk"),
+              patch.object(w, "save")):
+            inputs = w.configured_review_inputs(s, "agent")
+            self.recovery.reconcile("verification-review", inputs, review)
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), units)
+            self.tasks["planning-review"] = ("advanced", {})
+            self.routes["lightweight"] = (w.routing.Route("claude", "other", "low"),)
+            with (patch.dict(os.environ, CLAUDE_BIN=sys.executable, CLAUDE_CONFIG_DIR="unused"),
+                  patch.object(w.providers.ADAPTERS["claude"], "executable") as unused):
+                w.restore_verification(None, s)
+                self.assertEqual(s["phase"], "delivery")
+                self.assertTrue(w.current_archive(s, config))
+                unused.assert_not_called()
+
+            with patch.dict(self.limits, ticket_units=24):
+                self.assertIsNone(w.current_review(s))
+            with patch.dict(self.routes, advanced=(w.routing.Route("chatgpt", "fallback", "high"),)):
+                self.assertIsNone(w.current_archive(s, config))
+            self.tasks["verification-review"] = ("advanced", {})
+            w.restore_verification(None, s)
+            self.assertEqual(s["phase"], "verification")
+            self.assertNotIn("verified", s)
+            self.assertIsNone(w.current_review(s))
+            self.recovery.run("verification-review", w.configured_review_inputs(s, "agent"), lambda: review)
+            self.assertTrue(w.current_review(s))
+            self.assertIsNone(w.current_archive(s, config))
+
+    def test_delivery_recovers_only_the_stale_supplemental_archive(self):
+        s = self.state
+        supplement = w.project.ArchiveCheck("comparison", ("comparison-tool",), ".")
+        config = replace(self.config, checks=(supplement,))
+        s.update(paths=["unknown.py"], phase="delivery", verified=s["head"], local={})
+        review = dict(ok=True, report="checked", observations=[
+            dict(id="AC1", command=command) for command in (config.command, supplement.command)])
+        units = dict(unit_result(s["head"], "Ran 1 test in 1s\nOK"), command=config.command)
+        compared = dict(unit_result(s["head"], "Comparison passed"), command=supplement.command)
+        tool = {None: "python", supplement: "comparison-v1"}
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "agent_environment", return_value="agent"),
+              patch.object(w, "archive_environment", side_effect=lambda _, check=None: tool[check]),
+              patch.object(w, "archive_units", return_value=compared) as archive,
+              patch.object(w, "save")):
+            self.recovery.reconcile("verification-review", w.configured_review_inputs(s, "agent"), review)
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), units)
+            self.recovery.reconcile(supplement.stage, w.configured_archive_inputs(s, config, supplement), compared)
+            w.restore_verification(None, s)
+            self.assertEqual(s["phase"], "delivery")
+
+            tool[supplement] = "comparison-v2"
+            w.restore_verification(None, s)
+            self.assertEqual(s["phase"], "verification")
+            self.assertNotIn("verified", s)
+            self.assertEqual(w.current_review(s)["result"], review)
+            self.assertEqual(w.current_archive(s, config)["result"], units)
+            self.assertIsNone(w.current_archive_check(s, config, supplement))
+
+            w.run_host_checks(s, self.recovery, self.paths)
+            archive.assert_called_once_with(s["head"], config=config, check=supplement)
+            self.assertIsNotNone(w.current_archive_check(s, config, supplement))
+
+    def test_supplemental_unittest_rejects_empty_fresh_and_cached_evidence(self):
+        for name, argv, cwd in (
+            ("stages", (*self.config.argv[:-1], "test_stages.py"), self.config.cwd),
+            ("launcher", ("python", "-B", "-m", "unittest", "discover", "-s", "tests"), "."),
+        ):
+            with self.subTest(check=name):
+                check = w.project.ArchiveCheck(name, argv, cwd)
+                config = replace(self.config, checks=(check,))
+                s = dict(self.state, stages={}, stageFailures={})
+                recovery = w.stages.Recovery(None, s, lambda *_: None, w.redact)
+                review = dict(ok=True, report="checked", observations=[
+                    dict(id="AC1", command=command) for command in (config.command, check.command)])
+                good = dict(unit_result(s["head"], "Ran 1 test in 1s\nOK"), command=check.command)
+                empty = dict(good, aggregated_output="Ran 1 test in 1s\nOK\nRan 0 tests in 1s\nOK")
+                units = dict(good, command=config.command)
+                with (patch.object(w, "project_contract", return_value=config),
+                      patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+                      patch.object(w, "agent_environment", return_value="agent"),
+                      patch.object(w, "archive_environment", return_value="sdk"),
+                      patch.object(w, "archive_units", return_value=empty) as archive):
+                    recovery.reconcile("verification-review", w.configured_review_inputs(s, "agent"), review)
+                    recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), units)
+                    inputs = w.configured_archive_inputs(s, config, check)
+                    recovery.reconcile(check.stage, inputs, empty)
+                    self.assertIsNone(w.current_archive_check(s, config, check))
+                    with self.assertRaisesRegex(RuntimeError, "failed final archive"):
+                        w.run_host_checks(s, recovery, self.paths)
+                    archive.assert_called_once_with(s["head"], config=config, check=check)
+                    self.assertEqual(s["stages"][check.stage]["status"], "failed")
+                    self.assertIsNone(w.current_archive_check(s, config, check))
+                    archive.return_value = good
+                    retry = w.stages.Recovery(None, s, lambda *_: None, w.redact, check.stage)
+                    w.run_host_checks(s, retry, self.paths)
+                    self.assertEqual(w.current_archive_check(s, config, check)["result"], good)
+
+    def test_worker_drift_invalidates_review_and_dependent_archive(self):
+        s, config = self.state, self.config
+        s.update(phase="delivery", verified=s["head"])
+        self.routes["advanced"] = (w.routing.Route("claude", "fallback", "high"),)
+        review = dict(ok=True, report="checked", observations=[dict(id="AC1", command=config.command)])
+        units = dict(unit_result(s["head"], "Ran 1 test in 1s\nOK"), command=config.command)
+        with (patch.dict(os.environ, CODEX_BIN=sys.executable, CLAUDE_BIN=sys.executable,
+                         CODEX_HOME="fixture-home", CLAUDE_CONFIG_DIR="fixture-settings"),
+              patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "agent_environment", return_value="agent"),
+              patch.object(w, "archive_environment", return_value="sdk"),
+              patch.object(w.stages, "tool_identity", wraps=w.stages.tool_identity) as identity,
+              patch.object(w, "save")):
+            inputs = w.configured_review_inputs(s, "agent")
+            self.assertNotIn("fixture-settings", str(inputs))
+            self.assertNotIn(repr(sys.executable), str(inputs))
+            self.recovery.reconcile("verification-review", inputs, review)
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), units)
+            self.assertTrue(w.current_archive(s, config))
+            for key, value in (("CODEX_BIN", "absent-codex.exe"), ("CLAUDE_BIN", "absent-claude.exe"),
+                               ("CODEX_HOME", "other-home"),
+                               ("CLAUDE_CONFIG_DIR", "other-settings")):
+                with self.subTest(key=key), patch.dict(os.environ, {key: value}):
+                    self.assertIsNone(w.current_review(s))
+                    self.assertIsNone(w.current_archive(s, config))
+            self.assertTrue(w.current_archive(s, config))
+            s.update(phase="publish", prEvidence=w.digest("proposed body"))
+            s["stages"]["branch-push"] = dict(status="running")
+            identity.return_value = [sys.executable, 123, 456]
+            published = dict(s, number=1)
+            w.restore_verification(None, published)
+            self.assertEqual(published, dict(s, number=1))
+            w.restore_verification(None, s)
+            self.assertEqual(s["phase"], "verification")
+            self.assertNotIn("verified", s)
+            self.assertNotIn("prEvidence", s)
+            self.assertIsNone(w.current_review(s))
+            self.recovery.run("verification-review", w.configured_review_inputs(s, "agent"), lambda: review)
+            self.assertTrue(w.current_review(s))
+            self.assertIsNone(w.current_archive(s, config))
+
+    def test_unavailable_fallback_is_recorded_without_probing_workers(self):
+        self.routes["advanced"] = (w.routing.Route("claude", "fallback", "high"),)
+        choice = w.worker_selection("verification-review", self.state, None, w.routing_config())
+        missing = w.stages.StageFailed("absent", category="configuration")
+        with (patch.dict(os.environ, CODEX_BIN=sys.executable, CLAUDE_BIN=sys.executable),
+              patch.object(w.providers, "probe") as probe):
+            with patch.object(w.providers.ADAPTERS["claude"], "executable", side_effect=missing):
+                receipt = w.review_worker_receipt(choice)
+                self.assertEqual(receipt, w.review_worker_receipt(choice))
+            self.assertNotEqual(receipt, w.review_worker_receipt(choice))
+            probe.assert_not_called()
+
+    def test_review_replays_the_ticket_relation_floor_without_fetching_the_ticket(self):
+        s, config = self.state, self.config
+        ticket = dict(inverseRelations=dict(nodes=[dict(type="related")] * 4))
+        s.update(plan=dict(paths=["probe.py"]), verificationRelationCount=w.relation_count(ticket))
+        choice = w.worker_selection("verification-review", s, ticket, w.routing_config())
+        self.assertEqual(list(choice[0]), ["advanced"])
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "agent_environment", return_value="agent"),
+              patch.object(w, "archive_environment", return_value="sdk")):
+            inputs = w.configured_review_inputs(s, "agent", choice)
+            review = dict(ok=True, report="checked", observations=[dict(id="AC1", command=config.command)])
+            self.recovery.reconcile("verification-review", inputs, review)
+            self.routes["standard"] = (w.routing.Route("chatgpt", "other", "medium"),)
+            self.assertTrue(w.current_review(s))
+            self.routes["advanced"] = (w.routing.Route("chatgpt", "advanced", "high"),)
+            self.assertIsNone(w.current_review(s))
+
+    def test_final_archive_requires_sealed_review_and_reuses_matching_result(self):
+        s, config = self.state, self.config
+        s.update(plan=dict(render="", interaction=""), version="approved", decision=dict(reason="logic"))
+        review = dict(ok=True, report="checked", checks=[dict(id="AC1", command=config.command, result="")])
+        units = dict(unit_result(s["head"], "Ran 5 tests in 1s\nOK\n"), command=config.command)
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "selection", return_value="guarded"), patch.object(w, "check_checkout"),
+              patch.object(w.policy, "changes", return_value=("diff", self.paths)),
+              patch.object(w, "archive_environment", return_value="sdk"),
+              patch.object(w, "agent_environment", return_value="review"),
+              patch.object(w, "archive_units", return_value=units) as archive):
+            w.verify_checks(s, review, [], defer_archive=True)
+            with self.assertRaisesRegex(RuntimeError, "verification review"):
+                w.final_verification(s, self.recovery, review, self.paths)
+            archive.assert_not_called()
+            inputs = w.configured_review_inputs(s, w.agent_environment())
+            self.recovery.run("verification-review", inputs, lambda: review)
+            result = w.final_verification(s, self.recovery, review, self.paths)
+            self.assertNotIn("local", review)
+            self.assertEqual(result, w.final_verification(s, self.recovery, review, self.paths))
+            archive.assert_called_once_with(s["head"], config=config)
+            self.assertTrue(w.local_host_evidence(s, result["local"], "guarded", self.paths))
+            result["local"]["checks"][0]["outputDigest"] = "wrong"
+            self.assertFalse(w.local_host_evidence(s, result["local"], "guarded", self.paths))
 
 
 class CapabilityContractTests(unittest.TestCase):
@@ -1143,13 +1631,22 @@ class Transcript(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
+        # Seed only immutable fixture content. Every test gets independent files,
+        # refs, index, config, remote and worktree registrations.
         tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.addCleanup(os.chdir, Path.cwd())
-        self.primary = Path(tmp.name).resolve() / "repo"
-        self.primary.mkdir()
-        os.chdir(self.primary)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.seed = Path(tmp.name).resolve()
+        original = Path.cwd()
+        try:
+            os.chdir(cls.seed)
+            cls.populate()
+        finally:
+            os.chdir(original)
+
+    @staticmethod
+    def populate():
         w.git("init", "-b", "main")
         w.git("config", "user.email", "test@example.invalid")
         w.git("config", "user.name", "Test")
@@ -1160,18 +1657,27 @@ class Workflow(unittest.TestCase):
             (path / "SKILL.md").write_text(name)
         Path("workflow").mkdir()
         Path("workflow/usage.md").write_text("## Verification tiers")
-        self.ui = False
-        self.label = Path("src/Reporting/Client/main.tsx")
-        self.label.parent.mkdir(parents=True)
-        self.label.write_text("<h1>Old</h1>")
+        label = Path("src/Reporting/Client/main.tsx")
+        label.parent.mkdir(parents=True)
+        label.write_text("<h1>Old</h1>")
         w.git("add", ".")
         w.git("commit", "-m", "base")
         w.git("remote", "add", "origin", "https://github.com/test/example.git")
         w.git("update-ref", "refs/remotes/origin/main", w.head())
+        w.git("remote", "set-url", "--push", "origin", "https://github.com/test/example.git")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        self.primary = Path(tmp.name).resolve() / "repo"
+        shutil.copytree(self.seed, self.primary)
+        os.chdir(self.primary)
+        self.ui = False
+        self.label = Path("src/Reporting/Client/main.tsx")
         self.folder = self.primary / ".git/ticket-runs/EX-1"
         self.remote = self.primary.parent / "remote.git"
         w.git("clone", "--bare", ".", str(self.remote))
-        w.git("remote", "set-url", "--push", "origin", "https://github.com/test/example.git")
         w.git("remote", "set-url", "origin", str(self.remote))
         self.folder.mkdir(parents=True)
         self.issue = dict(
@@ -3149,7 +3655,9 @@ class ReplayRecovery(unittest.TestCase):
         s["worktree"] = str(Path.cwd())
 
         def git(*args):
-            return s["branch"] if args == ("branch", "--show-current") else self.git(*args)
+            if args[:2] == ("status", "--porcelain=v2"):
+                return f"# branch.oid {s['head']}\n# branch.head {s['branch']}"
+            return self.git(*args)
 
         with patch.multiple(w, check=self.check, ticket=lambda key: self.live,
                             git=git, head=lambda: s["head"], clean=lambda: None,
