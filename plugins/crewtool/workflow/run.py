@@ -3178,6 +3178,60 @@ def replan_on_target(folder, s, version, target):
     save(folder, s)
 
 
+def replan_archive_checks(folder, s, version, target, launcher_base):
+    """Replan an unpublished implementation after additive archive check changes."""
+    require(crewtool_profile() == project.PROFILE and s["phase"] == "verification"
+            and s.get("implementation") and s["status"] == tracker_states(s)[1]
+            and not set(s).intersection({
+                "number", "pendingStatus", "pendingStage", "pendingTree", "pendingDraft",
+                "pendingResult", "pendingEvidence", "pendingReplan", "revisionFrom",
+                "revalidatingPR", "prEvidence", "launcherRepair", "legacyAttestation",
+            }), "Archive check replan requires an unpublished verification checkpoint")
+    require(version == s["approval"] == s["version"], "Provide the existing approval version")
+    brief = approved(folder, s)
+    snapshot = json.loads((folder / ("approved-" + version + ".json")).read_text(encoding="utf8"))
+    require(snapshot == dict(ok=True, report=brief, criteria=s["criteria"]),
+            "Original approval snapshot changed")
+    require(target == launcher_base == fetch_main(folder),
+            "Inspect the current published target before replanning")
+    git("merge-base", "--is-ancestor", s["base"], target)
+    old = project_contract(s)
+    new = project_config(target)
+    workflow_path = project.WORKFLOWS + old.workflow
+    require(new.digest != old.digest and set(old.checks) < set(new.checks)
+            and replace(new, digest=old.digest, checks=old.checks) == old
+            and not git("diff", "--name-only", s["base"], target, "--", workflow_path, project.GUIDANCE),
+            "Archive check replan requires additive checks and the same project settings")
+    current = head()
+    git("merge-base", "--is-ancestor", s["head"], current)
+    git("merge-base", "--is-ancestor", target, current)
+    inputs = fingerprint(ticket(s["key"]))
+    check(dict(s, head=current, inputs=inputs))
+    check_commits(target, current, s["key"])
+    paths = policy.changes(target, current)[1]
+    require(allowed_paths(paths, s["plan"]["paths"], "guarded")
+            and policy.safe_scope(target, current, paths, "guarded"),
+            "Replan requires the existing approved implementation scope")
+    require(not published_branch("refs/heads/" + s["branch"]),
+            "Published ticket branch requires its own recovery")
+
+    tier = dict(decision=s["decision"], seal=s["approvedDecision"])
+    previous = dict(phase=s["phase"], inputs=s["inputs"], brief=brief, tier=tier, fromTargetReplan=True)
+    history = dict(previousBase=s["base"], previousHead=s["head"], target=target, head=current,
+                   previousProject=old.digest, project=new.digest, approval=version,
+                   approvedAt=s["approvedAt"], tier=tier)
+    s.update(base=target, head=current, reviewBase=target, project=new.digest,
+             phase="planning", approval=None, revisionFrom=previous, inputs=inputs,
+             feedback=("Recheck the current implementation scope and acceptance criteria against the "
+                       "published archive checks. Select relevant optional checks for the new review."),
+             targetReplans=[*s.get("targetReplans", []), history])
+    for field in ("approvedAt", "decision", "approvedDecision", "blocked", "blocker",
+                  "verified", "verification", "delivery", "local", "localDigest", "inspectionEvidence",
+                  "materialInputs", "requirementsInputs"):
+        s.pop(field, None)
+    save(folder, s)
+
+
 def workflow(folder, a):
     key = a.key
     state = folder / "state.json"
@@ -3187,12 +3241,17 @@ def workflow(folder, a):
     require(s["key"] == key and s["worktree"] == str(Path.cwd()), "Wrong ticket or worktree")
     require(type(s.get("auto")) is bool, "Invalid merge mode")
     validate_history(s)
-    if getattr(a, "launcher_base", None):
-        project_contract(s, base=a.launcher_base)
     if a.action == "replan-on-target":
-        replan_on_target(folder, s, a.value, a.replan_target)
+        if s["phase"] == "verification":
+            replan_archive_checks(folder, s, a.value, a.replan_target, getattr(a, "launcher_base", None))
+        else:
+            if getattr(a, "launcher_base", None):
+                project_contract(s, base=a.launcher_base)
+            replan_on_target(folder, s, a.value, a.replan_target)
         a = SimpleNamespace(**dict(vars(a), action="resume", value=None))
     else:
+        if getattr(a, "launcher_base", None):
+            project_contract(s, base=a.launcher_base)
         require("pendingReplan" not in s, "Finish the interrupted replan-on-target first")
     if a.action == "admit-repair":
         admit_repair(folder, s, a.value)

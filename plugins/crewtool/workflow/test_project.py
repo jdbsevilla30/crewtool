@@ -57,6 +57,106 @@ class ConfiguredProjects(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(contents, encoding="utf8")
 
+    def test_additive_checks_replan_preserves_implementation_and_requires_new_approval(self):
+        key = "EX-7"
+        branch = "feature/" + key
+        manifest = dict(test=["python", "-B", "probe.py"], workflow="verify.yml", jobs=["Checks"])
+        planned = dict(ok=True, report="AC1 probe", criteria=["AC1"], paths=["probe.py"],
+                       impact="local", reason="Probe change", hosted=False, units=True,
+                       render="", interaction="")
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp), redirect_stdout(StringIO()), patch.dict(
+            os.environ, CREWTOOL_PROFILE="configured", CREWTOOL_TARGET="main",
+        ):
+            w.git("init", "-b", "main")
+            w.git("config", "user.email", "fixture@example.test")
+            w.git("config", "user.name", "Fixture")
+            w.git("config", "commit.gpgsign", "false")
+            w.git("remote", "add", "origin", "https://github.com/fixture/project.git")
+            self.write(w.project.MANIFEST, json.dumps(manifest))
+            self.write(w.project.WORKFLOWS + "verify.yml", "on: pull_request\n")
+            self.write("probe.py", "print('before')\n")
+            w.git("add", ".")
+            w.git("commit", "-m", "Initial fixture")
+            base = w.head()
+            w.git("checkout", "-b", branch)
+            self.write("probe.py", "print('after')\n")
+            w.git("commit", "-am", "Change probe (EX-7)")
+            old_head = w.head()
+            w.git("checkout", "main")
+            manifest["checks"] = {"comparison": {"command": ["python", "-V"], "required": False}}
+            self.write(w.project.MANIFEST, json.dumps(manifest))
+            w.git("commit", "-am", "Publish additive archive check")
+            target = w.head()
+            w.git("checkout", branch)
+
+            common = Path(".git").resolve()
+            folder = common / "ticket-runs" / key
+            folder.mkdir(parents=True)
+            config = w.project_config(base)
+            issue = dict(identifier=key, state=dict(name=config.states[1]), assignee=dict(id="fixture"),
+                         inverseRelations=dict(nodes=[]))
+            state = dict(key=key, worktree=str(Path.cwd()), repo=w.origin(), target="main", branch=branch,
+                         base=base, head=old_head, auto=False, project=config.digest, phase="review",
+                         revision=1, criteria=planned["criteria"], plan=w.planning_result(planned, config),
+                         recommendation="guarded", inputs="fixture-inputs", status=config.states[1],
+                         sessions=[], transitions=[[config.states[0], config.states[1], "fixture"]])
+            brief = folder / "brief.md"
+            brief.write_text(planned["report"], encoding="utf8")
+            version = state["version"] = w.brief_version(state, planned["report"], state["criteria"])
+            w.approve_review(folder, state, version, "guarded")
+            state.update(phase="verification", implementation="Saved implementation", verified=old_head,
+                         verification="Old verification", local={"head": old_head},
+                         materialInputs="old material", requirementsInputs="old requirements")
+            w.save(folder, state)
+            snapshot = (folder / f"approved-{version}.json").read_bytes()
+            args = SimpleNamespace(action="replan-on-target", key=key, value=version,
+                                   replan_target=target, launcher_base=target)
+            plan = dict(planned, archiveChecks=["comparison"])
+            with patch.object(w, "fetch_main", return_value=target), patch.object(w, "ticket", return_value=issue), \
+                    patch.object(w, "fingerprint", return_value="updated-fixture-inputs"), \
+                    patch.object(w, "planning_review", return_value=plan) as review, \
+                    patch.object(w, "published_branch", return_value=None) as published:
+                with self.assertRaises(RuntimeError):
+                    scheduler.worker(folder.parent, args)
+                self.assertEqual(scheduler.read(folder), state)
+                w.git("merge", "--no-ff", "-m", "Merge published checks (EX-7)", target)
+                self.write("probe.py", "Uncommitted change\n")
+                with self.assertRaisesRegex(RuntimeError, "outstanding changes"):
+                    scheduler.worker(folder.parent, args)
+                self.assertEqual(scheduler.read(folder), state)
+                w.git("restore", "probe.py")
+                new_config = w.project_config(target)
+                with patch.object(w, "project_config", side_effect=lambda rev:
+                                  config if rev == base else w.replace(new_config, jobs=("Changed",))):
+                    with self.assertRaisesRegex(RuntimeError, "same project settings"):
+                        scheduler.worker(folder.parent, args)
+                self.assertEqual(scheduler.read(folder), state)
+                published.return_value = old_head
+                with self.assertRaisesRegex(RuntimeError, "Published ticket branch"):
+                    scheduler.worker(folder.parent, args)
+                self.assertEqual(scheduler.read(folder), state)
+                review.assert_not_called()
+                published.return_value = None
+                scheduler.worker(folder.parent, args)
+
+            updated = scheduler.read(folder)
+            self.assertEqual(updated["phase"], "review")
+            self.assertIsNone(updated["approval"])
+            self.assertEqual(updated["base"], target)
+            self.assertEqual(updated["head"], w.head())
+            self.assertEqual(updated["project"], w.project_config(target).digest)
+            self.assertEqual(updated["inputs"], "updated-fixture-inputs")
+            self.assertEqual(updated["implementation"], state["implementation"])
+            self.assertEqual(updated["plan"]["archiveChecks"], ["comparison"])
+            self.assertEqual(updated["targetReplans"][0]["approval"], version)
+            self.assertEqual((folder / f"approved-{version}.json").read_bytes(), snapshot)
+            for field in ("verified", "verification", "local", "materialInputs", "requirementsInputs"):
+                self.assertNotIn(field, updated)
+            with self.assertRaisesRegex(RuntimeError, "Wrong version"):
+                w.approve_review(folder, updated, version, None)
+            w.approve_review(folder, updated, updated["version"], None)
+            self.assertEqual(updated["phase"], "verification")
+
     def test_python_library_at_repository_root(self):
         self.exercise("main", {
             "test": ["python", "-B", "-m", "unittest", "discover", "-s", "tests"],

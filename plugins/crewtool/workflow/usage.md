@@ -206,6 +206,12 @@ python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" workflow r
 
 Use the current approval version and the full commit of the published target. The wrapper records the previous approval and shows a new review bound to the target commit. The recorded tier is available if it still qualifies. Approve the new version before implementation. If interrupted during the fast-forward, repeat the command with the same version and target. If planning has already started, use the planning recovery action shown by `workflow status EX-1`.
 
+### Replanning after archive checks are published
+
+For a configured unpublished ticket in verification, `replan-on-target` also handles a published contract that adds archive checks. The project's existing checks, settings, guidance and hosted workflow must still match. In the assigned worktree, merge the confirmed published target and resolve any conflicts within the approved ticket scope. Leave the worktree clean. Run the same command above with the original approved version and full target commit.
+
+The wrapper preserves the commit history and previous approval snapshot, clears superseded verification evidence, and prepares a new review that lists the required and selected checks. Approve the new exact version to start fresh verification. If planning is interrupted after the checkpoint advances, follow the planning recovery shown by `workflow status EX-1`.
+
 ### Correcting an approved implementation
 
 Use the published runner from the repository root. If an unpublished ticket already has an implementation and its current approved brief requires a correction, use the full version shown for that ticket.
