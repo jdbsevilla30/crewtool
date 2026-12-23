@@ -420,7 +420,10 @@ def sync(item, data, tracker, teams, title, report):
             result = (response or {}).get(action) or {}
             failure = f"Linear {action} returned no confirmed success"
         saved = result.get("issue") or {}
-        if result.get("success") and {"id", "project", "description", "title"} <= saved.keys():
+        # A successful mutation can still return null fields. Verify incomplete
+        # responses against the canonical issue before diagnosing ownership or marker errors.
+        if (result.get("success") and saved.get("id") and saved.get("title")
+                and saved.get("description") and (saved.get("project") or {}).get("id")):
             if stored(saved, pid, tracker) == data and saved["title"] == title:
                 return
 

@@ -282,6 +282,42 @@ class Synchronization(unittest.TestCase):
             self.generate()
         self.assertEqual(len(self.api.writes), 1)
 
+    def test_null_mutation_fields_reconciled_without_second_write(self):
+        def incomplete(query, **args):
+            response = self.api(query, **args)
+            if query in (r.CREATE, r.UPDATE):
+                action = "issueCreate" if query == r.CREATE else "issueUpdate"
+                response[action]["issue"].update(fields)
+            return response
+
+        self.transport.side_effect = incomplete
+        for fields in (dict(description=None), dict(project=None), dict(project=dict(id=None)),
+                       dict(id=None), dict(title=None)):
+            with self.subTest(fields=fields):
+                self.api = Linear()
+                self.generate()
+                self.api.items.pop()
+                self.generate()
+                self.assertEqual(self.api.calls[r.TRACKER], 4)
+                self.assertEqual(self.api.calls[r.CREATE], 1)
+                self.assertEqual(self.api.calls[r.UPDATE], 1)
+                self.assertEqual(self.api.commits, 2)
+                self.assertEqual(self.generate(), r.NO_CHANGE)
+
+    def test_null_description_on_canonical_read_fails_closed(self):
+        def missing_marker(query, **args):
+            response = self.api(query, **args)
+            if query == r.CREATE:
+                response["issueCreate"]["issue"]["description"] = None
+                self.api.tracker["description"] = None
+            return response
+
+        self.transport.side_effect = missing_marker
+        with self.assertRaisesRegex(ValueError, "issueCreate.*Cannot reconcile.*marker"):
+            self.generate()
+        self.assertEqual(self.api.calls[r.TRACKER], 2)
+        self.assertEqual(len(self.api.writes), 1)
+
     def test_ambiguous_update_and_competing_snapshot_fail_closed(self):
         self.generate()
         original = deepcopy(self.api.tracker)
