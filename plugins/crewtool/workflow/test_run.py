@@ -378,6 +378,12 @@ class ConfiguredRuntimeTests(unittest.TestCase):
 
 class GuardedVerification(unittest.TestCase):
     def setUp(self):
+        self.routes = {tier: (w.routing.Route("chatgpt", tier, "medium"),) for tier in w.routing.TIERS}
+        self.tasks = {}
+        self.limits = dict(task_attempts=3, ticket_units=48, escalations=1)
+        routing = patch.object(w, "routing_config", return_value=(self.routes, self.tasks, self.limits))
+        routing.start()
+        self.addCleanup(routing.stop)
         self.config = w.project.Project(w.implementation.CREW_SUITE, "plugins/crewtool",
                                         "crewtool-checks.yml", ("Crewtool tests",), None,
                                         w.project.LINEAR_STATES, "", "manifest")
@@ -568,6 +574,56 @@ class GuardedVerification(unittest.TestCase):
             self.assertEqual(w.current_review(s)["result"], review)
             self.assertIsNone(w.current_archive(s, self.config))
             agent.return_value = "changed"
+            self.assertIsNone(w.current_review(s))
+
+    def test_resume_checks_only_effective_verification_routes_and_limits(self):
+        s, config = self.state, self.config
+        s.update(phase="delivery", verified=s["head"], plan=dict(paths=["probe.py"]))
+        review = dict(ok=True, report="checked", observations=[dict(id="AC1", command=config.command)])
+        units = dict(unit_result(s["head"], "Ran 1 test in 1s\nOK"), command=config.command)
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "agent_environment", return_value="agent"),
+              patch.object(w, "archive_environment", return_value="sdk"),
+              patch.object(w, "save")):
+            inputs = w.configured_review_inputs(s, "agent")
+            self.recovery.reconcile("verification-review", inputs, review)
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), units)
+            self.tasks["planning-review"] = ("advanced", {})
+            self.routes["lightweight"] = (w.routing.Route("chatgpt", "other", "low"),)
+            w.restore_verification(None, s)
+            self.assertEqual(s["phase"], "delivery")
+            self.assertTrue(w.current_archive(s, config))
+
+            with patch.dict(self.limits, ticket_units=24):
+                self.assertIsNone(w.current_review(s))
+            with patch.dict(self.routes, advanced=(w.routing.Route("chatgpt", "fallback", "high"),)):
+                self.assertIsNone(w.current_archive(s, config))
+            self.tasks["verification-review"] = ("advanced", {})
+            w.restore_verification(None, s)
+            self.assertEqual(s["phase"], "verification")
+            self.assertNotIn("verified", s)
+            self.assertIsNone(w.current_review(s))
+            self.recovery.run("verification-review", w.configured_review_inputs(s, "agent"), lambda: review)
+            self.assertTrue(w.current_review(s))
+            self.assertIsNone(w.current_archive(s, config))
+
+    def test_review_replays_the_ticket_relation_floor_without_fetching_the_ticket(self):
+        s, config = self.state, self.config
+        ticket = dict(inverseRelations=dict(nodes=[dict(type="related")] * 4))
+        s.update(plan=dict(paths=["probe.py"]), verificationRelationCount=w.relation_count(ticket))
+        choice = w.worker_selection("verification-review", s, ticket, w.routing_config())
+        self.assertEqual(list(choice[0]), ["advanced"])
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "agent_environment", return_value="agent"),
+              patch.object(w, "archive_environment", return_value="sdk")):
+            inputs = w.configured_review_inputs(s, "agent", choice)
+            review = dict(ok=True, report="checked", observations=[dict(id="AC1", command=config.command)])
+            self.recovery.reconcile("verification-review", inputs, review)
+            self.routes["standard"] = (w.routing.Route("chatgpt", "other", "medium"),)
+            self.assertTrue(w.current_review(s))
+            self.routes["advanced"] = (w.routing.Route("chatgpt", "advanced", "high"),)
             self.assertIsNone(w.current_review(s))
 
     def test_final_archive_requires_sealed_review_and_reuses_matching_result(self):

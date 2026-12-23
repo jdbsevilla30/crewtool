@@ -980,11 +980,15 @@ def routing_config():
                                  category="configuration") from error
 
 
+def relation_count(t):
+    return len(t.get("inverseRelations", {}).get("nodes", ()))
+
+
 def worker_selection(task, s, t, config):
     return routing.select(task, config, paths=s.get("plan", {}).get("paths", ()),
                           criteria=s.get("criteria") or (),
                           requirements=(t.get("description") or "") if task == "planning-review" else "",
-                          dependencies=len(t.get("inverseRelations", {}).get("nodes", ())))
+                          dependencies=relation_count(t) if t is not None else s.get("verificationRelationCount", 0))
 
 
 def routing_receipt(selection):
@@ -1200,7 +1204,7 @@ def reviewed_with_focus(folder, s, config, paths, review):
     return result
 
 
-def configured_session(folder, s, t, brief, draft):
+def configured_session(folder, s, t, brief, draft, *, choice=None):
     phase = s["phase"]
     guidance = phase_instructions(s["base"], project.PROFILE, phase,
                                   draft=draft is not None, revision=bool(s.get("revisionFrom")))
@@ -1257,7 +1261,8 @@ def configured_session(folder, s, t, brief, draft):
     )
     task = ("delivery-summary" if phase == "delivery" else "draft-review" if draft is not None
             else "draft-repair" if phase == "implementation" and s.get("repairDraft") else phase + "-review")
-    choice = worker_selection(task, s, t, routing_config())
+    if choice is None:
+        choice = worker_selection(task, s, t, routing_config())
 
     def run_review():
         return routed_worker(folder, s, task, choice, prompt, schema, draft)
@@ -2990,12 +2995,15 @@ def stage_recovery(folder, s, retry=None):
     return stages.Recovery(folder, s, save, redact, retry, progress=progress)
 
 
-def configured_review_inputs(s, environment):
+def configured_review_inputs(s, environment, choice=None):
     # Delivery adds a verification digest after the review was recorded.
     config = project_contract(s)
     argv = implementation.focused_command(config, s["paths"])
     diagnostics = [argv, archive_environment(config)] if argv else []
-    return stage_input(dict(s, phase="verification", verification=None), environment, diagnostics)
+    if choice is None:
+        choice = worker_selection("verification-review", s, None, routing_config())
+    return stage_input(dict(s, phase="verification", verification=None), environment, diagnostics,
+                       routing_receipt(choice))
 
 
 def restore_verification(folder, s):
@@ -3276,14 +3284,20 @@ def workflow(folder, a):
             else:
                 name = "draft-repair" if repair else "draft-review" if draft else phase + "-review"
                 if configured_review:
-                    inputs = configured_review_inputs(s, environment)
+                    # The ticket fingerprint covers relations, but later evidence checks only have state.
+                    s["verificationRelationCount"] = relation_count(t)
+                    choice = worker_selection(name, s, t, routing_config())
+                    inputs = configured_review_inputs(s, environment, choice)
                 else:
                     inputs = stage_input(s, environment, s.get("pendingDraft") or draft,
                                          [output_digest(entry["aggregated_output"])
                                           for entry in (units, *supplements) if entry is not None])
 
                 def review():
-                    checkpoint = session(folder, s, t, brief, draft=draft, units=units, supplements=supplements)
+                    if configured_review:
+                        checkpoint = configured_session(folder, s, t, brief, draft, choice=choice)
+                    else:
+                        checkpoint = session(folder, s, t, brief, draft=draft, units=units, supplements=supplements)
                     if draft:
                         check(s, draft=draft)
                     if not checkpoint["ok"] and (phase != "implementation" or draft or repair

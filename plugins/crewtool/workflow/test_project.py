@@ -90,9 +90,11 @@ class ConfiguredProjects(unittest.TestCase):
     def exercise(self, target, manifest, source, changed, fixtures, output, subject):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()), patch.dict(
             os.environ, CREWTOOL_PROFILE="configured", CREWTOOL_TARGET=target,
+            CREWTOOL_ROUTING_FILE=str(Path(tmp).resolve() / "routes.json"), CREWTOOL_CODEX_PROVIDER="openai",
             LINEAR_API_KEY="fixture-unused-by-tests",
         ):
             root = Path(tmp)
+            self.write(root / "routes.json", "{}")
             repo = root / "checkout"
             repo.mkdir()
             with chdir(repo):
