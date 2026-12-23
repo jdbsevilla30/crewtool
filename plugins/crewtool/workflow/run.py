@@ -2972,7 +2972,8 @@ def replan_archive_checks(folder, s, version, target, launcher_base):
     current = head()
     git("merge-base", "--is-ancestor", s["head"], current)
     git("merge-base", "--is-ancestor", target, current)
-    t = check(dict(s, head=current))
+    inputs = fingerprint(ticket(s["key"]))
+    check(dict(s, head=current, inputs=inputs))
     check_commits(target, current, s["key"])
     paths = policy.changes(target, current)[1]
     require(allowed_paths(paths, s["plan"]["paths"], "guarded")
@@ -2982,17 +2983,18 @@ def replan_archive_checks(folder, s, version, target, launcher_base):
             "Published ticket branch requires its own recovery")
 
     tier = dict(decision=s["decision"], seal=s["approvedDecision"])
-    previous = dict(phase=s["phase"], inputs=fingerprint(t), brief=brief, tier=tier, fromTargetReplan=True)
+    previous = dict(phase=s["phase"], inputs=s["inputs"], brief=brief, tier=tier, fromTargetReplan=True)
     history = dict(previousBase=s["base"], previousHead=s["head"], target=target, head=current,
                    previousProject=old.digest, project=new.digest, approval=version,
                    approvedAt=s["approvedAt"], tier=tier)
     s.update(base=target, head=current, reviewBase=target, project=new.digest,
-             phase="planning", approval=None, revisionFrom=previous,
+             phase="planning", approval=None, revisionFrom=previous, inputs=inputs,
              feedback=("Recheck the current implementation scope and acceptance criteria against the "
                        "published archive checks. Select relevant optional checks for the new review."),
              targetReplans=[*s.get("targetReplans", []), history])
     for field in ("approvedAt", "decision", "approvedDecision", "blocked", "blocker",
-                  "verified", "verification", "delivery", "local", "localDigest", "inspectionEvidence"):
+                  "verified", "verification", "delivery", "local", "localDigest", "inspectionEvidence",
+                  "materialInputs", "requirementsInputs"):
         s.pop(field, None)
     save(folder, s)
 
