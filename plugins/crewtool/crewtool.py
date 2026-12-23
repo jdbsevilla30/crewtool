@@ -58,7 +58,7 @@ def install_digest():
     paths = [PACKAGE / "crewtool.py", PACKAGE / "workflow/replay.py",
              PACKAGE / "setup/plan.py", PACKAGE / "workflow/capabilities.py"]
     paths.extend(PACKAGE / "workflow" / name for name in
-                 ("run.py", "scheduler.py", "conventions.py", "tier_policy.py", "stages.py", "usage.md",
+                 ("run.py", "roster.py", "scheduler.py", "conventions.py", "tier_policy.py", "stages.py", "usage.md",
                   "project_schema.py", "project.py", "implementation.py", "routing.py", "providers.py",
                   "telemetry.py", "worker.md", "standards.py"))
     paths.extend((PACKAGE / "setup").rglob("*.py"))
@@ -96,6 +96,12 @@ def main(argv=None):
     enable.add_argument("--target", help="Published target branch for the configured profile (default: main)")
     commands.add_parser("disable", help="Remove this checkout from the personal allowlist")
     commands.add_parser("info", help="Show this checkout's local enrollment")
+    roster = commands.add_parser("generate-roster", allow_abbrev=False,
+                                 help="Sync a Linear project's execution roster")
+    roster.add_argument("--project", metavar="IDENTIFIER", action="append")
+    previews = roster.add_mutually_exclusive_group()
+    for mode in ("dry-run", "next", "diff"):
+        previews.add_argument("--" + mode, dest="preview", action="store_const", const=mode)
     workflow = commands.add_parser("workflow", help="Run a wrapped workflow command")
     workflow.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -137,6 +143,18 @@ def main(argv=None):
         target = f" targeting {record['target']}" if profile == "configured" else ""
         print(f"{remote} is enabled locally with {profile}{target}")
         return 0
+    if args.command == "generate-roster":
+        from workflow.roster import generate
+        if args.project and len(args.project) != 1:
+            roster.error("Specify only one --project")
+        original = Path.cwd()
+        try:
+            os.chdir(repo)
+            target = record["target"] if profile == "configured" else None
+            print(generate(target, args.project[0] if args.project else None, args.preview))
+        finally:
+            os.chdir(original)
+        return 0
     if not args.args:
         workflow.error("expected a workflow action")
     if profile == "legacy" and args.args[0] == "admit-repair":
@@ -157,6 +175,8 @@ def main(argv=None):
 
 if __name__ == "__main__":
     try:
+        if "generate-roster" in sys.argv and not sys.stdout.isatty():
+            sys.stdout.reconfigure(encoding="utf-8")
         sys.exit(main())
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
         sys.exit(str(error))

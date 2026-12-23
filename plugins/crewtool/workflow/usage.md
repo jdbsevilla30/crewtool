@@ -6,6 +6,27 @@ Install Python 3.10+, Git, Codex CLI with a native executable (set CODEX_BIN if 
 
 Configure Git `user.name` and `user.email` for the target checkout before implementation. Use the noreply address from your own GitHub email settings for privacy. If the commit stops for missing identity, configure Git and follow the saved retry command. The staged files stay in place.
 
+## Execution rosters
+
+Run `$generate-roster` in an enabled checkout. The skill invokes the installed launcher directly. It runs no model worker or subagent and starts no ticket workflow. Any model-facing dispatch uses the existing `gpt-6-luna` low route.
+
+```text
+python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" generate-roster --project IDENTIFIER --dry-run
+python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" generate-roster --next
+python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" generate-roster --diff
+python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" generate-roster
+```
+
+For a configured checkout, optionally add `"linearProject": "760329b7-c2dc-4871-aea6-8bc665fb03f9"` to the published `.crewtool/project.json` under separate review. Replace the example with the project UUID, slug ID or custom identifier. The command reads the published target commit and needs its objects available locally. Fetch the target first if necessary. An explicit `--project` overrides the default in every mode and is required without a default. Use a UUID to resolve ambiguous identifiers. Display names are never used for lookup.
+
+Choose one read-only preview. `--dry-run` shows the proposed report with a prospective UTC timestamp. `--next` lists only unstarted Wave 1 issues in the configured ready state (default `Ready for AI`). `--diff` lists changes since the last successful sync, treating the first snapshot as new. None advances the comparison baseline.
+
+The roster counts all open project issues as actionable. In-progress counts include started work even when blocked. Blocked counts include later waves and unschedulable work. Wave 1 has no outstanding declared prerequisites. A backlog state still needs workflow preparation. Each wave's Unblocks column lists tickets whose last remaining prerequisite finishes in that wave. Completed prerequisites count as satisfied. Canceled, missing and unfinished external prerequisites hold up dependent work. Only declared blocking relationships affect scheduling. Independent tickets can still conflict during implementation.
+
+With no preview flag, one cycle reads visible issues, computes changes and synchronizes **Execution Roster — [Project Name]**. Provide Linear read access to the entire project and its dependencies, plus permission to create and update the tracker. Creation requires one unambiguous visible project team. The command never changes other issues, states or relations. It uses the same project-derived UUID across installations and verifies the tracker project and versioned marker. A title collision requires inspection. Preserve the final code block in the description. It stores the comparison snapshot alongside a bounded change summary. No local cache is needed. An unchanged run prints `Roster is up to date` without writing.
+
+Failed operations have at most two retries. After an uncertain write the command reads the same ID to reconcile the result. Inspect the canonical issue and run a preview before retrying a failed sync. If the marker is damaged, restore the last verified description. Never create a second tracker to recover. Concurrent creates and lost responses are tested with mocks. Linear's live duplicate response is undocumented. Coordinate concurrent edits because paginated reads and issue updates do not form a transaction. Large projects can reach Linear description limits.
+
 ## Implementation worktrees
 
 Give each ticket or independent fix its own worktree. For a Crewtool ticket, invoke the runner from the target checkout and let it create or reopen the assigned ticket worktree. Make implementation edits there and return to it when resuming. If an approved fix comes from a report without a ticket, create a sibling worktree on a dedicated branch from the intended base before editing. Reuse that worktree for the same fix.
