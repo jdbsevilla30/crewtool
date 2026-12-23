@@ -126,7 +126,8 @@ def worker(root, a):
             raise FileExistsError("Legacy running lock exists")
         s = read(folder)
         if s.get("worktree"):
-            w.project_contract(s, base=getattr(a, "launcher_base", None))
+            baseline = None if a.action == "replan-on-target" else getattr(a, "launcher_base", None)
+            w.project_contract(s, base=baseline)
         if getattr(a, "retry_stage", None):
             w.stages.Recovery(folder, s, w.save, w.redact, a.retry_stage).validate_retry(s.get("phase"))
         if a.action == "wake" and s.get("phase") != "queued":
