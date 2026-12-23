@@ -5,6 +5,8 @@ description: Resume or explicitly approve an existing Crewtool ticket checkpoint
 
 Find crewtool.py two directories above this SKILL.md in the installed Crewtool plugin. Use the absolute script path and the target checkout root.
 
+Before starting or resuming implementation, verify that the target checkout resolves explicit Git `user.name` and `user.email` settings. If either is missing, configure the user's intended commit identity for that checkout before invoking the implementation workflow. Follow the [Git identity setup guide](../../workflow/usage.md#ticket-workflow).
+
     python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" workflow resume KEY
 
 For configured projects, require Guarded verification and manual merge. Report the archive result and each required hosted job for the reviewed revision. Follow the [configured project guide](../../workflow/usage.md#configured-projects) when the target or its verification contract changes.
