@@ -815,6 +815,30 @@ def archive_preview(units):
                 outputDigest=output_digest(output), lines=tests[-250:] + lines[-25:])
 
 
+def archive_check_description(check):
+    return dict(name=check.name, command=check.command, cwd=check.cwd, baseline=check.baseline,
+                required=check.required)
+
+
+def optional_check_names(config):
+    return {check.name for check in config.checks if not check.required}
+
+
+def selected_archive_checks(s, config):
+    names = s["plan"].get("archiveChecks", [])
+    require(isinstance(names, list) and all(isinstance(name, str) for name in names)
+            and len(set(names)) == len(names) and set(names) <= optional_check_names(config),
+            "Invalid optional archive checks in the approved plan")
+    return tuple(check for check in config.checks if check.required or check.name in names)
+
+
+def archive_process_environment():
+    return {k: v for k, v in os.environ.items() if k.upper() in {
+        "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "PROGRAMFILES",
+        "PROGRAMFILES(X86)", "PROGRAMDATA", "LANG", "LC_ALL", "DOTNET_ROOT",
+    }}
+
+
 def launcher_commands():
     return {"npm test", "npm run build", "npm run test:client",
             LAUNCHER_COMMAND}
@@ -831,17 +855,19 @@ def verify_launcher_zip(files, revision, repair):
                 "Launcher ZIP mode changed")
 
 
-def archive_units(revision, script="test", *, repair=None, config=None, focused=False):
+def archive_units(revision, script="test", *, repair=None, config=None, check=None, focused=False):
     """Run the published project command or a fixed profile check in a disposable archive."""
     require(revision == head(), "Stale archive head")
+    require(check is None or config is not None and check in config.checks, "Unknown configured check")
     if config:
         require(script == "test" and not repair, "Unexpected configured check")
-        executable = project.executable(config.argv[0], os.environ["PATH"])
+        argv = (check or config).argv
+        executable = project.executable(argv[0], os.environ["PATH"])
         if not executable:
-            raise stages.StageFailed(f"Install {config.argv[0]} on the runner PATH.",
+            raise stages.StageFailed(f"Install {argv[0]} on the runner PATH.",
                                      persistent=True, category="configuration")
-        args = [executable, *config.argv[1:]]
-        command = config.command
+        args = [executable, *argv[1:]]
+        command = (check or config).command
     else:
         npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
         if not npm:
@@ -860,11 +886,7 @@ def archive_units(revision, script="test", *, repair=None, config=None, focused=
     with tempfile.TemporaryDirectory(prefix="units-", dir=stages.temp_parent()) as tmp:
         root = Path(tmp).resolve()
         source = root / "source"
-        archive = root / "source.zip"
-        env = {k: v for k, v in os.environ.items() if k.upper() in {
-            "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "PROGRAMFILES",
-            "PROGRAMFILES(X86)", "PROGRAMDATA", "LANG", "LC_ALL", "DOTNET_ROOT",
-        }}
+        env = archive_process_environment()
         env["PATH"] = os.environ["PATH"] if config else child_env()["PATH"]
         # Keep compiler servers from holding analyzer DLLs in the disposable archive.
         # MSBuild requires an escaped semicolon to keep logger parameters together.
@@ -880,7 +902,7 @@ def archive_units(revision, script="test", *, repair=None, config=None, focused=
         stages.check_private_storage(env, cwd=root)
 
         def execute(args, cwd, *, configured=False):
-            operation = "project test" if configured else args[1]
+            operation = (check.name if check else "project test") if configured else args[1]
             p = subprocess.run(args, cwd=cwd, env=env, timeout=1200, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if p.returncode:
@@ -899,28 +921,37 @@ def archive_units(revision, script="test", *, repair=None, config=None, focused=
                                          persistent=bool(permissions), category=category)
             return p.stdout
 
-        execute(["git", "archive", "--format=zip", "-o", str(archive), revision], Path.cwd())
-        with zipfile.ZipFile(archive) as files:
-            require(files.comment == revision.encode(), "Wrong archive revision")
-            require(all((item.external_attr >> 16) & 0o170000 != 0o120000
-                        for item in files.infolist()), "Unsupported archive symlink")
-            files.extractall(source)
-            if focused:
-                # Exclude exactly the non-inputs of the diagnostic fingerprint.
-                for name in ("README.md", "CHANGELOG.md"):
-                    if (source / name).is_file():
-                        (source / name).unlink()
-            if repair:
-                verify_launcher_zip(files, revision, repair)
-                for name in LAUNCHERS:
-                    (source / name).chmod(0o755)
+        def extract(ref, destination, *, launcher=None):
+            archive = destination.with_suffix(".zip")
+            execute(["git", "archive", "--format=zip", "-o", str(archive), ref], Path.cwd())
+            with zipfile.ZipFile(archive) as files:
+                require(files.comment == ref.encode(), "Wrong archive revision")
+                require(all((item.external_attr >> 16) & 0o170000 != 0o120000
+                            for item in files.infolist()), "Unsupported archive symlink")
+                files.extractall(destination)
+                if launcher:
+                    verify_launcher_zip(files, ref, launcher)
+                    for name in LAUNCHERS:
+                        (destination / name).chmod(0o755)
+
+        extract(revision, source, launcher=repair)
+        if focused:
+            # Exclude exactly the non-inputs of the diagnostic fingerprint.
+            for name in ("README.md", "CHANGELOG.md"):
+                if (source / name).is_file():
+                    (source / name).unlink()
+        if check and check.baseline:
+            baseline = root / "baseline"
+            extract(check.baseline, baseline)
+            env.update(CREWTOOL_BASELINE=str(baseline), CREWTOOL_BASELINE_REVISION=check.baseline,
+                       CREWTOOL_SOURCE_REVISION=revision)
         if (not config and script == "test" and any(source.glob("*.sln*"))
                 and not shutil.which("dotnet", path=env["PATH"])):
             raise stages.StageFailed("Install the .NET SDK on the runner PATH before verification.",
                                      persistent=True, category="configuration")
         if not config and (source / "package-lock.json").is_file():
             execute([npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], source)
-        cwd = source / config.cwd if config else source
+        cwd = source / (check or config).cwd if config else source
         require(cwd.is_dir() and cwd.resolve().is_relative_to(source), "Missing or unsafe archive directory")
         output = execute(args, cwd, configured=config is not None).decode("utf8", errors="surrogateescape")
         require(head() == revision and output.strip(), "Stale or empty archive result")
@@ -929,6 +960,7 @@ def archive_units(revision, script="test", *, repair=None, config=None, focused=
 
 
 ARCHIVE_RUNNER = digest(inspect.getsource(archive_units) + inspect.getsource(verify_launcher_zip)
+                        + inspect.getsource(archive_process_environment)
                         + inspect.getsource(launcher_entries) + inspect.getsource(stages.check_private_storage)
                         + inspect.getsource(stages.temp_parent) + stages.STORAGE_SCRIPT)
 
@@ -961,6 +993,9 @@ def phase_instructions(base, profile, phase, *, draft=False, revision=False):
     if phase == "planning":
         guidance.append(f"The published project runs {config.command} from {config.cwd} "
                         f"in the verified source archive. Hosted jobs: {', '.join(config.jobs)}.")
+        if config.checks:
+            guidance.append("Published additional archive checks:\n" + json.dumps(
+                [archive_check_description(check) for check in config.checks]))
     if phase in ("planning", "implementation", "verification"):
         guidance.append(
             f"Use the project changelog at {config.changelog}." if config.changelog else
@@ -1227,6 +1262,8 @@ def configured_session(folder, s, t, brief, draft, *, choice=None):
     if phase == "verification":
         config = project_contract(s)
         job["pendingArchive"] = dict(command=config.command, cwd=config.cwd)
+        job["pendingArchiveChecks"] = [
+            archive_check_description(check) for check in selected_archive_checks(s, config)]
     prompt = guidance + "\n\n" + redact(json.dumps(job, ensure_ascii=False, separators=(",", ":")))
     extra = {"context": implementation.context_schema()} if phase in ("implementation", "verification") else {}
     if phase == "planning":
@@ -1234,6 +1271,9 @@ def configured_session(folder, s, t, brief, draft, *, choice=None):
                      reason=dict(type="string"), hosted=dict(type="boolean"), units=dict(type="boolean"),
                      render=dict(type="string"), interaction=dict(type="string"))
         extra["criteria"] = dict(type="array", items=dict(type="string"))
+        optional = optional_check_names(project_contract(s))
+        if optional:
+            extra["archiveChecks"] = dict(type="array", items=dict(type="string", enum=sorted(optional)))
     if phase == "verification":
         fields = {k: dict(type="string") for k in ("id", "command", "result")}
         extra["checks"] = dict(type="array", items=dict(
@@ -1466,22 +1506,23 @@ def current_review(s):
             and isinstance(result.get("report"), str) and result["report"].strip()):
         return None
     observations = result.get("observations")
-    command = project_contract(s).command
+    expected = configured_commands(s, project_contract(s))
     if (isinstance(observations, list) and observations
             and all(isinstance(c, dict) and c.get("command") for c in observations)
             and {c.get("id") for c in observations} == set(s["criteria"])
-            and any(c["command"] == command for c in observations)):
+            and expected <= {c["command"] for c in observations}):
         return review
     return None
 
 
-def configured_archive_inputs(s, config):
+def configured_archive_inputs(s, config, check=None):
     review = s.get("stages", {}).get("verification-review", {})
-    environment = archive_environment(config)
-    return [s["head"], environment, ARCHIVE_RUNNER, project.PROFILE,
+    environment = archive_environment(config, check=check)
+    inputs = [s["head"], environment, ARCHIVE_RUNNER, project.PROFILE,
             s["base"], s["worktree"], s["approval"], s["approvedDecision"], config.digest,
             config.argv, config.cwd, policy.VERSION,
             review.get("input"), review.get("resultDigest")]
+    return inputs + [archive_check_description(check)] if check else inputs
 
 
 def final_verification(s, recovery, review, paths):
@@ -1491,21 +1532,24 @@ def final_verification(s, recovery, review, paths):
     sealed = current_review(s)
     require(sealed and sealed["result"] == review, "Missing or stale verification review")
     observations = review["observations"]
-    units, _ = run_host_checks(s, recovery, paths)
+    units, supplements = run_host_checks(s, recovery, paths)
     check_checkout(s)
-    lines = [line for line in units["aggregated_output"].splitlines()
-             if line.strip() and not re.search(r"[\udc80-\udcff]", line)]
-    require(lines, "Empty final archive evidence")
-    line = next((line for line in reversed(lines) if re.match(r"^Ran [1-9]\d* tests? in ", line)), lines[-1])
+    archives = {entry["command"]: entry for entry in (units, *supplements)}
+    require(archives.keys() == configured_commands(s, config), "Missing final archive checks")
     result = dict(review)
-    output = output_digest(units["aggregated_output"])
     checks = []
     for item in observations:
-        if item["command"] == config.command:
-            item = dict(item, result=line, outcome="passed", archiveHead=units["head"],
-                        outputDigest=output, inputDigest=units["inputDigest"])
-            # Publish the command and status. Keep untrusted raw output in the private checkpoint.
-            result["report"] += f"\n\n### {item['id']}\n\n    {config.command}\n    exit 0"
+        command = item["command"]
+        if command in archives:
+            archive = archives[command]
+            text = archive["aggregated_output"]
+            lines = [line for line in text.splitlines()
+                     if line.strip() and not re.search(r"[\udc80-\udcff]", line)]
+            require(lines, "Empty final archive evidence")
+            line = next((line for line in reversed(lines) if re.match(r"^Ran [1-9]\d* tests? in ", line)), lines[-1])
+            item = dict(item, result=line, outcome="passed", archiveHead=archive["head"],
+                        outputDigest=output_digest(text), inputDigest=archive["inputDigest"])
+            result["report"] += f"\n\n### {item['id']}\n\n    {command}\n    exit 0"
         checks.append(item)
     record_local(s, result, checks, selection(s), config)
     require(local_host_evidence(s, result["local"], "guarded", paths), "Stale or failed final archive")
@@ -1536,25 +1580,42 @@ def current_archive(s, config):
     return record if record and successful_archive(s, config, record["result"]) else None
 
 
+def configured_archive_receipts(s, config):
+    return {(check or config).command: stages.checksum(configured_archive_inputs(s, config, check))
+            for check in (None, *selected_archive_checks(s, config))}
+def configured_commands(s, config):
+    return {config.command, *(check.command for check in selected_archive_checks(s, config))}
+
+
+def archive_matches(entry, record):
+    result = record["result"]
+    output = result.get("aggregated_output")
+    return (result.get("head") == entry.get("archiveHead") and result.get("command") == entry["command"]
+            and result.get("status") == "completed" and result.get("exit_code") == 0
+            and isinstance(output, str) and entry.get("inputDigest") == record["input"]
+            and entry.get("outputDigest") == output_digest(output) and entry.get("result") in output.splitlines())
+
+
 def local_host_evidence(s, local, tier, paths):
     if tier == "ui-only":
         return True
     config = project_contract(s)
-    command = config.command if config else "npm test"
-    passed = [c for c in local.get("checks", []) if c.get("command") == command
-              and c.get("archiveHead") == s["head"] and c.get("outcome") == "passed"]
+    passed = [c for c in local.get("checks", []) if c.get("archiveHead") == s["head"]
+              and c.get("outcome") == "passed"]
     if not config:
-        return bool(passed)
-    record = current_archive(s, config)
-    if not record:
+        return any(entry.get("command") == "npm test" for entry in passed)
+    expected = configured_archive_receipts(s, config)
+    if {entry["command"] for entry in passed} != expected.keys():
         return False
-    units = record["result"]
-    output = units.get("aggregated_output")
-    lines = set(output.splitlines())
-    expected = output_digest(output)
-    return (bool(passed) and {c["id"] for c in local["checks"]} == set(s["criteria"])
-            and all(c.get("inputDigest") == record["input"] and c.get("outputDigest") == expected
-                    and c.get("result") in lines for c in passed))
+    checks = {check.command: check for check in selected_archive_checks(s, config)}
+    for entry in passed:
+        command = entry["command"]
+        record = (current_archive(s, config) if command == config.command else
+                  stages.completed_stage(s, checks[command].stage,
+                                         configured_archive_inputs(s, config, checks[command])))
+        if not record or not archive_matches(entry, record):
+            return False
+    return {entry["id"] for entry in local["checks"]} == set(s["criteria"])
 
 
 def run_host_checks(s, recovery, paths):
@@ -1571,7 +1632,14 @@ def run_host_checks(s, recovery, paths):
 
         units = recovery.run("archive-units", inputs, execute)
         require(successful_archive(s, config, units), "Stale or failed final archive")
-        return dict(units, inputDigest=stages.checksum(inputs)), []
+        supplements = []
+        for check in selected_archive_checks(s, config):
+            check_inputs = configured_archive_inputs(s, config, check)
+            observed = recovery.run(check.stage, check_inputs,
+                                    lambda check=check: archive_units(s["head"], config=config, check=check))
+            supplements.append(dict(observed, inputDigest=stages.checksum(check_inputs),
+                                    check=archive_check_description(check)))
+        return dict(units, inputDigest=stages.checksum(inputs)), supplements
     supplements = []
     archive_input = [s["head"], archive_environment(), ARCHIVE_RUNNER]
     launcher = s.get("launcherRepair")
@@ -1606,7 +1674,7 @@ def verify_checks(s, result, events, units=None, supplements=(), *, defer_archiv
                 "Missing or stale wrapper units")
         if config:
             record = current_archive(s, config)
-            require(not supplements and record and units == dict(record["result"], inputDigest=record["input"]),
+            require(record and units == dict(record["result"], inputDigest=record["input"]),
                     "Missing or stale wrapper inputs")
     else:
         require(units is None, "Unexpected UI Only archive units")
@@ -1614,11 +1682,16 @@ def verify_checks(s, result, events, units=None, supplements=(), *, defer_archiv
     needed = {plan["render"], plan["interaction"]} if tier == "ui-only" else {unit_command}
     archives = {entry["command"]: entry for entry in (units, *supplements) if entry is not None}
     require(all(entry["head"] == s["head"] for entry in archives.values()), "Stale host evidence")
+    if config and not defer_archive:
+        expected = configured_archive_receipts(s, config)
+        require(len(supplements) + 1 == len(expected) and archives.keys() == expected.keys()
+                and all(entry.get("inputDigest") == expected[command] for command, entry in archives.items()),
+                "Missing or stale wrapper inputs")
     if s.get("launcherRepair"):
         require(set(archives) == launcher_commands() and len(supplements) == 3
                 and any(c["command"] == LAUNCHER_COMMAND and c["id"] == "AC2" for c in checks),
                 "Missing launcher archive checks")
-    needed |= archives.keys()
+    needed |= configured_commands(s, config) if defer_archive else archives.keys()
     recorded = []
     for c in checks:
         command = c["command"].strip()
@@ -1630,7 +1703,7 @@ def verify_checks(s, result, events, units=None, supplements=(), *, defer_archiv
                 r"""(?: -(?:NoProfile|NonInteractive|NoLogo))* -(?:c|lc|Command)) (['"])"""
                 + re.escape(command) + r"""\2""", item["command"])
         )]
-        if command in archives or command == unit_command:
+        if command in archives or command == unit_command or defer_archive and command in needed:
             if defer_archive:
                 require(not matches and c["result"] == "", "Leave pending archive evidence to the host")
                 recorded.append(dict(id=c["id"], command=command))
@@ -2513,6 +2586,9 @@ def show(folder, s):
         config = project_contract(s)
         print("Guarded, manual merge into", s["target"])
         print("Archive command", config.command, "in", config.cwd)
+        for check in selected_archive_checks(s, config):
+            print("Archive check", check.name, check.command, "in", check.cwd,
+                  *([f"with baseline {check.baseline}"] if check.baseline else []))
         print("Hosted workflow", config.workflow, "with required jobs", *config.jobs)
     else:
         print(policy.COMPARISON)
@@ -2662,7 +2738,8 @@ def prepare_rework(folder, s, version, *, clean_only=False):
                 "a correction in the assigned worktree before rework.")
     # Reassess before changing phase. Retain evidence until a new commit invalidates it.
     reassess(folder, s, verify_evidence=False)
-    failures = [s.get("stages", {}).get(name, {}) for name in stages.PHASE_STAGES[s["phase"]]]
+    failures = [record for name, record in s.get("stages", {}).items()
+                if stages.stage_allowed(s["phase"], name)]
     archive_failure = next((record["error"] for record in failures
                             if record.get("status") == "failed" and record.get("category") == "application"), None)
     if archive_failure:
@@ -2762,7 +2839,7 @@ def planning_review(folder, s, t, brief, recovery):
     def review():
         result = session(folder, s, t, brief)
         try:
-            planning_result(result)
+            planning_result(result, project_contract(s))
         except RuntimeError as error:
             raise stages.StageFailed(str(error), category="worker-output") from error
         return result
@@ -2770,7 +2847,7 @@ def planning_review(folder, s, t, brief, recovery):
     return recovery.run("planning-review", inputs, review)
 
 
-def planning_result(result):
+def planning_result(result, config=None):
     plan_types = dict(impact=str, reason=str, hosted=bool, units=bool,
                       render=str, interaction=str, paths=list)
     types = dict(ok=bool, report=str, criteria=list, **plan_types)
@@ -2782,19 +2859,25 @@ def planning_result(result):
             and len(set(result["criteria"])) == len(result["criteria"])
             and (not result["ok"] or (result["criteria"] and result["paths"])),
             "Incompatible planning-review result. Preserve the checkpoint for inspection.")
-    return {key: result[key] for key in plan_types}
+    plan = {key: result[key] for key in plan_types}
+    optional = optional_check_names(config) if config else set()
+    if optional:
+        names = result.get("archiveChecks")
+        require(isinstance(names, list) and all(isinstance(name, str) and name in optional for name in names)
+                and len(set(names)) == len(names), "Invalid optional archive checks in the planning review")
+        plan["archiveChecks"] = sorted(names)
+    return plan
 
 
-def archive_environment(config=None):
+def archive_environment(config=None, *, check=None):
+    if config:
+        env = archive_process_environment()
+        argv = (check or config).argv
+        return stages.checksum([stages.environment(env, ("git",)),
+                                stages.tool_identity(project.executable(argv[0], env["PATH"]))])
     env = child_env()
     env.update({name: value for name, value in os.environ.items()
                 if name.upper() in {"PROGRAMFILES(X86)", "TMPDIR"}})
-    if config:
-        env["PATH"] = os.environ["PATH"]
-        if os.getenv("DOTNET_ROOT"):
-            env["DOTNET_ROOT"] = os.environ["DOTNET_ROOT"]
-        return stages.checksum([stages.environment(env, ("git",)),
-                                stages.tool_identity(project.executable(config.argv[0], env["PATH"]))])
     dotnet = shutil.which("dotnet", path=env["PATH"])
     roots = set()
     if dotnet:
@@ -3335,7 +3418,7 @@ def workflow(folder, a):
 
                 result = recovery.run(name, inputs, review)
         if phase == "planning":
-            plan = planning_result(result)
+            plan = planning_result(result, project_contract(s))
             recovery.require_retry_reached()
         report = result["report"].replace("\r\n", "\n")
         check_checkout(s, dirty=phase == "implementation")
@@ -3542,10 +3625,12 @@ def main():
     parser.add_argument("keys", nargs="*")
     parser.add_argument("--parallel", type=int)
     parser.add_argument("--auto-merge", action="store_true")
-    parser.add_argument("--retry-stage", choices=sorted(set().union(*stages.PHASE_STAGES.values())))
+    parser.add_argument("--retry-stage", metavar="STAGE")
     parser.add_argument("--rework", action="store_true",
                         help="Start correcting an unpublished implementation after approving a revised brief")
     a = parser.parse_args()
+    if a.retry_stage and not any(stages.stage_allowed(phase, a.retry_stage) for phase in stages.PHASE_STAGES):
+        parser.error("unknown --retry-stage")
     require(not a.rework or a.action == "approve", "--rework is only available with approve")
     if crewtool_profile() == project.PROFILE:
         require(not a.auto_merge and a.action not in ("admit-repair", "attest-guarded", "prepare", "authorize"),

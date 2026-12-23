@@ -38,6 +38,8 @@ Independently inspect the complete base-to-head diff, including the changelog. R
 
 Map every acceptance ID in `checks`. Inspect the tests to establish coverage. For each criterion covered by the published suite, use the exact `pendingArchive.command` and an empty result string. Include at least one such mapping. Explain the coverage and any limitations. The host fills these results from the successful final archive after review. Keep the command pending and never run it yourself. Focused diagnostics cannot establish final acceptance.
 
+For every supplied `pendingArchiveChecks` entry, map its exact command to the criteria it supports with an empty result string. Review the working directory, baseline and check implementation to establish coverage. The host runs these checks independently after review and records their output. For a benchmark, check that the command measures the approved scenarios and reports the comparison against the target.
+
 For each additional check use the exact command passed to the shell and a complete nonblank output line from the latest successful attempt, including the original spacing. If the available evidence cannot establish acceptance, identify what remains unverified. Keep raw logs private.
 
 ## Publication assessment
@@ -51,3 +53,5 @@ Condense the supplied verification report into one plain paragraph of at most 70
 ## Configured planning
 
 Map the published test command and named hosted jobs to the acceptance criteria. Flag changes to project configuration, GitHub workflow files or archive attributes for separate review.
+
+Map the published additional archive checks to the criteria they cover. When the schema includes `archiveChecks`, list the optional check names needed for this brief and omit irrelevant checks. The runner automatically includes mandatory checks. If required host evidence has no published command able to produce it, block planning and identify the missing check so the project can publish its verification contract before approval.

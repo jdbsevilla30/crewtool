@@ -3,7 +3,8 @@ import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 
-PROJECT_KEYS = frozenset(("test", "cwd", "workflow", "jobs", "linearStates", "linearProject"))
+PROJECT_KEYS = frozenset(("test", "cwd", "workflow", "jobs", "linearStates", "linearProject", "checks"))
+ARCHIVE_CHECK_NAME = r"[a-z][a-z0-9-]{0,47}"
 SETUP_KEYS = frozenset(("version", "stack", "project", "local"))
 _DISCOVERY = ("python", "-B", "-m", "unittest", "discover", "-s", "workflow", "-p", "test_run.py")
 PYTHON_TESTS = ("python", "-B", "-m", "unittest", "discover", "-s", "tests")
@@ -49,12 +50,46 @@ def linear_project(value):
     return value
 
 
+def archive_args(command):
+    if (not isinstance(command, list) or not 0 < len(command) <= 32
+            or not all(isinstance(arg, str) and len(arg) <= 512
+                       and not re.search(r"[\x00-\x1f\x7f]", arg) for arg in command)
+            or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]*", command[0])):
+        raise ValueError("Expected an argument array starting with a program name on PATH")
+    return tuple(command)
+
+
+def validate_archive_checks(value, test):
+    if not isinstance(value, dict) or len(value) > 8:
+        raise ValueError("Expected up to eight named archive checks")
+    commands = {tuple(test)}
+    for name, spec in value.items():
+        if (not isinstance(name, str) or not re.fullmatch(ARCHIVE_CHECK_NAME, name)
+                or not isinstance(spec, dict) or "command" not in spec
+                or spec.keys() - {"command", "cwd", "baseline", "required"}):
+            raise ValueError("Invalid archive check name or fields")
+        argv = archive_args(spec["command"])
+        if argv in commands:
+            raise ValueError("Archive check commands must be distinct")
+        commands.add(argv)
+        if "cwd" in spec and (not isinstance(spec["cwd"], str) or not spec["cwd"]):
+            raise ValueError("Archive check cwd must be repository-relative")
+        if "required" in spec and not isinstance(spec["required"], bool):
+            raise ValueError("Archive check required must be a boolean")
+        baseline = spec.get("baseline")
+        if "baseline" in spec and (not isinstance(baseline, str) or not re.fullmatch(r"[0-9a-f]{40}", baseline)):
+            raise ValueError("Archive check baseline must be a full commit SHA")
+
+
 def validate_project(project, *, strict=False, root=None):
     if not isinstance(project, dict) or set(project) - PROJECT_KEYS:
         raise ValueError("unknown project fields")
     for key, value in project.items():
         if key == "linearProject":
             linear_project(value)
+        elif key == "checks":
+            if strict:
+                raise ValueError("Publish additional archive checks in .crewtool/project.json")
         elif key in ("cwd", "workflow"):
             if strict:
                 _path(value, root)
@@ -68,6 +103,8 @@ def validate_project(project, *, strict=False, root=None):
                     raise ValueError("invalid text")
                 if strict and key != "test":
                     _text(item, r"\w[\w .-]*")
+    if "checks" in project:
+        validate_archive_checks(project["checks"], project.get("test", ()))
     if strict and "test" in project:
         _test_command(project["test"], project.get("cwd", "."), root)
     return project

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import subprocess
 
 if __package__:
     from . import implementation, project_schema, stages, tier_policy
@@ -30,6 +31,23 @@ def require(condition, message):
 
 
 @dataclass(frozen=True)
+class ArchiveCheck:
+    name: str
+    argv: tuple
+    cwd: str
+    baseline: str | None = None
+    required: bool = True
+
+    @property
+    def command(self):
+        return shlex.join(self.argv)
+
+    @property
+    def stage(self):
+        return "archive-check-" + self.name
+
+
+@dataclass(frozen=True)
 class Project:
     argv: tuple
     cwd: str
@@ -40,6 +58,7 @@ class Project:
     guidance: str
     digest: str
     linear_project: str | None = None
+    checks: tuple[ArchiveCheck, ...] = ()
 
     @property
     def command(self):
@@ -57,6 +76,24 @@ def unique(pairs):
     return values
 
 
+def archive_checks(value, argv, base):
+    project_schema.validate_archive_checks(value, argv)
+    checks = []
+    for name, spec in value.items():
+        cwd = spec.get("cwd", ".")
+        require(cwd == "." or implementation.repo_path(cwd), "Archive check cwd must be repository-relative")
+        baseline = spec.get("baseline")
+        if baseline:
+            try:
+                require(tier_policy.git_bytes("cat-file", "-t", baseline).strip() == b"commit",
+                        "Archive check baseline must identify a commit")
+                tier_policy.git_bytes("merge-base", "--is-ancestor", baseline, base)
+            except subprocess.CalledProcessError as error:
+                raise ValueError("Archive check baseline must be available in published target history") from error
+        checks.append(ArchiveCheck(name, tuple(spec["command"]), cwd, baseline, spec.get("required", True)))
+    return tuple(checks)
+
+
 def load(base):
     files = implementation.entries(base, [MANIFEST, GUIDANCE])
 
@@ -71,16 +108,15 @@ def load(base):
     config = json.loads(read(MANIFEST, 8192), object_pairs_hook=unique)
     required = {"test", "workflow", "jobs"}
     require(isinstance(config, dict) and required <= config.keys()
-            and config.keys() <= required | {"cwd", "changelog", "linearStates", "linearProject"},
-            f"Expected test, workflow and jobs with optional cwd, changelog, linearStates and linearProject in {MANIFEST}")
+            and config.keys() <= required | {"cwd", "changelog", "linearStates", "linearProject", "checks"},
+            f"Expected test, workflow and jobs with optional cwd, changelog, linearStates, linearProject and checks in {MANIFEST}")
     selector = project_schema.linear_project(config["linearProject"]) if "linearProject" in config else None
     argv, workflow, jobs = (config[key] for key in ("test", "workflow", "jobs"))
     cwd = config.get("cwd", ".")
     changelog = config.get("changelog")
     states = config.get("linearStates", LINEAR_STATES)
-    require(isinstance(argv, list) and 0 < len(argv) <= 32 and all(map(text, argv))
-            and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]*", argv[0]),
-            "test must be an argument array starting with a program name on PATH")
+    argv = project_schema.archive_args(argv)
+    checks = archive_checks(config.get("checks", {}), argv, base)
     require(cwd == "." or implementation.repo_path(cwd), "cwd must be repository-relative")
     require(changelog is None or (implementation.repo_path(changelog) and not changelog.startswith("-")),
             "changelog must be repository-relative")
@@ -92,15 +128,17 @@ def load(base):
     require(isinstance(jobs, list) and 1 <= len(jobs) <= 24
             and all(text(name) and name.strip() for name in jobs) and len(set(jobs)) == len(jobs),
             "jobs must contain distinct GitHub Actions job names")
-    paths = [WORKFLOWS + workflow] + ([] if cwd == "." else [cwd])
+    directories = list(dict.fromkeys(directory for directory in (cwd, *(check.cwd for check in checks))
+                                     if directory != "."))
+    paths = [WORKFLOWS + workflow, *directories]
     entries = implementation.entries(base, paths)
     require((entries[paths[0]] or "").startswith("100644 blob "),
             f"Publish an ordinary workflow file at {paths[0]}")
-    require(cwd == "." or (entries[cwd] or "").startswith("040000 tree "),
+    require(all((entries[directory] or "").startswith("040000 tree ") for directory in directories),
             "Configured cwd is missing from the published target")
     guidance = read(GUIDANCE, 16000) if files[GUIDANCE] else ""
     receipt = stages.checksum([files, entries[paths[0]]])
-    return Project(tuple(argv), cwd, workflow, tuple(jobs), changelog, tuple(states), guidance, receipt, selector)
+    return Project(argv, cwd, workflow, tuple(jobs), changelog, tuple(states), guidance, receipt, selector, checks)
 
 
 def protected(path):
