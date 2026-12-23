@@ -200,7 +200,7 @@ class ConfiguredProjects(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "Stale archive|stale wrapper"):
                         w.verify_checks(state, result, [], dict(units, head=base), extras)
                     self.assertFalse(w.allowed_paths([workflow], [workflow], "guarded"))
-                    state, published_body = self.recover_published(folder, state, ticket, subject, result, drift)
+                    state, published_body = self.recover_published(folder, state, ticket, subject, result, drift, repo)
 
                 with chdir(repo):
                     w.git("merge", "--no-ff", "--no-edit", state["branch"])
@@ -215,7 +215,7 @@ class ConfiguredProjects(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "Project configuration or target changed"):
                         w.project_contract(state, base=w.head())
 
-    def recover_published(self, folder, state, ticket, subject, result, drift):
+    def recover_published(self, folder, state, ticket, subject, result, drift, repo):
         url = "https://github.com/fixture/project/pull/1"
         state.update(phase="publish", verified=state["head"], number=1, url=url,
                      prEvidence=w.digest("sealed PR"), local=result["local"],
@@ -282,7 +282,18 @@ class ConfiguredProjects(unittest.TestCase):
             self.assertEqual(state, scheduler.read(folder))
             w.workflow(folder, args)
             archive.assert_called_once()
-        fresh = scheduler.read(folder)
+            fresh = scheduler.read(folder)
+            self.check_recovery(state, fresh, pull, drift, phases, review)
+            if drift == "archive_environment":
+                phases.clear()
+                archive.reset_mock()
+                self.advance_target(repo, folder, args, fresh, pull, subject)
+                self.assertEqual(phases, ["verification", "delivery"])
+                archive.assert_called_once()
+                fresh = scheduler.read(folder)
+        return fresh, pull["body"]
+
+    def check_recovery(self, state, fresh, pull, drift, phases, review):
         self.assertEqual(fresh["phase"], "publish")
         self.assertEqual(fresh["verified"], state["head"])
         self.assertEqual(fresh["number"], 1)
@@ -296,7 +307,49 @@ class ConfiguredProjects(unittest.TestCase):
             self.assertNotEqual(fresh["stages"]["verification-review"]["input"], review["input"])
         self.assertNotEqual(fresh["stages"]["archive-units"]["input"], state["stages"]["archive-units"]["input"])
         self.assertTrue(w.current_archive(fresh, w.project_contract(fresh)))
-        return fresh, pull["body"]
+
+    def advance_target(self, repo, folder, args, state, pull, subject):
+        with chdir(repo):
+            self.write("notes.md", "Independent target update\n")
+            w.git("add", "notes.md")
+            w.git("commit", "-m", "Update notes")
+            w.git("push", "origin", state["target"])
+            latest = w.head()
+        # A stale PR response must not let tool drift erase the published checkpoint.
+        with patch.object(w, "archive_environment", return_value="changed again"):
+            with self.assertRaisesRegex(RuntimeError, "Published target changed"):
+                w.workflow(folder, args)
+        self.assertEqual(state, scheduler.read(folder))
+        pull["baseRefOid"] = latest
+        with self.assertRaisesRegex(RuntimeError, "Published target changed"):
+            w.workflow(folder, args)
+        self.assertEqual(state, scheduler.read(folder))
+
+        w.git("merge", "--no-ff", "-m", subject, pull["baseRefOid"])
+        with self.assertRaisesRegex(RuntimeError, "matching open"):
+            w.workflow(folder, args)
+        pull["headRefOid"] = w.head()
+        with patch.dict(pull, body="external edit"), self.assertRaisesRegex(RuntimeError, "PR evidence"):
+            w.workflow(folder, args)
+        with patch.dict(pull, baseRefOid=state["base"]), self.assertRaisesRegex(RuntimeError, "reviewed base"):
+            w.workflow(folder, args)
+        with patch.object(w, "git", side_effect=lambda *argv: "different" if argv[0] == "merge-tree"
+                          else w.run("git", *argv)), self.assertRaisesRegex(RuntimeError, "clean merge"):
+            w.workflow(folder, args)
+        self.assertEqual(state, scheduler.read(folder))
+
+        w.workflow(folder, args)
+        fresh = scheduler.read(folder)
+        self.assertEqual(fresh["phase"], "publish")
+        self.assertEqual(fresh["number"], state["number"])
+        self.assertEqual(fresh["approval"], state["approval"])
+        self.assertEqual(fresh["base"], pull["baseRefOid"])
+        self.assertEqual(fresh["verified"], pull["headRefOid"])
+        self.assertEqual(fresh["prEvidence"], w.digest(pull["body"]))
+        self.assertNotIn("revalidatingPR", fresh)
+        for name in ("verification-review", "archive-units"):
+            self.assertNotEqual(fresh["stages"][name]["input"], state["stages"][name]["input"])
+        self.assertTrue(w.current_archive(fresh, w.project_contract(fresh)))
 
     def check_merge(self, folder, state, ticket, done, workflow, names, subject, merge, published_body):
         head, base = state["head"], state["base"]
