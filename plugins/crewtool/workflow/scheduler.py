@@ -160,6 +160,9 @@ def worker(root, a):
             w.require(s["phase"] in w.ACTIVE | {"done"} and a.value == s.get("approval")
                       and getattr(a, "tier", None) in (None, s.get("decision", {}).get("tier")),
                       "Wrong version or blocked")
+            if getattr(a, "rework", False):
+                w.require(any(entry.get("cleanApproval") == a.value for entry in s.get("reworkHistory", ())),
+                          "Approval is already saved. Use rework to correct the current unpublished implementation.")
             a = SimpleNamespace(**dict(vars(a), action="resume", value=None))
         if not s or s["phase"] == "queued":
             w.require(a.action in ("/project-plan", "wake", "resume"), "Still queued")
