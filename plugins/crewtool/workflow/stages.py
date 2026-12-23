@@ -5,10 +5,16 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+
+if __package__:
+    from .project_schema import ARCHIVE_CHECK_NAME
+else:
+    from project_schema import ARCHIVE_CHECK_NAME
 
 
 MAX_ATTEMPTS = 2
@@ -45,6 +51,11 @@ class StageFailed(RuntimeError):
         self.action = action
         self.persistent = persistent
         self.category = category
+
+
+def stage_allowed(phase, name):
+    return name in PHASE_STAGES.get(phase, ()) or (
+        phase == "verification" and re.fullmatch("archive-check-" + ARCHIVE_CHECK_NAME, name) is not None)
 
 
 def checksum(data):
@@ -117,7 +128,7 @@ class Recovery:
             return
         status = self.state.get("stages", {}).get(self.retry, {}).get("status")
         pending = self.state.get("stageFailures", {}).get(self.retry)
-        if self.retry not in PHASE_STAGES.get(phase, ()) or not (pending or status in ("failed", "running")):
+        if not stage_allowed(phase, self.retry) or not (pending or status in ("failed", "running")):
             raise StageFailed(f"{self.retry} is not awaiting a retry in the {phase} phase.")
 
     def require_retry_reached(self):

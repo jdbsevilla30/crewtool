@@ -50,6 +50,26 @@ Use an existing workflow filename under `.github/workflows/` and distinct displa
 
 The host runs the literal `test` arguments from a clean Git archive. Set `cwd` to a tracked directory for a nested project. A project needing dependencies must include locked setup in its own test entry point. The command must emit evidence and return zero. Optional `changelog` identifies the release notes file. Optional `.crewtool/project.md` supplies project guidance. The three state names designate unstarted, started and completed Linear states in that order. The defaults are Ready for AI, In Progress and Done.
 
+Publish an optional `checks` object in the same manifest for independently recorded suites, builds, or benchmark comparisons. Each entry has a unique name and a literal `command` argument array distinct from the other commands and `test`. Optional `cwd` defaults to the archive root.
+
+```json
+{
+  "checks": {
+    "stages": {
+      "command": ["python", "-B", "-m", "unittest", "discover", "-s", "workflow", "-p", "test_stages.py"],
+      "cwd": "plugins/crewtool"
+    },
+    "launcher": {
+      "command": ["python", "-B", "-m", "unittest", "discover", "-s", "tests"]
+    }
+  }
+}
+```
+
+For a comparison, publish a check whose script reads the optional `CREWTOOL_BASELINE` directory and emits the commands, counts, and comparison results that reviewers need. Set its `baseline` to the full commit SHA of a published target ancestor. Crewtool extracts that commit separately, and provides `CREWTOOL_SOURCE_REVISION` and `CREWTOOL_BASELINE_REVISION` so the script can identify both inputs. Each check runs from a fresh archive with a private home and must return zero and emit evidence. Keep acceptance observations in the output, including benchmark targets and any missed thresholds.
+
+Checks are required by default. Set `required` to `false` for a benchmark or other check used only by some tickets. Planning selects the relevant optional checks by name, and the exact approval binds that selection. The approval review displays the required and selected checks. The runner records them independently and supplies their results to the verification reviewer. A matching successful check is reused on resume. After correcting a transient failure, retry the checkpoint with `workflow resume KEY --retry-stage archive-check-NAME`. Changes to the published contract require the project's normal replan and exact-version approval. Publish the contract before starting dependent ticket reviews.
+
 ```text
 python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" enable --profile configured --target trunk
 python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" workflow preflight EX-1

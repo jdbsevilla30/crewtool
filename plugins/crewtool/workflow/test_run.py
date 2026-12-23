@@ -60,7 +60,10 @@ class ConfiguredRuntimeTests(unittest.TestCase):
     def test_replan_recovers_an_interrupted_fast_forward_and_requires_fresh_approval(self):
         self.run_configured_ticket(replan=True)
 
-    def run_configured_ticket(self, *, replan=False):
+    def test_required_archive_checks_reach_review_and_delivery_after_retry(self):
+        self.run_configured_ticket(additional=True)
+
+    def run_configured_ticket(self, *, replan=False, additional=False):
         implementation_blocked = replan
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -82,6 +85,27 @@ class ConfiguredRuntimeTests(unittest.TestCase):
         Path("probe.py").write_text("print('old')\n")
         w.git("add", ".")
         w.git("commit", "-m", "Fixture")
+        if additional:
+            baseline = w.head()
+            Path("checks").mkdir()
+            Path("checks/compare.py").write_text(
+                "import os\nfrom pathlib import Path\n"
+                "assert Path(os.environ['CREWTOOL_BASELINE'], 'probe.py').read_text().strip() == \"print('old')\"\n"
+                "assert Path('../probe.py').read_text().strip() == \"print('verified probe')\"\n"
+                f"assert os.environ['CREWTOOL_BASELINE_REVISION'] == '{baseline}'\n"
+                "assert len(os.environ['CREWTOOL_SOURCE_REVISION']) == 40\n"
+                "assert 'LINEAR_API_KEY' not in os.environ\n"
+                "print('matched comparison')\n",
+                encoding="utf8")
+            config["checks"] = {
+                "standalone": {"command": ["python", "-B", "-c", "print('standalone passed')"]},
+                "comparison": {"command": ["python", "-B", "compare.py"], "cwd": "checks",
+                               "baseline": baseline, "required": False},
+                "unselected": {"command": ["python", "-B", "unexpected.py"], "required": False},
+            }
+            Path(".crewtool/project.json").write_text(json.dumps(config))
+            w.git("add", ".")
+            w.git("commit", "-m", "Publish required evidence checks")
         base = w.head()
         remote = root / "remote.git"
         w.git("clone", "--bare", ".", str(remote))
@@ -96,6 +120,17 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                      state=dict(name="Todo", type="unstarted"), team=dict(states=dict(nodes=states)))
         folder = repo / ".git/ticket-runs" / key
         phases = []
+        archive_calls = []
+        archive = w.archive_units
+
+        def run_archive(revision, *args, **kwargs):
+            check = kwargs.get("check")
+            name = check.name if check else "units"
+            if additional and name == "comparison" and name not in archive_calls:
+                archive_calls.append(name)
+                raise w.stages.StageFailed("Fixture interrupted before comparison", category="timeout")
+            archive_calls.append(name)
+            return archive(revision, *args, **kwargs)
 
         def update(_query, **values):
             self.assertEqual(values["state"], "started")
@@ -114,6 +149,8 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 result.update(report="AC1 probe", paths=["probe.py"], criteria=["AC1"],
                               units=True, hosted=True, impact="logic", reason="Probe behavior",
                               render="", interaction="")
+                if additional:
+                    result["archiveChecks"] = ["comparison"]
             if phase in ("implementation", "verification"):
                 self.assertEqual(job["approval"], scheduler.read(folder)["approval"])
                 result["context"] = dict(inspected=["probe.py"], dependencies=[], symbols=[],
@@ -130,6 +167,17 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 self.assertIn("verified probe", job["archiveUnits"]["lines"])
                 result.update(report="Changelog: skip - no project changelog",
                               checks=[dict(id="AC1", command="python -B probe.py", result="verified probe")])
+                if additional:
+                    checks = job["archiveChecks"]
+                    self.assertEqual([entry["name"] for entry in checks], ["standalone", "comparison"])
+                    self.assertEqual({entry["head"] for entry in checks}, {job["head"]})
+                    self.assertEqual(checks[1]["baseline"], baseline)
+                    self.assertEqual(checks[1]["cwd"], "checks")
+                    for entry, line in zip(checks, ("standalone passed", "matched comparison")):
+                        self.assertIn(line, entry["lines"])
+                        result["checks"].append(dict(id="AC1", command=entry["command"], result=line))
+                else:
+                    self.assertNotIn("archiveChecks", job)
             events = [dict(type="thread.started", thread_id=f"{phase}-{len(phases)}"),
                       dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(result))),
                       dict(type="turn.completed")]
@@ -149,6 +197,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             patch.object(w, "linear", side_effect=update) as linear,
             patch.object(w, "prepare_worker", return_value=(["fixture"], {})),
             patch.object(w, "execute_session", side_effect=execute),
+            patch.object(w, "archive_units", side_effect=run_archive),
             patch.object(w, "scan", return_value=None) as scan,
             patch.object(w, "publish") as publish,
         ):
@@ -156,6 +205,10 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             invoke("/project-plan")
             state = scheduler.read(folder)
             self.assertEqual(state["phase"], "review")
+            if additional:
+                self.assertEqual(state["plan"]["archiveChecks"], ["comparison"])
+                alternative = dict(state, plan=dict(state["plan"], archiveChecks=[]))
+                self.assertNotEqual(w.brief_version(alternative, "AC1 probe", ["AC1"]), state["version"])
             with self.assertRaisesRegex(RuntimeError, "Wrong version"):
                 invoke("approve", "stale", "guarded")
             with self.assertRaises(RuntimeError):
@@ -230,7 +283,16 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 invoke("approve", review["version"])
                 expected_phases = ["planning", "implementation", *expected_phases]
             else:
-                invoke("approve", state["version"], "guarded")
+                if additional:
+                    with self.assertRaisesRegex(RuntimeError, "Fixture interrupted before comparison"):
+                        invoke("approve", state["version"], "guarded")
+                    self.assertEqual(phases, ["planning", "implementation"])
+                    self.assertEqual(scheduler.read(folder)["stages"]["archive-check-comparison"]["status"], "failed")
+                    publish.assert_not_called()
+                    invoke("resume", "--retry-stage", "archive-check-comparison")
+                    self.assertEqual(archive_calls, ["units", "standalone", "comparison", "comparison"])
+                else:
+                    invoke("approve", state["version"], "guarded")
                 target = base
             state = scheduler.read(folder)
             self.assertEqual(phases, expected_phases)
@@ -244,6 +306,18 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             linear.assert_called_once()
             scan.assert_called_once()
             publish.assert_called_once()
+            if additional:
+                local = state["local"]
+                self.assertEqual(len(local["checks"]), 3)
+                self.assertTrue(w.local_host_evidence(state, local, "guarded", ["probe.py"]))
+                self.assertFalse(w.local_host_evidence(
+                    state, dict(local, checks=local["checks"][:-1]), "guarded", ["probe.py"]))
+                stale = deepcopy(local)
+                stale["checks"][-1]["archiveHead"] = baseline
+                self.assertFalse(w.local_host_evidence(state, stale, "guarded", ["probe.py"]))
+                stale["checks"][-1]["archiveHead"] = state["head"]
+                stale["checks"][-1]["inputDigest"] = "wrong"
+                self.assertFalse(w.local_host_evidence(state, stale, "guarded", ["probe.py"]))
 
     def test_loader_reads_only_the_named_revision(self):
         import project
@@ -295,6 +369,16 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                              ("jobs", ["Tests", "Tests"]), ("workflow", "missing.yml")):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 project.load(commit(dict(nested, **{field: value})))
+        for value in (
+            {"../invalid": {"command": ["python", "-V"]}},
+            {"duplicate": {"command": nested["test"]}},
+            {"invalid": {"command": ["python", "-V"], "required": "false"}},
+            {"mutable": {"command": ["python", "-V"], "baseline": "main"}},
+        ):
+            with self.subTest(checks=value), self.assertRaises(ValueError):
+                schema.serialize_project(dict(nested, checks=value))
+        with self.assertRaisesRegex(ValueError, "repository-relative"):
+            project.load(commit(dict(nested, checks={"outside": {"command": ["python", "-V"], "cwd": "../outside"}})))
 
     def test_model_routes_use_host_configuration_and_preserve_budget(self):
         import routing
