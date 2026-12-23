@@ -3,5 +3,20 @@
   "cwd": "plugins/crewtool",
   "workflow": "crewtool-checks.yml",
   "jobs": ["Crewtool tests"],
-  "linearStates": ["Todo", "In Progress", "Done"]
+  "linearStates": ["Todo", "In Progress", "Done"],
+  "checks": {
+    "stages": {
+      "command": ["python", "-B", "-m", "unittest", "discover", "-s", "workflow", "-p", "test_stages.py"],
+      "cwd": "plugins/crewtool"
+    },
+    "launcher": {
+      "command": ["python", "-B", "-m", "unittest", "discover", "-s", "tests"]
+    },
+    "workflow-benchmark": {
+      "command": ["python", "-B", "workflow/compare_workflow.py"],
+      "cwd": "plugins/crewtool",
+      "baseline": "09859a49d8df27b39a43a9e8d0fb84b251a1ddff",
+      "required": false
+    }
+  }
 }
