@@ -590,10 +590,13 @@ class GuardedVerification(unittest.TestCase):
             self.recovery.reconcile("verification-review", inputs, review)
             self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), units)
             self.tasks["planning-review"] = ("advanced", {})
-            self.routes["lightweight"] = (w.routing.Route("chatgpt", "other", "low"),)
-            w.restore_verification(None, s)
-            self.assertEqual(s["phase"], "delivery")
-            self.assertTrue(w.current_archive(s, config))
+            self.routes["lightweight"] = (w.routing.Route("claude", "other", "low"),)
+            with (patch.dict(os.environ, CLAUDE_BIN=sys.executable, CLAUDE_CONFIG_DIR="unused"),
+                  patch.object(w.providers.ADAPTERS["claude"], "executable") as unused):
+                w.restore_verification(None, s)
+                self.assertEqual(s["phase"], "delivery")
+                self.assertTrue(w.current_archive(s, config))
+                unused.assert_not_called()
 
             with patch.dict(self.limits, ticket_units=24):
                 self.assertIsNone(w.current_review(s))
@@ -607,6 +610,54 @@ class GuardedVerification(unittest.TestCase):
             self.recovery.run("verification-review", w.configured_review_inputs(s, "agent"), lambda: review)
             self.assertTrue(w.current_review(s))
             self.assertIsNone(w.current_archive(s, config))
+
+    def test_worker_drift_invalidates_review_and_dependent_archive(self):
+        s, config = self.state, self.config
+        s.update(phase="delivery", verified=s["head"])
+        self.routes["advanced"] = (w.routing.Route("claude", "fallback", "high"),)
+        review = dict(ok=True, report="checked", observations=[dict(id="AC1", command=config.command)])
+        units = dict(unit_result(s["head"], "Ran 1 test in 1s\nOK"), command=config.command)
+        with (patch.dict(os.environ, CODEX_BIN=sys.executable, CLAUDE_BIN=sys.executable,
+                         CODEX_HOME="fixture-home", CLAUDE_CONFIG_DIR="fixture-settings"),
+              patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "agent_environment", return_value="agent"),
+              patch.object(w, "archive_environment", return_value="sdk"),
+              patch.object(w.stages, "tool_identity", wraps=w.stages.tool_identity) as identity,
+              patch.object(w, "save")):
+            inputs = w.configured_review_inputs(s, "agent")
+            self.assertNotIn("fixture-settings", str(inputs))
+            self.assertNotIn(repr(sys.executable), str(inputs))
+            self.recovery.reconcile("verification-review", inputs, review)
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), units)
+            self.assertTrue(w.current_archive(s, config))
+            for key, value in (("CODEX_BIN", "absent-codex.exe"), ("CLAUDE_BIN", "absent-claude.exe"),
+                               ("CODEX_HOME", "other-home"),
+                               ("CLAUDE_CONFIG_DIR", "other-settings")):
+                with self.subTest(key=key), patch.dict(os.environ, {key: value}):
+                    self.assertIsNone(w.current_review(s))
+                    self.assertIsNone(w.current_archive(s, config))
+            self.assertTrue(w.current_archive(s, config))
+            identity.return_value = [sys.executable, 123, 456]
+            w.restore_verification(None, s)
+            self.assertEqual(s["phase"], "verification")
+            self.assertNotIn("verified", s)
+            self.assertIsNone(w.current_review(s))
+            self.recovery.run("verification-review", w.configured_review_inputs(s, "agent"), lambda: review)
+            self.assertTrue(w.current_review(s))
+            self.assertIsNone(w.current_archive(s, config))
+
+    def test_unavailable_fallback_is_recorded_without_probing_workers(self):
+        self.routes["advanced"] = (w.routing.Route("claude", "fallback", "high"),)
+        choice = w.worker_selection("verification-review", self.state, None, w.routing_config())
+        missing = w.stages.StageFailed("absent", category="configuration")
+        with (patch.dict(os.environ, CODEX_BIN=sys.executable, CLAUDE_BIN=sys.executable),
+              patch.object(w.providers, "probe") as probe):
+            with patch.object(w.providers.ADAPTERS["claude"], "executable", side_effect=missing):
+                receipt = w.review_worker_receipt(choice)
+                self.assertEqual(receipt, w.review_worker_receipt(choice))
+            self.assertNotEqual(receipt, w.review_worker_receipt(choice))
+            probe.assert_not_called()
 
     def test_review_replays_the_ticket_relation_floor_without_fetching_the_ticket(self):
         s, config = self.state, self.config

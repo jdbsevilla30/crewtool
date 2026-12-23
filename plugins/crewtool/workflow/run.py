@@ -2995,6 +2995,26 @@ def stage_recovery(folder, s, retry=None):
     return stages.Recovery(folder, s, save, redact, retry, progress=progress)
 
 
+def review_worker_receipt(selection):
+    """Fingerprint eligible workers without launching them or storing their settings."""
+    routes, _ = selection
+    adapters = {route.adapter.name: route.adapter for choices in routes.values() for route in choices}
+    path = child_env()["PATH"]
+    workers = {}
+    for name, adapter in adapters.items():
+        try:
+            executable = adapter.executable()
+        except stages.StageFailed as error:
+            # An unavailable fallback must not prevent the primary route from running.
+            if error.category != "configuration":
+                raise
+            executable = None
+        binary = shutil.which(executable, path=path) if executable else None
+        settings = {key: os.getenv(key) for key in adapter.environment_keys}
+        workers[name] = [executable, stages.tool_identity(binary), settings]
+    return stages.checksum(workers)
+
+
 def configured_review_inputs(s, environment, choice=None):
     # Delivery adds a verification digest after the review was recorded.
     config = project_contract(s)
@@ -3003,7 +3023,7 @@ def configured_review_inputs(s, environment, choice=None):
     if choice is None:
         choice = worker_selection("verification-review", s, None, routing_config())
     return stage_input(dict(s, phase="verification", verification=None), environment, diagnostics,
-                       routing_receipt(choice))
+                       routing_receipt(choice), review_worker_receipt(choice))
 
 
 def restore_verification(folder, s):
