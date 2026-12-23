@@ -13,6 +13,8 @@ Use a separate worktree for each implementation. For a Crewtool ticket, make edi
 
 For configured projects, require Guarded verification and manual merge. Report the archive result and each required hosted job for the reviewed revision. Follow the [configured project guide](../../workflow/usage.md#configured-projects) when the target or its verification contract changes.
 
+Keep the final archive pending during configured review. The host joins isolated diagnostics, stops on findings and records the full suite after review succeeds. Report the original source of reused diagnostics separately. Require the final reviewed revision, successful hosted checks and a confirmed merge before reporting completion. See [configured verification](../../workflow/usage.md#configured-guarded-verification).
+
 Use the [replanning guide](../../workflow/usage.md#replanning-after-a-prerequisite-merge) when a configured ticket stops before any implementation edits and the missing prerequisite lands on the published target. Present the new exact review before seeking approval.
 
 Use workflow status KEY for a read-only checkpoint report. For a pending review, use workflow approve KEY FULL_VERSION TIER only with the user's explicit approval of that exact version and eligible tier. Resume across conversations with the saved decision and preserve the wrapper's gates. Use the reported recovery action and retry only the named stage after correcting its cause. Escalate an exhausted checkpoint with its observed failure and next action. Obtain explicit tier approval and use the wrapper for ticket implementation and publication. Checkout enrollment is a separate operator command. Report the observed state, verification and PR evidence the wrapper returned.

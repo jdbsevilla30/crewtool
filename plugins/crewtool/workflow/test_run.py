@@ -6,6 +6,7 @@ import json
 import io
 import os
 from pathlib import Path
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -13,7 +14,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import patch
 from types import SimpleNamespace
 import run as w
@@ -57,10 +58,16 @@ class ConfiguredRuntimeTests(unittest.TestCase):
     def test_configured_runner_uses_guarded_routes_and_archived_evidence(self):
         self.run_configured_ticket()
 
+    def test_localized_finding_precedes_the_only_full_suite(self):
+        self.run_configured_ticket(scenario="localized")
+
+    def test_unrelated_correction_still_needs_the_final_suite(self):
+        self.run_configured_ticket(scenario="unrelated")
+
     def test_replan_recovers_an_interrupted_fast_forward_and_requires_fresh_approval(self):
         self.run_configured_ticket(replan=True)
 
-    def run_configured_ticket(self, *, replan=False):
+    def run_configured_ticket(self, *, replan=False, scenario="normal", baseline=False):
         implementation_blocked = replan
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -80,6 +87,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                       linearStates=["Todo", "Building", "Shipped"])
         Path(".crewtool/project.json").write_text(json.dumps(config))
         Path("probe.py").write_text("print('old')\n")
+        Path("notes.md").write_text("old\n")
         w.git("add", ".")
         w.git("commit", "-m", "Fixture")
         base = w.head()
@@ -111,7 +119,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             result = dict(ok=True, paths=[], report="Verified probe", escalation="")
             if phase == "planning":
                 self.assertEqual(job["availableTiers"], ["guarded"])
-                result.update(report="AC1 probe", paths=["probe.py"], criteria=["AC1"],
+                result.update(report="AC1 probe", paths=["probe.py", "notes.md"], criteria=["AC1"],
                               units=True, hosted=True, impact="logic", reason="Probe behavior",
                               render="", interaction="")
             if phase in ("implementation", "verification"):
@@ -124,12 +132,24 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                     result.update(ok=False, report="Published baseline lacks the prerequisite")
                     result["context"].update(blocker="dependencies", resolution="Publish prerequisite")
                 else:
-                    Path("probe.py").write_text("print('verified probe')\n")
-                    result.update(report="Commit: Test the probe (EX-7)", paths=["probe.py"])
+                    paths = ["probe.py"]
+                    if job["reviewDraft"]:
+                        paths = ["notes.md" if scenario == "unrelated" else "probe.py"]
+                    else:
+                        Path("probe.py").write_text("print('verified probe')\n")
+                    result.update(report="Commit: Test the probe (EX-7)", paths=paths)
             if phase == "verification":
-                self.assertIn("verified probe", job["archiveUnits"]["lines"])
+                if baseline:
+                    self.assertIn("verified probe", job["archiveUnits"]["lines"])
+                else:
+                    self.assertNotIn("archiveUnits", job)
+                    self.assertEqual(job["pendingArchive"]["command"], "python -B probe.py")
                 result.update(report="Changelog: skip - no project changelog",
-                              checks=[dict(id="AC1", command="python -B probe.py", result="verified probe")])
+                              checks=[dict(id="AC1", command="python -B probe.py",
+                                           result="verified probe" if baseline else "")])
+                if scenario != "normal" and phases.count(phase) == 1:
+                    result.update(ok=False, report="Review finding")
+                    result["context"].update(blocker="application", resolution="Correct fixture")
             events = [dict(type="thread.started", thread_id=f"{phase}-{len(phases)}"),
                       dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(result))),
                       dict(type="turn.completed")]
@@ -149,6 +169,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             patch.object(w, "linear", side_effect=update) as linear,
             patch.object(w, "prepare_worker", return_value=(["fixture"], {})),
             patch.object(w, "execute_session", side_effect=execute),
+            patch.object(w, "archive_units", wraps=w.archive_units) as archive,
             patch.object(w, "scan", return_value=None) as scan,
             patch.object(w, "publish") as publish,
         ):
@@ -229,6 +250,20 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 implementation_blocked = False
                 invoke("approve", review["version"])
                 expected_phases = ["planning", "implementation", *expected_phases]
+            elif scenario != "normal":
+                with self.assertRaisesRegex(RuntimeError, "Review finding"):
+                    invoke("approve", state["version"], "guarded")
+                failed = scheduler.read(folder)
+                self.assertEqual(archive.call_count, int(baseline))
+                self.assertNotIn("verified", failed)
+                tree = Path(failed["worktree"])
+                if scenario == "unrelated":
+                    (tree / "notes.md").write_text("clarification\n")
+                else:
+                    (tree / "probe.py").write_text("print('verified probe', flush=True)\n")
+                invoke("rework", state["version"])
+                expected_phases[3:3] = ["implementation", "verification"]
+                target = base
             else:
                 invoke("approve", state["version"], "guarded")
                 target = base
@@ -237,6 +272,10 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             self.assertEqual(state["phase"], "publish")
             self.assertEqual(state["status"], "Building")
             self.assertEqual(state["verified"], state["local"]["checks"][0]["archiveHead"])
+            self.assertEqual(state["local"]["checks"][0]["result"], "verified probe")
+            self.assertEqual(archive.call_count, 2 if baseline and scenario != "normal" else 1)
+            self.assertEqual(archive.call_args.args[0], state["head"])
+            self.assertEqual("local" in state["stages"]["verification-review"]["result"], baseline)
             self.assertEqual(state["head"], state["verified"])
             self.assertNotEqual(state["verified"], target)
             self.assertEqual(w.head(), target)
@@ -335,6 +374,160 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 providers.ADAPTERS["codex"].authenticate("fixture", {}, Path.cwd(), route)
         self.assertEqual(caught.exception.category, "provider")
         self.assertIn("login status", caught.exception.recommendation)
+
+
+class GuardedVerification(unittest.TestCase):
+    def setUp(self):
+        self.config = w.project.Project(w.implementation.CREW_SUITE, "plugins/crewtool",
+                                        "crewtool-checks.yml", ("Crewtool tests",), None,
+                                        w.project.LINEAR_STATES, "", "manifest")
+        self.state = dict(head="first", base="base", approval="approved", approvedDecision="guarded",
+                          worktree="assigned", criteria=["AC1"], phase="verification")
+        self.paths = ["plugins/crewtool/workflow/run.py"]
+        self.recovery = w.stages.Recovery(None, self.state, lambda *_: None, w.redact)
+
+    def test_select_only_known_diagnostics_and_widen_to_full(self):
+        select = w.implementation.focused_command
+        self.assertIn("Transcript", select(self.config, self.paths))
+        self.assertIn("test_stages.py", select(self.config, ["plugins/crewtool/workflow/stages.py"]))
+        for path in ("unknown.py", "requirements.txt", ".gitattributes", "new/test.py"):
+            self.assertIsNone(select(self.config, self.paths + [path]))
+        self.assertIsNone(select(replace(self.config, cwd="."), self.paths))
+        self.assertIsNone(select(replace(self.config, jobs=("Other",)), self.paths))
+
+    def test_diagnostic_inputs_include_modes_tests_and_unknown_dependencies(self):
+        tree = w.implementation.focused_tree
+        def fingerprint(*entries):
+            raw = "".join(item + "\0" for item in entries).encode()
+            with patch.object(w.policy, "git_bytes", return_value=raw):
+                return tree("ref")
+        src = "100644 blob a\trun.py"
+        original = fingerprint(src)
+        self.assertEqual(original, fingerprint(src, "100644 blob b\tREADME.md"))
+        for item in ("100755 blob b\tREADME.md", "100644 blob a\ttest_run.py",
+                     "100644 blob b\tunknown", "100644 blob c\tsetup.cfg"):
+            self.assertNotEqual(original, fingerprint(src, item))
+        self.assertNotEqual(original, fingerprint(src.replace("644", "755")))
+
+    def test_join_before_recording_and_keep_original_provenance(self):
+        started, release, finished = Event(), Event(), Event()
+        def run(head, *, config, focused):
+            self.assertTrue(focused)
+            started.set()
+            self.assertTrue(release.wait(5))
+            finished.set()
+            return dict(unit_result(head, "Ran 4 tests in 1s\nOK"), command=config.command)
+
+        def review():
+            self.assertTrue(started.wait(5))
+            self.assertNotIn("archive-focused", self.state.get("stages", {}))
+            release.set()
+            return dict(ok=False), [], None
+
+        def invoke(callback):
+            return w.reviewed_with_focus(None, self.state, self.config, self.paths, callback)[0]
+
+        with (patch.object(w, "stage_recovery", return_value=self.recovery),
+              patch.object(w, "check_checkout"), patch.object(w, "archive_environment", return_value="sdk"),
+              patch.object(w.implementation, "focused_tree", return_value="inputs") as tree,
+              patch.object(w, "archive_units", side_effect=run) as archive):
+            self.assertFalse(invoke(review)["ok"])
+            self.assertTrue(finished.is_set())
+            self.state.update(head="docs")
+            result = invoke(lambda: (dict(ok=True), [], None))
+            self.assertEqual(result["focused"]["sourceHead"], "first")
+            self.assertEqual(result["focused"]["appliedHead"], "docs")
+            archive.assert_called_once()
+            tree.return_value = "changed"
+            invoke(lambda: (dict(ok=True), [], None))
+            self.assertEqual(archive.call_count, 2)
+            tree.side_effect = ["new", "drift"]
+            with self.assertRaisesRegex(RuntimeError, "inputs changed"):
+                invoke(lambda: (dict(ok=True), [], None))
+            self.assertNotIn("archive-units", self.state["stages"])
+
+    def test_failed_or_stale_final_results_cannot_publish(self):
+        s, config = self.state, self.config
+        good = dict(unit_result(s["head"], "Ran 5 tests in 1s\nOK\n"), command=config.command)
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "archive_environment", return_value="sdk") as environment):
+            self.assertIsNone(w.current_archive(s, config))
+            self.assertTrue(w.successful_archive(s, config, dict(good, aggregated_output=(
+                "Ran 5 tests in 0.2s\r\n\r\nOK (skipped=1)\r\nbuffered fixture output\r\n"))))
+            for change in (dict(head="other"), dict(command="echo"), dict(status="failed"),
+                           dict(exit_code=1), dict(aggregated_output=" "),
+                           dict(aggregated_output="Ran 5 tests in 1s\nOK\nRan 0 tests in 1s\nOK")):
+                s.pop("stages", None)
+                self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config),
+                                        dict(good, **change))
+                self.assertIsNone(w.current_archive(s, config))
+            s.pop("stages")
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), good)
+            self.assertTrue(w.current_archive(s, config))
+            for key in ("head", "base", "approval", "approvedDecision", "worktree"):
+                with patch.dict(s, {key: "other"}):
+                    self.assertIsNone(w.current_archive(s, config))
+            self.assertIsNone(w.current_archive(s, replace(config, digest="other")))
+            environment.return_value = "new"
+            self.assertIsNone(w.current_archive(s, config))
+            environment.return_value = "sdk"
+            good["exit_code"] = 1
+            with self.assertRaisesRegex(w.stages.StageFailed, "stored evidence changed"):
+                w.current_archive(s, config)
+
+    def test_focus_failure_and_unresolved_findings_do_not_launch_final_checks(self):
+        with (patch.object(w, "stage_recovery", return_value=self.recovery),
+              patch.object(w, "check_checkout"), patch.object(w, "focused_inputs", return_value=["input"]),
+              patch.object(w, "project_contract", return_value=self.config),
+              patch.object(w, "archive_units", side_effect=w.stages.StageFailed(
+                  "failed regression", category="application")) as archive):
+            with self.assertRaisesRegex(w.stages.StageFailed, "failed regression"):
+                w.reviewed_with_focus(None, self.state, self.config, self.paths, lambda: (dict(ok=True), [], None))
+            self.assertNotIn("stages", self.state)
+            with self.assertRaisesRegex(RuntimeError, "Resolve review findings"):
+                w.final_verification(self.state, self.recovery, dict(ok=False), self.paths)
+            archive.assert_called_once()
+            self.assertTrue(archive.call_args.kwargs["focused"])
+
+    def test_hosted_identity_and_merge_cannot_replace_local_evidence(self):
+        s = self.state
+        s.update(number=1, verified="first", phase="closing", mergeSHA="merge")
+        checks, responses = hosted_fixture(s["base"], s["head"], self.config)
+        merged = dict(state="MERGED", mergeCommit=dict(oid="merge"), statusCheckRollup=checks)
+        jobs = responses["/actions/runs/42/jobs?filter=latest"]["jobs"]
+        with (patch.object(w, "project_contract", return_value=self.config),
+              patch.object(w, "api", side_effect=lambda state, path: responses[path]),
+              patch.object(w, "archive_environment", return_value="sdk"),
+              patch.object(w, "observe", return_value=merged), patch.object(w, "approved"),
+              patch.object(w, "transition") as transition):
+            self.assertTrue(w.hosted_revision(s, merged))
+            for update in (dict(head_sha="stale"), dict(conclusion="failure"), dict(run_id=41),
+                           dict(name="Other"), dict(html_url="different")):
+                with patch.dict(jobs[0], update):
+                    self.assertFalse(w.hosted_revision(s, merged))
+            with self.assertRaisesRegex(RuntimeError, "final archive"):
+                w.close(None, s, self.recovery)
+            transition.assert_not_called()
+
+    def test_resume_invalidates_only_from_the_first_changed_stage(self):
+        s = self.state
+        s.update(phase="delivery", verified="first", verification="report", local={})
+        with (patch.object(w, "project_contract", return_value=self.config),
+              patch.object(w, "archive_environment", return_value="old") as env,
+              patch.object(w, "agent_environment", return_value="review"),
+              patch.object(w, "configured_review_inputs", return_value=["review"]),
+              patch.object(w, "save")):
+            self.recovery.reconcile("verification-review", ["review"], dict(ok=True))
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, self.config),
+                                    dict(unit_result("first", "Ran 1 test in 1s\nOK"), command=self.config.command))
+            w.restore_verification(None, s, self.recovery)
+            self.assertEqual(s["phase"], "delivery")
+            env.return_value = "new"
+            w.restore_verification(None, s, self.recovery)
+            self.assertEqual(s["phase"], "verification")
+            self.assertNotIn("verified", s)
+            self.assertIsNotNone(self.recovery.completed("verification-review", ["review"]))
+            self.assertIsNone(w.current_archive(s, self.config))
 
 
 class CapabilityContractTests(unittest.TestCase):
@@ -1059,13 +1252,22 @@ class Transcript(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
+        # Seed only immutable fixture content. Every test gets independent files,
+        # refs, index, config, remote and worktree registrations.
         tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.addCleanup(os.chdir, Path.cwd())
-        self.primary = Path(tmp.name).resolve() / "repo"
-        self.primary.mkdir()
-        os.chdir(self.primary)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.seed = Path(tmp.name).resolve()
+        original = Path.cwd()
+        try:
+            os.chdir(cls.seed)
+            cls.populate()
+        finally:
+            os.chdir(original)
+
+    @staticmethod
+    def populate():
         w.git("init", "-b", "main")
         w.git("config", "user.email", "test@example.invalid")
         w.git("config", "user.name", "Test")
@@ -1076,18 +1278,27 @@ class Workflow(unittest.TestCase):
             (path / "SKILL.md").write_text(name)
         Path("workflow").mkdir()
         Path("workflow/usage.md").write_text("## Verification tiers")
-        self.ui = False
-        self.label = Path("src/Reporting/Client/main.tsx")
-        self.label.parent.mkdir(parents=True)
-        self.label.write_text("<h1>Old</h1>")
+        label = Path("src/Reporting/Client/main.tsx")
+        label.parent.mkdir(parents=True)
+        label.write_text("<h1>Old</h1>")
         w.git("add", ".")
         w.git("commit", "-m", "base")
         w.git("remote", "add", "origin", "https://github.com/test/example.git")
         w.git("update-ref", "refs/remotes/origin/main", w.head())
+        w.git("remote", "set-url", "--push", "origin", "https://github.com/test/example.git")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        self.primary = Path(tmp.name).resolve() / "repo"
+        shutil.copytree(self.seed, self.primary)
+        os.chdir(self.primary)
+        self.ui = False
+        self.label = Path("src/Reporting/Client/main.tsx")
         self.folder = self.primary / ".git/ticket-runs/EX-1"
         self.remote = self.primary.parent / "remote.git"
         w.git("clone", "--bare", ".", str(self.remote))
-        w.git("remote", "set-url", "--push", "origin", "https://github.com/test/example.git")
         w.git("remote", "set-url", "origin", str(self.remote))
         self.folder.mkdir(parents=True)
         self.issue = dict(
@@ -3023,7 +3234,9 @@ class ReplayRecovery(unittest.TestCase):
         s["worktree"] = str(Path.cwd())
 
         def git(*args):
-            return s["branch"] if args == ("branch", "--show-current") else self.git(*args)
+            if args[:2] == ("status", "--porcelain=v2"):
+                return f"# branch.oid {s['head']}\n# branch.head {s['branch']}"
+            return self.git(*args)
 
         with patch.multiple(w, check=self.check, ticket=lambda key: self.live,
                             git=git, head=lambda: s["head"], clean=lambda: None,

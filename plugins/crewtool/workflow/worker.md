@@ -36,13 +36,13 @@ When ready to commit, include one standalone `Commit: <subject>` line. Include t
 
 Independently inspect the complete base-to-head diff, including the changelog. Report one standalone `Changelog: updated` or `Changelog: skip - reason` and justify any omission.
 
-Map every acceptance ID to an observed check in `checks`. Cite the exact command from `archiveUnits.command` and a complete nonblank line from `archiveUnits.lines` for the criteria it covers. Run additional read-only checks where necessary. Keep the archive command with the host runner.
+Map every acceptance ID in `checks`. Inspect the tests to establish coverage. For each criterion covered by the published suite, use the exact `pendingArchive.command` and an empty result string. Include at least one such mapping. Explain the coverage and any limitations. The host fills these results from the successful final archive after review. Keep the command pending and never run it yourself. Focused diagnostics cannot establish final acceptance.
 
 For each additional check use the exact command passed to the shell and a complete nonblank output line from the latest successful attempt, including the original spacing. If the available evidence cannot establish acceptance, identify what remains unverified. Keep raw logs private.
 
 ## Publication assessment
 
-Include the change summary, risk, rollback, and evidence limitations in the verification report for the PR. Compare the approved brief, ticket link, commits, changelog, and observed checks with the actual change. Set `ok` to false for material discrepancies. Keep the secret scan and hosted checks pending until the wrapper records their results.
+Include the change summary, risk, rollback, and evidence limitations in the verification report for the PR. Compare the approved brief, ticket link, commits, changelog, and observed checks with the actual change. Set `ok` to false for material discrepancies. Keep the final archive, secret scan and hosted checks pending until the wrapper records their results.
 
 ## Delivery
 

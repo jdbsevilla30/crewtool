@@ -54,6 +54,52 @@ def changed_paths(base, head):
     return policy.git_bytes("diff", "--name-only", "--no-renames", "-z", base, head, "--").decode().split("\0")[:-1]
 
 
+# Extra diagnostics are limited to the published Crewtool unittest layout.
+# An unknown project or change goes straight to the complete configured gate.
+CREW_SUITE = ("python", "-B", "-m", "unittest", "discover", "-s", "workflow", "-p", "test_run.py")
+FOCUS = {
+    "run.py": ("GuardedVerification", "ManualReview", "MergeEvidence", "Transcript"),
+    "test_run.py": ("GuardedVerification", "ManualReview", "MergeEvidence", "Transcript"),
+    "implementation.py": ("GuardedVerification", "Transcript"),
+    "project.py": ("RosterConfiguration",),
+    "project_schema.py": ("ProjectSchemaTests", "RosterConfiguration"),
+}
+
+
+def focused_command(config, paths):
+    if (config.argv != CREW_SUITE or config.cwd != "plugins/crewtool"
+            or config.workflow != "crewtool-checks.yml" or config.jobs != ("Crewtool tests",)):
+        return None
+    names = set()
+    for path in paths:
+        if path in ("README.md", "CHANGELOG.md"):
+            continue
+        if not path.startswith("plugins/crewtool/workflow/"):
+            return None
+        name = path.removeprefix("plugins/crewtool/workflow/")
+        if name not in FOCUS and name not in ("stages.py", "test_stages.py"):
+            return None
+        names.add(name)
+    if names & {"stages.py", "test_stages.py"}:
+        return (*CREW_SUITE[:-1], "test_stages.py")
+    classes = sorted({cls for name in names for cls in FOCUS[name]})
+    if classes:
+        return (*CREW_SUITE, *(arg for cls in classes for arg in ("-k", cls)))
+    return None
+
+
+def focused_tree(revision):
+    """Keep all Git modes, tests, new files and unknown dependencies in the key."""
+    raw = policy.git_bytes("ls-tree", "-rz", revision)
+    entries = []
+    for item in raw.decode().split("\0")[:-1]:
+        metadata, path = item.split("\t", 1)
+        if path in ("README.md", "CHANGELOG.md") and metadata.startswith("100644 blob "):
+            continue
+        entries.append(item)
+    return stages.checksum(entries)
+
+
 HANDOFF_COUNTS = dict(inspected=40, dependencies=40, symbols=30, decisions=12, components=20)
 HANDOFF_ENTRY_CHARS = 240
 HANDOFF_NOTE_CHARS = 400
