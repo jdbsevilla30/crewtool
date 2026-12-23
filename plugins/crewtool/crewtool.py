@@ -60,7 +60,9 @@ def install_digest():
     paths.extend(PACKAGE / "workflow" / name for name in
                  ("run.py", "scheduler.py", "conventions.py", "tier_policy.py", "stages.py", "usage.md",
                   "project_schema.py", "project.py", "implementation.py", "routing.py", "providers.py",
-                  "telemetry.py", "worker.md"))
+                  "telemetry.py", "worker.md", "standards.py"))
+    paths.extend((PACKAGE / "setup").rglob("*.py"))
+    paths.extend((PACKAGE / "setup/templates").rglob("*.tmpl"))
     paths.extend((PACKAGE / ".github/workflows").glob("*.yml"))
     for directory in (".agents/skills", "profiles", "skills"):
         paths.extend((PACKAGE / directory).rglob("*.md"))

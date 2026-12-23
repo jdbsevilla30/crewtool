@@ -1,11 +1,13 @@
 """Local integration tests. No live issue, model, push or PR."""
 
+import base64
 import hashlib
 import json
 import io
 import os
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -614,18 +616,22 @@ def unit_result(head, output="1 passed\n"):
     return dict(command_event("npm test", output)["item"], head=head)
 
 
-def hosted_fixture(base, head):
+def hosted_fixture(base, head, config=None):
+    workflow = config.workflow if config else "conventions.yml"
+    names = config.jobs if config else ("conventions", "Automated tests")
     jobs = [dict(name=name, run_id=42, head_sha=head, status="completed", conclusion="success",
                  html_url=f"https://github.com/test/example/actions/runs/42/job/{i}")
-            for i, name in enumerate(("conventions", "Automated tests"), 1)]
+            for i, name in enumerate(names, 1)]
     checks = [dict(name=j["name"], detailsUrl=j["html_url"], status="COMPLETED",
                    conclusion="SUCCESS") for j in jobs]
     run = dict(id=42, event="pull_request", head_sha=head, status="completed",
                conclusion="success", display_title=f"PR 1 at {base}..{head}")
+    if config:
+        run["path"] = w.project.WORKFLOWS + workflow
     responses = {
-        f"/actions/workflows/conventions.yml/runs?event=pull_request&head_sha={head}&per_page=1":
+        f"/actions/workflows/{workflow}/runs?event=pull_request&head_sha={head}&per_page=1":
             dict(workflow_runs=[run]),
-        "/actions/runs/42/jobs?filter=latest": dict(total_count=2, jobs=jobs),
+        "/actions/runs/42/jobs?filter=latest": dict(total_count=len(jobs), jobs=jobs),
         "/commits/merge": dict(sha="merge", parents=[dict(sha=base), dict(sha=head)]),
     }
     return checks, responses
@@ -3057,6 +3063,430 @@ class ReplayRecovery(unittest.TestCase):
             self.assertEqual(record[key]["conclusion"], "failure")
             self.assertTrue(any("logDigest" in job for job in record[key]["jobs"].values()))
         self.assertEqual(record["replay"]["evidence"], replay_fixture.evidence(self.source, 91, 1, 12))
+
+
+class SetupScaffoldTests(unittest.TestCase):
+    python = dict(version=1, stack="configured", project=dict(
+        test=["python", "-B", "-m", "unittest", "discover", "-s", "tests"]))
+    node = dict(version=1, stack="configured", project=dict(test=["npm", "test"], cwd="apps/ui"))
+
+    def setUp(self):
+        with patch.object(w.sys, "path", [str(Path(__file__).resolve().parents[1]), *w.sys.path]):
+            from setup import scaffolds
+        self.generate = scaffolds.generate
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def snapshot(self):
+        return {path.relative_to(self.root).as_posix(): path.read_bytes()
+                for path in self.root.rglob("*") if path.is_file()}
+
+    def configured_archive(self, setup, name):
+        self.assertEqual(self.generate(self.root, setup), [])
+        files = self.snapshot()
+        self.assertEqual(self.generate(self.root, setup), [])
+        self.assertEqual(files, self.snapshot())
+        self.assertEqual(files["workflow/conventions.py"], Path(w.conventions.__file__).read_bytes())
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.root)
+        w.git("init", "-b", "main")
+        w.git("add", ".")
+        w.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+              "-c", "commit.gpgsign=false", "commit", "-m", "Initial setup")
+        revision = w.head()
+        config = w.project.load(revision)
+        self.assertEqual(config.argv, tuple(setup["project"]["test"]))
+        self.assertEqual(config.cwd, setup["project"].get("cwd", "."))
+        self.assertEqual(config.jobs, (name,))
+        workflow = files[w.project.WORKFLOWS + config.workflow].decode()
+        self.assertIn("working-directory: " + json.dumps(config.cwd) + "\n", workflow)
+        self.assertIn("run: " + config.command + "\n", workflow)
+        self.assertEqual(w.re.findall(r"^    name: (.+)$", workflow, w.re.M), list(config.jobs))
+        self.assertIn("on:\n  pull_request:\n", workflow)
+        self.assertNotIn("pull_request_target", workflow)
+        self.assertIn("permissions:\n  contents: read\n\njobs:", workflow)
+        self.assertNotIn("write", workflow)
+        self.assertIn("run-name: PR ${{ github.event.pull_request.number }} at "
+                      "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}\n",
+                      workflow)
+        self.assertIn("ref: ${{ github.event.pull_request.head.sha }}", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("fetch-depth: 0", workflow)
+        for key, field in (("PR_TITLE", "title"), ("HEAD_SHA", "head.sha"), ("BASE_SHA", "base.sha")):
+            self.assertIn(key + ": ${{ github.event.pull_request." + field + " }}", workflow)
+        self.assertIn("workflow/conventions.py --pr", workflow)
+        self.assertIn('gitleaks" git --redact --no-banner --log-opts "$BASE_SHA..$HEAD_SHA"', workflow)
+        actions = w.re.findall(r"uses: (.+)", workflow)
+        for action in actions:
+            self.assertRegex(action, r"^actions/[\w-]+@[a-f0-9]{40}$")
+        expected = ["actions/checkout", "actions/setup-python"]
+        if config.argv[0] == "npm":
+            expected.append("actions/setup-node")
+        self.assertEqual([action.split("@")[0] for action in actions], expected)
+        self.check_hosted_jobs(config, revision)
+        result = w.archive_units(revision, config=config)
+        self.assertEqual(result["command"], config.command)
+        self.assertEqual(result["exit_code"], 0)
+        print(f"Passed generated PR workflow and archive parity for {name}", flush=True)
+        return result["aggregated_output"]
+
+    def check_hosted_jobs(self, config, revision):
+        state = dict(base="a" * 40, verified=revision, number=1)
+        checks, responses = hosted_fixture(state["base"], revision, config)
+        pr = dict(state="OPEN", baseRefOid=state["base"], statusCheckRollup=checks)
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "api", side_effect=lambda _, path: responses[path])):
+            self.assertTrue(w.hosted_revision(state, pr))
+            result = responses["/actions/runs/42/jobs?filter=latest"]
+            result["jobs"].append(dict(result["jobs"][0]))
+            result["total_count"] += 1
+            self.assertFalse(w.hosted_revision(state, pr))
+
+    def test_python_root_clean_checkout(self):
+        output = self.configured_archive(self.python, "Python tests")
+        self.assertIn("Ran 1 test", output)
+        self.assertIn("OK", output)
+
+    def test_nested_node_lock_and_ci_parity(self):
+        output = self.configured_archive(self.node, "Node tests")
+        self.assertIn("npm ci --ignore-scripts --no-audit --no-fund && node --test", output)
+        self.assertIn("greeting", output)
+        lock = json.loads(w.git("show", "HEAD:apps/ui/package-lock.json"))
+        self.assertEqual(lock["lockfileVersion"], 3)
+        self.assertFalse((self.root / "package.json").exists())
+
+    def test_pending_stack_resumes_without_placeholder_ci(self):
+        pending = dict(version=1, stack="pending", project=dict(
+            self.node["project"], jobs=["Deferred"], workflow="later.yml"))
+        self.assertEqual(schema.publish_project(pending)["jobs"], ["Deferred"])
+        with patch.object(w.subprocess, "run", side_effect=AssertionError("Unexpected installation")):
+            self.assertEqual(self.generate(self.root, pending), [])
+            self.assertEqual(self.snapshot(), {})
+            self.assertEqual(self.generate(self.root, self.node), [])
+            configured = self.snapshot()
+            self.assertEqual(self.generate(self.root, pending), [])
+            self.assertEqual(self.generate(self.root, self.node), [])
+            self.assertEqual(self.snapshot(), configured)
+            self.assertNotIn(".github/workflows/later.yml", configured)
+            self.assertEqual(json.loads(configured[w.project.MANIFEST])["jobs"], ["Node tests"])
+
+    def test_rejects_invalid_contract_before_writes(self):
+        for change in (dict(cwd="../outside"), dict(cwd=".git/hooks"), dict(cwd="a//b"),
+                       dict(cwd="workflow/conventions.py"), dict(cwd="con/src"),
+                       dict(cwd="a/./b"), dict(workflow="nested/checks.yml"),
+                       dict(jobs=["Node tests", "Node tests"]), dict(jobs=["Missing"]),
+                       dict(linearStates=["Todo", "Todo", "Done"]),
+                       dict(test=["npm", "test", "--silent"]),
+                       dict(test=[*self.python["project"]["test"], "-v"])):
+            setup = dict(self.node, project=dict(self.node["project"], **change))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.generate(self.root, setup)
+            self.assertEqual(self.snapshot(), {})
+
+    def test_custom_projects_require_tests_and_locked_install(self):
+        directory = self.root / "apps/ui"
+        directory.mkdir(parents=True)
+        (directory / "sample.test.js").write_text("require('node:test')('sample', () => {})\n")
+        package = directory / "package.json"
+        lock = directory / "package-lock.json"
+        package.write_text(json.dumps(dict(scripts=dict(test="node --test"))))
+        with self.assertRaisesRegex(ValueError, "package-lock"):
+            self.generate(self.root, self.node, custom=True)
+        lock.write_text(json.dumps(dict(lockfileVersion=3, packages={"": {}})))
+        with self.assertRaisesRegex(ValueError, "npm ci"):
+            self.generate(self.root, self.node, custom=True)
+        script = "npm ci --ignore-scripts --no-audit --no-fund && node --test"
+        deps = {"example": "1.0.0"}
+        package.write_text(json.dumps(dict(scripts=dict(test=script), dependencies=deps)))
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.generate(self.root, self.node, custom=True)
+        lock.write_text(json.dumps(dict(lockfileVersion=3, packages={"": {"dependencies": deps}})))
+        with self.assertRaisesRegex(ValueError, "Missing locked"):
+            self.generate(self.root, self.node, custom=True)
+        lock.write_text(json.dumps(dict(lockfileVersion=3, packages={"": {}})))
+        package.write_text(json.dumps(dict(scripts=dict(test=script))))
+        shrinkwrap = directory / "npm-shrinkwrap.json"
+        shrinkwrap.write_bytes(lock.read_bytes())
+        with self.assertRaisesRegex(ValueError, "shrinkwrap"):
+            self.generate(self.root, self.node, custom=True)
+        shrinkwrap.unlink()
+        before = self.snapshot()
+        self.assertEqual(self.generate(self.root, self.node, custom=True), [])
+        for path, data in before.items():
+            self.assertEqual((self.root / path).read_bytes(), data)
+        self.assertFalse((directory / "index.js").exists())
+
+        other = self.root / "other"
+        setup = dict(self.python, project=dict(self.python["project"], cwd="src"))
+        with self.assertRaises(ValueError):
+            self.generate(other, setup, custom=True)
+        tests = other / "src/tests"
+        tests.mkdir(parents=True)
+        (tests / "test_existing.py").write_text("import unittest\n")
+        self.assertEqual(self.generate(other, setup, custom=True), [])
+        self.assertFalse((other / "src/app.py").exists())
+
+    def write_custom_node(self, root, entries):
+        directory = self.root / "apps/ui"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "sample.test.js").write_text("require('node:test')('sample', () => {})\n")
+        script = "npm ci --ignore-scripts --no-audit --no-fund && node --test"
+        package = dict(root, scripts=dict(test=script))
+        lock = dict(lockfileVersion=3, packages={"": root, **entries})
+        (directory / "package.json").write_text(json.dumps(package))
+        (directory / "package-lock.json").write_text(json.dumps(lock))
+
+    def test_custom_python_requires_discoverable_test_filename(self):
+        tests = self.root / "tests"
+        tests.mkdir()
+        for name in ("test-cache.py", "test_placeholder.py.txt", "Test_upper.py", "test_upper_extension.PY"):
+            (tests / name).write_text("pass", encoding="utf8")
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "Missing Python tests"):
+            self.generate(self.root, self.python, custom=True)
+        self.assertEqual(self.snapshot(), before)
+
+        (tests / "test_cache.py").write_text("import unittest", encoding="utf8")
+        self.assertEqual(self.generate(self.root, self.python, custom=True), [])
+        self.assertTrue((self.root / ".github/workflows/checks.yml").is_file())
+
+    def test_custom_python_rejects_wrong_case_in_directories(self):
+        for path in ("Apps/tests", "Other/Tests"):
+            tests = self.root / path
+            tests.mkdir(parents=True)
+            (tests / "test_app.py").write_text("import unittest", encoding="utf8")
+        before = self.snapshot()
+        for cwd in ("apps", "Other"):
+            with self.subTest(cwd=cwd):
+                setup = deepcopy(self.python)
+                setup["project"]["cwd"] = cwd
+                with self.assertRaisesRegex(ValueError, "Incorrect case in project path"):
+                    self.generate(self.root, setup, custom=True)
+                self.assertEqual(self.snapshot(), before)
+        setup = deepcopy(self.python)
+        setup["project"]["cwd"] = "Apps"
+        self.assertEqual(self.generate(self.root, setup, custom=True), [])
+
+    def test_empty_target_rejects_case_aliases_between_planned_paths(self):
+        setup = deepcopy(self.node)
+        setup["project"]["cwd"] = "Workflow/ui"
+        with self.assertRaisesRegex(ValueError, "Conflicting case in planned scaffold paths"):
+            self.generate(self.root, setup)
+        self.assertEqual(self.snapshot(), {})
+        setup["project"]["cwd"] = "workflow/ui"
+        self.assertEqual(self.generate(self.root, setup), [])
+        files = self.snapshot()
+        self.assertIn("workflow/conventions.py", files)
+        self.assertIn("workflow/ui/package.json", files)
+        self.assertEqual(self.generate(self.root, setup), [])
+        self.assertEqual(self.snapshot(), files)
+
+    def test_generated_destinations_reject_wrong_case_before_writing(self):
+        workflow = self.root / ".GitHub" / "workflows"
+        workflow.mkdir(parents=True)
+        (workflow / "checks.yml").write_text("existing", encoding="utf8")
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "Incorrect case in project path"):
+            self.generate(self.root, self.python)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_custom_node_requires_exact_input_case_before_writing(self):
+        entry = self.locked_tarball("example")
+        self.write_custom_node({"dependencies": {"example": "1.0.0"}},
+                               {"node_modules/example": entry})
+        directory = self.root / "apps" / "ui"
+        for name, alternate in (("package.json", "Package.json"),
+                                ("package-lock.json", "Package-lock.json"),
+                                ("example.tgz", "Example.tgz")):
+            with self.subTest(name=name):
+                fixture = directory / name
+                intermediate = directory / "rename-temporary"
+                renamed = directory / alternate
+                fixture.rename(intermediate)
+                intermediate.rename(renamed)
+                before = self.snapshot()
+                try:
+                    with self.assertRaisesRegex(ValueError, "Incorrect case in project path"):
+                        self.generate(self.root, self.node, custom=True)
+                    self.assertEqual(self.snapshot(), before)
+                finally:
+                    renamed.rename(intermediate)
+                    intermediate.rename(fixture)
+        self.assertEqual(self.generate(self.root, self.node, custom=True), [])
+
+    def test_custom_node_checks_locked_versions_before_publication(self):
+        def dependency(key, requested, locked):
+            root = {key: {"example": requested}}
+            digest = hashlib.sha512(b"example").digest()
+            entry = dict(version=locked, integrity="sha512-" + base64.b64encode(digest).decode())
+            self.write_custom_node(root, {"node_modules/example": entry})
+
+        for key, requested, locked in (
+                ("dependencies", "1.0.0", "2.0.0"),
+                ("dependencies", "^1.2.3", "2.0.0"),
+                ("devDependencies", "^1.2.3", "1.2.2"),
+                ("optionalDependencies", "^0.2.3", "0.3.0"),
+                ("dependencies", "^0.0.3", "0.0.4"),
+                ("dependencies", "~1.2.3", "1.3.0"),
+                ("dependencies", "^1.2.3", "1.3.0-beta.1"),
+                ("dependencies", "^1.2.3", "1.03.0"),
+                ("dependencies", "^1.2.3", "1.9007199254740992.0"),
+                ("dependencies", "latest", "1.0.0"),
+                ("dependencies", 1, 1)):
+            with self.subTest(key=key, requested=requested, locked=locked):
+                dependency(key, requested, locked)
+                before = self.snapshot()
+                with self.assertRaisesRegex(ValueError, "version"):
+                    self.generate(self.root, self.node, custom=True)
+                self.assertEqual(self.snapshot(), before)
+
+        for requested, locked in (("1.0.0", "1.0.0"), ("^1.2.3", "1.10.0"),
+                                  ("^0.2.3", "0.2.4"), ("~1.2.3", "1.2.4")):
+            with self.subTest(requested=requested, locked=locked):
+                dependency("dependencies", requested, locked)
+                self.assertEqual(self.generate(self.root, self.node, custom=True), [])
+
+    def test_custom_node_rejects_invalid_integrity_before_publication(self):
+        root = dict(dependencies={"example": "1.0.0"})
+        for integrity in (True, 1, ["sha512"], "sha512-example", "sha512-YQ==",
+                          "unknown-" + "A" * 64, "sha512-" + "!" * 86 + "==",
+                          "sha512-" + "A" * 85 + "B=="):
+            with self.subTest(integrity=integrity):
+                entry = dict(version="1.0.0", integrity=integrity)
+                self.write_custom_node(root, {"node_modules/example": entry})
+                before = self.snapshot()
+                with self.assertRaisesRegex(ValueError, "integrity"):
+                    self.generate(self.root, self.node, custom=True)
+                self.assertEqual(self.snapshot(), before)
+
+    def locked_tarball(self, name, **fields):
+        directory = self.root / "apps/ui"
+        directory.mkdir(parents=True, exist_ok=True)
+        archive = directory / (name + ".tgz")
+        data = json.dumps(dict(name=name, version="1.0.0", **fields)).encode()
+        with tarfile.open(archive, "w:gz") as tar:
+            info = tarfile.TarInfo("package/package.json")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        digest = hashlib.sha512(archive.read_bytes()).digest()
+        return dict(version="1.0.0", resolved="file:" + archive.name,
+                    integrity="sha512-" + base64.b64encode(digest).decode(), **fields)
+
+    def test_custom_node_checks_resolved_sources_before_publication(self):
+        root = dict(dependencies={"example": "1.0.0"})
+        entry = self.locked_tarball("example")
+        directory = self.root / "apps/ui"
+        vendor = directory / "vendor"
+        vendor.mkdir()
+        archive = (directory / "example.tgz").rename(vendor / "example.tgz")
+        (directory.parent / "outside.tgz").write_bytes(archive.read_bytes())
+        for source in ("file:../outside.tgz", "file:../../../outside.tgz", "file:missing.tgz",
+                       "file:/outside.tgz", "file:C:/outside.tgz", "file://server/share/example.tgz",
+                       r"file:..\outside.tgz", "file:%2e%2e/outside.tgz", "file:~/example.tgz",
+                       "../outside.tgz", "FILE:../outside.tgz", None, 1):
+            with self.subTest(source=source):
+                self.write_custom_node(root, {"node_modules/example": dict(entry, resolved=source)})
+                before = self.snapshot()
+                with self.assertRaisesRegex(ValueError, "source"):
+                    self.generate(self.root, self.node, custom=True)
+                self.assertEqual(self.snapshot(), before)
+
+        for source in ("file:vendor/example.tgz", "file:./vendor/example.tgz",
+                       "https://registry.npmjs.org/example/-/example-1.0.0.tgz"):
+            with self.subTest(source=source):
+                self.write_custom_node(root, {"node_modules/example": dict(entry, resolved=source)})
+                self.assertEqual(self.generate(self.root, self.node, custom=True), [])
+
+    def test_custom_node_blocks_linked_tarballs_before_publication(self):
+        root = dict(dependencies={"example": "1.0.0"})
+        entry = self.locked_tarball("example")
+        self.write_custom_node(root, {"node_modules/example": entry})
+        archive = self.root / "apps/ui/example.tgz"
+        other = self.root / "other.tgz"
+        other.hardlink_to(archive)
+        before = self.snapshot()
+        self.assertEqual(self.generate(self.root, self.node, custom=True), ["apps/ui/example.tgz"])
+        self.assertEqual(self.snapshot(), before)
+        archive.unlink()
+        with self.subTest(link="symbolic"):
+            try:
+                archive.symlink_to(other)
+            except OSError:
+                self.skipTest("Symbolic links unavailable")
+            self.assertEqual(self.generate(self.root, self.node, custom=True), ["apps/ui/example.tgz"])
+            self.assertEqual(self.snapshot(), before)
+
+    def test_custom_node_requires_complete_locked_dependencies(self):
+        root = dict(dependencies={"parent": "1.0.0"})
+        parent = self.locked_tarball("parent", dependencies={"child": "^1.0.0"})
+        # The peer points back to an already visited package.
+        child = self.locked_tarball("child", dependencies={"leaf": "1.0.0"},
+                                    peerDependencies={"parent": "^1.0.0"})
+        leaf = self.locked_tarball("leaf")
+        entries = {"node_modules/parent": parent, "node_modules/child": child}
+        nested = "node_modules/child/node_modules/leaf"
+        for change in ({}, {nested: dict(leaf, version="2.0.0")},
+                       {nested: dict(leaf, version="2.0.0"), "node_modules/leaf": leaf},
+                       {nested: dict(leaf, integrity="sha512-bad")},
+                       {nested: dict(leaf, resolved="file:../../../outside.tgz")},
+                       {nested: dict(leaf, link=True)},
+                       {"node_modules/parent/node_modules/leaf": leaf},
+                       {"node_modules/child": dict(child, dependencies=["leaf"])},
+                       {nested: leaf, "node_modules/child": dict(child, peerDependencies={"peer": "1.0.0"})},
+                       {nested: leaf, "node_modules/child": dict(child, peerDependencies={"parent": "2.0.0"})}):
+            with self.subTest(change=change):
+                self.write_custom_node(root, {**entries, **change})
+                before = self.snapshot()
+                with self.assertRaises(ValueError):
+                    self.generate(self.root, self.node, custom=True)
+                self.assertEqual(self.snapshot(), before)
+
+        self.write_custom_node(root, {**entries, nested: leaf})
+        self.assertEqual(self.generate(self.root, self.node, custom=True), [])
+
+    def test_workflow_rename_preserves_existing_checks_and_ownership(self):
+        setup = dict(self.python, project=dict(self.python["project"], workflow="review.yaml"))
+        self.assertEqual(self.generate(self.root, setup), [])
+        before = self.snapshot()
+        self.assertEqual(self.generate(self.root, self.python), [".github/workflows/review.yaml"])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.generate(self.root, setup), [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_collisions_preserve_the_entire_target(self):
+        self.assertEqual(self.generate(self.root, self.node), [])
+        package = self.root / "apps/ui/package.json"
+        lock = package.with_name("package-lock.json")
+        lock.write_bytes(package.read_bytes())
+        package.write_bytes(package.read_bytes() + b" ")
+        before = self.snapshot()
+        self.assertEqual(set(self.generate(self.root, self.node)),
+                         {"apps/ui/package.json", "apps/ui/package-lock.json"})
+        self.assertEqual(self.snapshot(), before)
+        (self.root / ".crewtool/scaffolds.json").write_bytes(b"{}")
+        self.assertEqual(self.generate(self.root, self.node), [".crewtool/scaffolds.json"])
+
+    def test_links_and_non_files_block_publication(self):
+        (self.root / "tests").write_text("keep")
+        (self.root / "app.py").mkdir()
+        self.assertEqual(set(self.generate(self.root, self.python)), {"app.py", "tests/test_app.py"})
+        self.assertEqual(self.snapshot(), {"tests": b"keep"})
+        other = self.root / "other"
+        self.assertEqual(self.generate(other, self.python), [])
+        (other / "copy").hardlink_to(other / "app.py")
+        self.assertEqual(self.generate(other, self.python), ["app.py"])
+        target = self.root / "target"
+        target.mkdir()
+        try:
+            (target / "apps").symlink_to(other, target_is_directory=True)
+        except OSError:
+            return
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "path escapes workspace"):
+            self.generate(target, self.node)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((other / "ui").exists())
 
 
 class StandardsGeneratorTests(unittest.TestCase):

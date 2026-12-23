@@ -6,6 +6,7 @@ import re
 PROJECT_KEYS = frozenset(("test", "cwd", "workflow", "jobs", "linearStates"))
 SETUP_KEYS = frozenset(("version", "stack", "project", "local"))
 _DISCOVERY = ("python", "-B", "-m", "unittest", "discover", "-s", "workflow", "-p", "test_run.py")
+PYTHON_TESTS = ("python", "-B", "-m", "unittest", "discover", "-s", "tests")
 _SENSITIVE = re.compile(
     r"(?i:secret|password|token|(?:api|private)[_ -]?key|\bbearer\s+\S)|[A-Za-z0-9_+/=-]{32,}"
 )
@@ -32,7 +33,7 @@ def _test_command(command, cwd, root):
     # Version 1 accepts complete argument vectors only, with no extra options.
     if command == ["npm", "test"]:
         return
-    if tuple(command) != _DISCOVERY:
+    if tuple(command) not in (_DISCOVERY, PYTHON_TESTS):
         raise ValueError("unsupported setup test command")
     # Even the fixed discovery directory can be a link outside the checkout.
     _path(command[command.index("-s") + 1], Path(root or Path.cwd()) / cwd)
