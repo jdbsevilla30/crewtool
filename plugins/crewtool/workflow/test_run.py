@@ -3504,8 +3504,9 @@ class StandardsGeneratorTests(unittest.TestCase):
                     for name in expected}
             for name, terms in {
                 "README.md": ("lockfile", "clean install"),
-                "AGENTS.md": ("dependencies", "worktree", "Gitleaks", "actual outcomes"),
-                "CONTRIBUTING.md": ("lockfile", "conventions.py", "Gitleaks", "named tests",
+                "AGENTS.md": ("prerequisite tickets", "worktree assigned by the runner",
+                              "report without a ticket", "Gitleaks", "actual outcomes"),
+                "CONTRIBUTING.md": ("lockfile", "conventions.py", "Gitleaks", "named tests", "report without a ticket",
                                     "rationale", "merge evidence"),
                 "specs/product-requirements.md": ("requirements", "dependencies"),
                 "specs/acceptance-criteria.md": ("criteria", "named tests", "revision"),
@@ -3520,7 +3521,7 @@ class StandardsGeneratorTests(unittest.TestCase):
             self.assertIn("The PR title must use the same scope and ticket key as the commits.", guide)
             self.assertIn("Use a scoped PR title with the same ticket key and scope as the commits.",
                           docs[".github/pull_request_template.md"])
-            prefix = "Use a scoped Conventional Commit with the ticket key, for example `"
+            prefix = "For ticketed work, use a scoped Conventional Commit with the ticket key, for example `"
             self.assertIn(prefix, guide)
             example, end, _ = guide.partition(prefix)[2].partition("`.")
             self.assertTrue(end)

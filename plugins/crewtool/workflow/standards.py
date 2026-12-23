@@ -14,7 +14,9 @@ Use the documented runtime version and install dependencies from the committed l
 ''',
     'AGENTS.md': '''# Agent instructions
 
-Read the requirements, acceptance criteria and decision log before changing code. Respect ticket dependencies: wait for prerequisite tickets and their merged revisions. Use a separate worktree per ticket and preserve unrelated edits.
+Read the requirements, acceptance criteria and decision log before changing code. Wait for prerequisite tickets and their merged revisions.
+
+Use a separate worktree for each implementation in this project. For a Crewtool ticket, use the worktree assigned by the runner. For an approved fix from a report without a ticket, create a dedicated worktree before editing. Resume in the same worktree and preserve existing edits in the primary checkout and other worktrees.
 
 Record the tested revision, named tests and actual outcomes. Review changes and run Gitleaks before delivery. Follow CONTRIBUTING.md for scoped commits, PRs and changelog decisions.
 ''',
@@ -22,7 +24,7 @@ Record the tested revision, named tests and actual outcomes. Review changes and 
 
 Start from a clean setup using the committed lockfile and the package manager's clean install command. Document project-specific setup and named test commands here.
 
-Check ticket dependencies and their merged revisions before starting; use a separate worktree for each ticket. Use a scoped Conventional Commit with the ticket key, for example `feat(core): add feature (EX-1)`. The PR title must use the same scope and ticket key as the commits. Where available, use `workflow/conventions.py` to validate commit and PR conventions.
+Check ticket dependencies and their merged revisions before starting. Use a dedicated worktree for each ticket and each approved fix from a report without a ticket. For ticketed work, use a scoped Conventional Commit with the ticket key, for example `feat(core): add feature (EX-1)`. The PR title must use the same scope and ticket key as the commits. Where available, use `workflow/conventions.py` to validate commit and PR conventions.
 
 Run the named tests and Gitleaks; report the tested revision, commands and actual outcomes, including failures. Update CHANGELOG.md for user-facing changes or explain the rationale for skipping it. Record review and merge evidence in the PR.
 ''',
