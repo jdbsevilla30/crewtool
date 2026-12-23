@@ -38,6 +38,8 @@ Independently inspect the complete base-to-head diff, including the changelog. R
 
 Map every acceptance ID to an observed check in `checks`. Cite the exact command from `archiveUnits.command` and a complete nonblank line from `archiveUnits.lines` for the criteria it covers. Run additional read-only checks where necessary. Keep the archive command with the host runner.
 
+For every supplied `archiveChecks` entry, cite its exact command and a complete nonblank output line for each criterion it supports. The runner executes these commands in independent source archives before review. Use the supplied working directory and baseline metadata when assessing what the check proves. Assess benchmark results against the approved target.
+
 For each additional check use the exact command passed to the shell and a complete nonblank output line from the latest successful attempt, including the original spacing. If the available evidence cannot establish acceptance, identify what remains unverified. Keep raw logs private.
 
 ## Publication assessment
@@ -51,3 +53,5 @@ Condense the supplied verification report into one plain paragraph of at most 70
 ## Configured planning
 
 Map the published test command and named hosted jobs to the acceptance criteria. Flag changes to project configuration, GitHub workflow files or archive attributes for separate review.
+
+Map the published additional archive checks to the criteria they cover. When the schema includes `archiveChecks`, list the optional check names needed for this brief and omit irrelevant checks. The runner automatically includes mandatory checks. If required host evidence has no published command able to produce it, block planning and identify the missing check so the project can publish its verification contract before approval.
