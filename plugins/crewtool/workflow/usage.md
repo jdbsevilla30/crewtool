@@ -6,6 +6,12 @@ Install Python 3.10+, Git, Codex CLI with a native executable (set CODEX_BIN if 
 
 Configure Git `user.name` and `user.email` for the target checkout before implementation. Use the noreply address from your own GitHub email settings for privacy. If the commit stops for missing identity, configure Git and follow the saved retry command. The staged files stay in place.
 
+## Implementation worktrees
+
+Give each ticket or independent fix its own worktree. For a Crewtool ticket, invoke the runner from the target checkout and let it create or reopen the assigned ticket worktree. Make implementation edits there and return to it when resuming. If an approved fix comes from a report without a ticket, create a sibling worktree on a dedicated branch from the intended base before editing. Reuse that worktree for the same fix.
+
+Keep the primary checkout available for coordination and preserve any existing edits there. If the intended work already has local edits, inspect and preserve them before starting in the dedicated worktree. Leave other worktrees and their branches in place.
+
 ## Configured projects
 
 Publish the target's verification contract before enrolling it. A root Python project can use the following `.crewtool/project.json` when its workflow has a job named `Python tests`.

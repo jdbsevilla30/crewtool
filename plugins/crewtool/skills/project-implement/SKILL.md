@@ -7,10 +7,12 @@ Find crewtool.py two directories above this SKILL.md in the installed Crewtool p
 
 Before starting or resuming implementation, verify that the target checkout resolves explicit Git `user.name` and `user.email` settings. If either is missing, configure the user's intended commit identity for that checkout before invoking the implementation workflow. Follow the [Git identity setup guide](../../workflow/usage.md#ticket-workflow).
 
+Use a separate worktree for each implementation. For a Crewtool ticket, make edits in the worktree assigned by the runner and reuse it when resuming. For an authorized fix based on a report without a ticket, create a dedicated worktree before editing. Follow the [implementation worktree guide](../../workflow/usage.md#implementation-worktrees).
+
     python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" workflow resume KEY
 
 For configured projects, require Guarded verification and manual merge. Report the archive result and each required hosted job for the reviewed revision. Follow the [configured project guide](../../workflow/usage.md#configured-projects) when the target or its verification contract changes.
 
 Use the [replanning guide](../../workflow/usage.md#replanning-after-a-prerequisite-merge) when a configured ticket stops before any implementation edits and the missing prerequisite lands on the published target. Present the new exact review before seeking approval.
 
-Use workflow status KEY for a read-only checkpoint report. For a pending review, use workflow approve KEY FULL_VERSION TIER only with the user's explicit approval of that exact version and eligible tier. Resume across conversations with the saved decision and preserve the wrapper's gates. Use the reported recovery action and retry only the named stage after correcting its cause. Escalate an exhausted checkpoint with its observed failure and next action. Never infer a tier, enable a checkout through this skill, implement directly, or publish outside the wrapper. Report the observed state, verification and PR evidence the wrapper returned.
+Use workflow status KEY for a read-only checkpoint report. For a pending review, use workflow approve KEY FULL_VERSION TIER only with the user's explicit approval of that exact version and eligible tier. Resume across conversations with the saved decision and preserve the wrapper's gates. Use the reported recovery action and retry only the named stage after correcting its cause. Escalate an exhausted checkpoint with its observed failure and next action. Obtain explicit tier approval and use the wrapper for ticket implementation and publication. Checkout enrollment is a separate operator command. Report the observed state, verification and PR evidence the wrapper returned.
