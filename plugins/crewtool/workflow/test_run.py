@@ -384,6 +384,7 @@ class GuardedVerification(unittest.TestCase):
         self.state = dict(head="first", base="base", approval="approved", approvedDecision="guarded",
                           worktree="assigned", criteria=["AC1"], phase="verification")
         self.paths = ["plugins/crewtool/workflow/run.py"]
+        self.state.update(key="EX-7", paths=self.paths, inputs="ticket", revision=1, target="main")
         self.recovery = w.stages.Recovery(None, self.state, lambda *_: None, w.redact)
 
     def test_select_only_known_diagnostics_and_widen_to_full(self):
@@ -450,20 +451,43 @@ class GuardedVerification(unittest.TestCase):
         s, config = self.state, self.config
         good = dict(unit_result(s["head"], "Ran 5 tests in 1s\nOK\n"), command=config.command)
         with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "agent_environment", return_value="agent") as agent,
               patch.object(w, "archive_environment", return_value="sdk") as environment):
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), good)
             self.assertIsNone(w.current_archive(s, config))
+            with self.assertRaisesRegex(RuntimeError, "verification review"):
+                w.run_host_checks(s, self.recovery, self.paths)
+            inputs = w.configured_review_inputs(s, agent.return_value)
+            review = dict(ok=True, report="checked", observations=[dict(id="AC1", command=config.command)])
+            for status, ok in (("failed", True), ("running", True), ("completed", False)):
+                s.pop("stages")
+                self.recovery.reconcile("verification-review", inputs, dict(review, ok=ok))
+                s["stages"]["verification-review"]["status"] = status
+                self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), good)
+                self.assertIsNone(w.current_archive(s, config))
+            s.pop("stages")
+            self.recovery.run("verification-review", inputs, lambda: review)
             self.assertTrue(w.successful_archive(s, config, dict(good, aggregated_output=(
                 "Ran 5 tests in 0.2s\r\n\r\nOK (skipped=1)\r\nbuffered fixture output\r\n"))))
             for change in (dict(head="other"), dict(command="echo"), dict(status="failed"),
                            dict(exit_code=1), dict(aggregated_output=" "),
                            dict(aggregated_output="Ran 5 tests in 1s\nOK\nRan 0 tests in 1s\nOK")):
-                s.pop("stages", None)
+                s["stages"].pop("archive-units", None)
                 self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config),
                                         dict(good, **change))
                 self.assertIsNone(w.current_archive(s, config))
-            s.pop("stages")
+            s["stages"].pop("archive-units")
             self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), good)
             self.assertTrue(w.current_archive(s, config))
+            agent.return_value = "changed"
+            self.assertIsNone(w.current_archive(s, config))
+            agent.return_value = "agent"
+            with patch.dict(review, report="altered"):
+                with self.assertRaisesRegex(w.stages.StageFailed, "stored evidence changed"):
+                    w.current_archive(s, config)
+            with self.assertRaisesRegex(RuntimeError, "verification review"):
+                w.final_verification(s, self.recovery, dict(review, report="different"), self.paths)
             for key in ("head", "base", "approval", "approvedDecision", "worktree"):
                 with patch.dict(s, {key: "other"}):
                     self.assertIsNone(w.current_archive(s, config))

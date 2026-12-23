@@ -1,40 +1,63 @@
 # CREW-29 verification measurements
 
-Two matched passes through three disposable configured Guarded scenarios reduced total active time by **28.8%** (26.969 to 19.207 seconds per pass). All six revised runs used **one local fixture suite**. The 40% active-time target was missed. The historical 44m 32s run and 20m 05s of suites have different inputs and are excluded.
+All 12 corrected fixture tickets ran **one local suite each**. Active time fell **23.3%** when the baseline and corrected passes ran in both orders, below the 40% target. The first comparison measured a 46.6% decrease, but Git calls were slower during its baseline. Neither comparison includes real hosted or approval waits. The earlier 28.8% result and the historical 44m 32s ticket used different runs and are excluded.
 
 ## Method
 
-- Baseline production code was `09859a49d8df27b39a43a9e8d0fb84b251a1ddff`, measured before changing behavior. The comparison used the CREW-29 implementation. Windows 11 build 26300, CPython 3.13.17, Git for Windows 2.56.1.2, same machine, sequential scenarios, fresh temporary repository and ticket each time.
-- From `plugins/crewtool` run `python -B workflow/profile_workflow.py --repeat 2`. Run `python -B workflow/profile_workflow.py --tests --repeat 2` separately for the selected integration timings. The fixture creates a trunk and assigned checkout, approves the exact review, runs real Git and the configured `python -B probe.py` from a disposable archive, and stops at simulated publication. The model, tracker, remote transport, secret scanner and publication are simulated. No real ticket, approval, remote or hosted run contributes time.
-- To repeat the baseline in a disposable source copy of the pinned revision, overlay only `workflow/profile_workflow.py` and `workflow/test_run.py` from CREW-29 in the plugin. Append `--baseline` to the scenario command. This selects the original worker response and suite-count assertions. It does not change runner behavior.
-- The restricted Windows token denied child creation under Python's private temporary directories and Git shell signal-pipe creation. These measurements used a process-local test shim for disposable directories (ordinary inherited access instead of requesting mode 0700), simulated remote refs and a mocked storage probe. The production ACL and archive checks are unchanged. Native host measurements may differ.
-- Normal edits `probe.py`. Localized adds one review finding and an approved change to the probe's flush behavior. Unrelated adds one finding and a correction to `notes.md` only. Both retain the same approval through rework. The baseline worker received archive lines and returned the exact probe line. The revised worker returns a pending mapping, and the host records that same line. The fixture is an unknown project for focused selection, so it exercises conservative widening. Separate regression tests exercise parallelism and reuse.
-- Each sample includes setup and cleanup. Active wall time includes local subprocesses. Wait time is measured explicit sleep. Approval, queue and hosted waits were absent. Durations of nested calls overlap and must not be summed.
+- Compared production code at `09859a49d8df27b39a43a9e8d0fb84b251a1ddff` with the corrected CREW-29 working files based on `bd31b06`. Windows 11 build 26300, CPython 3.13.17, Git for Windows 2.56.1.2. Each scenario starts with a fresh temporary repository and ticket. Only the baseline copy received the matching `workflow/profile_workflow.py` and `workflow/test_run.py` overlay. The baseline flag selects the original worker response and suite-count expectations.
+- From `plugins/crewtool` the harness ran `python -B workflow/profile_workflow.py --repeat 2` and `python -B workflow/profile_workflow.py --tests --repeat 2` with `--baseline` on the pinned copy. It then ran four more scenario passes with `--repeat 1` in baseline, corrected, corrected, baseline order. The extra comparison helps separate process startup variation from fewer launches.
+- The Windows sandbox denied child creation in Python's private temporary directories. A process-local test shim used inherited permissions for disposable directories and disabled user and system Git configuration. The profiler simulates remote refs, storage probing for the probe archive, the tracker, worker, scanner and publication. Production storage checks are unchanged.
+- Each ticket approves the exact fixture brief and edits `probe.py`. Localized adds a finding and changes the probe's flush behavior. Unrelated adds a finding and changes only `notes.md` during rework. The baseline worker returned an observed archive line. The corrected worker leaves the command pending for the host to attach the actual result. These unknown projects go directly to the full probe suite after review. Separate tests cover diagnostic overlap and reuse.
+- Active wall time includes setup, cleanup and subprocesses. Explicit sleep was **0 seconds in every scenario**. Approval, queue and hosted waits were absent. Nested timings overlap and cannot be summed.
 
-| Scenario | Baseline active seconds | Revised active seconds | Wait seconds each | Suites per run before → after | Reduction |
-| --- | --- | --- | --- | --- | --- |
-| Normal | 5.2261, 6.5434 | 4.6834, 4.9010 | 0 | 1 → 1 | 18.6% |
-| Localized | 10.0214, 10.9093 | 7.3497, 7.4270 | 0 | 2 → 1 | 29.4% |
-| Unrelated | 10.4538, 10.7839 | 7.1056, 6.9468 | 0 | 2 → 1 | 33.8% |
+## Active seconds and local suites
+
+| Scenario | Baseline, two passes | Corrected, two passes | Reduction | Suites per ticket before → after |
+| --- | --- | --- | --- | --- |
+| Normal | 12.0545, 8.6443 | 5.3749, 5.2723 | 48.6% | 1 → 1 |
+| Localized | 16.9481, 13.6787 | 8.3952, 7.1604 | 49.2% | 2 → 1 |
+| Unrelated | 13.7270, 13.4012 | 7.6783, 7.9919 | 42.2% | 2 → 1 |
+
+The mean three-scenario total fell from 39.227 to 20.937 seconds. The first baseline normal run spent 58 ms per revision query and the second spent 42 ms. Corrected normal runs averaged about 32 ms each. The following order-balanced comparison uses the same commands and fixtures.
+
+| Scenario | Baseline seconds | Corrected seconds | Reduction |
+| --- | --- | --- | --- |
+| Normal | 7.2355, 6.7889 | 5.8235, 5.7303 | 17.6% |
+| Localized | 10.7241, 10.6508 | 8.8705, 8.1705 | 20.3% |
+| Unrelated | 10.7278, 10.5076 | 7.2757, 7.5687 | 30.1% |
+
+The mean total fell from **28.317 to 21.720 seconds**. Suite counts were identical to the first comparison. The 40% reduction did not reproduce. Two samples per scenario in each comparison are too few to estimate a stable speedup.
 
 ## Cost and investigation
 
-| Mean per run, before → after | Normal | Localized | Unrelated |
+| Mean per run, order-balanced passes, before → after | Normal | Localized | Unrelated |
 | --- | --- | --- | --- |
 | Process launches | 179 → 128 | 287 → 191 | 287 → 191 |
 | Repeated Git arguments in the same directory | 126 → 74 | 222 → 129 | 221 → 128 |
-| Process setup seconds | 0.493 → 0.386 | 0.840 → 0.576 | 0.871 → 0.543 |
-| Archive creation and extraction seconds | 0.037 → 0.039 | 0.085 → 0.047 | 0.084 → 0.052 |
-| Archive stage body seconds | 0.132 → 0.140 | 0.298 → 0.164 | 0.291 → 0.160 |
+| Fixture setup before first ref update, seconds | 0.414 → 0.411 | 0.425 → 0.423 | 0.386 → 0.379 |
+| Process setup seconds | 0.606 → 0.468 | 0.886 → 0.631 | 0.870 → 0.580 |
+| Archive creation and extraction seconds | 0.046 → 0.047 | 0.086 → 0.048 | 0.094 → 0.041 |
+| Archive stage seconds | 0.189 → 0.206 | 0.356 → 0.214 | 0.384 → 0.189 |
+| Verification review seconds | 0.333 → 0.199 | 0.521 → 0.403 | 0.568 → 0.394 |
 | Checkpoint writes | 50 → 50 | 72 → 70 | 72 → 70 |
-| Checkpoint write seconds | 0.064 → 0.070 | 0.105 → 0.098 | 0.105 → 0.096 |
+| Checkpoint write seconds | 0.076 → 0.073 | 0.106 → 0.111 | 0.109 → 0.103 |
+| Simulated model seconds | 0.056 → 0.056 | 0.084 → 0.078 | 0.078 → 0.077 |
 
-Git startup and repeated state reads dominate these short probes. In localized rework, revision queries fell from 2.792 to 1.809 seconds and diffs from 2.262 to 0.927. Status rose from 1.067 to 1.789 seconds as one fresh status snapshot replaced multiple separate checks. Duplicate arguments include legitimate rechecks after mutation. Each run retained one tracker transition, 8 or 11 simulated fetches, 4 or 6 model launches and zero named retries. The tiny probe saved only about 0.13 seconds per correction. These remaining costs and run-to-run variation limit the measured gain.
+Git processes dominate these short probes. In localized rework, revision queries fell from 89 to 55 (2.872 to 1.990 seconds) and diffs from 64 to 27 (2.239 to 1.005 seconds). Status calls increased from 29 to 49 (1.112 to 2.025 seconds) as a fresh snapshot replaced separate branch and revision checks. Some repeated calls must follow mutations. Skipping an early probe saved only about 0.14 seconds in the localized archive stage. No run used a named retry. Both versions issued one simulated tracker transition, 8 simulated fetches and 4 model calls on normal tickets, or one transition, 11 fetches and 6 model calls with rework.
 
-Among the four separately timed revised Workflow tests, rework and reverification took 5.943 and 5.988 seconds, failure and resume 5.450 and 5.612, manual merge 4.902 and 5.128, and UI Only 4.178 and 4.564. Rework and resume exercise extra checkout and checkpoint validation. Three isolated setup/cleanup trials with transport mocked took 0.524, 0.489 and 0.521 seconds before fixture optimization. Preparing one seed took 0.443 seconds, then independent copies took 0.098, 0.095 and 0.113 seconds. Tests still own separate writable copies, bare remotes and registrations.
+## Slow integration tests
+
+| Workflow test | Baseline seconds | Corrected seconds |
+| --- | --- | --- |
+| Rework and reverification | 12.918, 13.144 | 7.412, 8.237 |
+| Failure and resume | 10.931, 11.536 | 6.235, 7.392 |
+| Manual merge | 9.476, 10.437 | 6.252, 6.222 |
+| UI Only | 9.359, 8.618 | 5.023, 5.580 |
+
+The test profiler times each test including setup and cleanup, excluding class seed creation. Both copies use the same seed optimization and independent writable repositories. Rework and resume repeat checkout and checkpoint validation. These separate timings also reflect host speed variation. They are wall times, with no real service waits.
 
 ## Gate audit and limitations
 
-The project archive selects `test_run.py`, including project, roster and nested launcher coverage. The hosted **Crewtool tests** job checks out the PR head on Ubuntu with Python 3.13, runs that command and adds explicit stage and launcher discovery. Its event title binds PR number, base and head. The wrapper validates the latest workflow path, event, revision, success, required job identity and rollup URL. Missing, ambiguous, pending, stale or failed evidence cannot confirm completion. Closure requires the matching merge parents and target ancestry. Different environments, archive construction and coverage preclude substitution.
+The configured archive runs `python -B -m unittest discover -s workflow -p test_run.py` from the plugin and includes project, roster and nested launcher coverage. Hosted **Crewtool tests** checks out the PR head on Ubuntu with Python 3.13 and adds explicit stage and root launcher discovery. The event title binds PR number, base and head. The wrapper checks the latest workflow path, event, revision, success, required job identity and rollup URL. Missing, ambiguous, pending, stale or failed evidence cannot confirm completion. Closure requires current sealed review and archive evidence, matching manual merge parents and target ancestry.
 
-These are local fixture results. The one-suite observation excludes focused diagnostics and hosted execution. Full project archive, separate stage and launcher checks, hosted duration, real model latency and end-to-end improvement remain unmeasured here. Retain both archive and hosted gates for AC1 through AC5.
+The one-suite count is for `python -B probe.py` and excludes focused diagnostics and hosted execution. Retain both archive and hosted gates for AC1 through AC5 because environment, archive construction and coverage differ. Actual hosted duration, model latency and end-to-end savings remain unmeasured. Corrected-head archive, stage, launcher, redacted scan and hosted results belong to the wrapper.

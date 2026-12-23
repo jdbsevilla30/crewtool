@@ -113,7 +113,7 @@ class ConfiguredProjects(unittest.TestCase):
                 w.git("push", "origin", target)
                 base = w.launcher_preflight()
                 ready, started, done = w.project_config(base).states
-                ticket = dict(id="ticket", identifier="EX-7", title="Format labels",
+                ticket = dict(id="ticket", identifier="EX-7", title="Format labels", url="fixture",
                               description="AC1 formats labels.", comments={"nodes": []},
                               inverseRelations={"nodes": []}, assignee={"id": "fixture"},
                               state=dict(name=ready, type="unstarted"),
@@ -171,28 +171,43 @@ class ConfiguredProjects(unittest.TestCase):
                         self.write(manifest["changelog"], "# Package history\n\nLabel formatting.\n")
                     w.git("add", ".")
                     w.git("commit", "-m", subject)
-                    state.update(head=w.head(), phase="verification")
+                    state.update(head=w.head(), phase="verification", paths=paths)
                     w.check_commits(base, state["head"], state["key"])
-                    recovery = w.stages.Recovery(folder, state, w.save, w.redact)
-                    units, extras = w.run_host_checks(state, recovery, paths)
-                    line = next(line for line in units["aggregated_output"].splitlines() if line.startswith(output))
+                    recovery = w.stage_recovery(folder, state)
+                    config = w.project_contract(state)
                     decision = "updated" if manifest.get("changelog") else "skip - no project changelog"
-                    result = dict(report=f"Changelog: {decision}",
-                                  checks=[dict(id="AC1", command=units["command"], result=line)])
+                    self.write(folder / "implementation.md", subject)
+                    state["implementation"] = w.digest(subject)
+
+                    def review():
+                        result = dict(ok=True, report=f"Changelog: {decision}",
+                                      checks=[dict(id="AC1", command=config.command, result="")])
+                        w.verify_checks(state, result, [], defer_archive=True)
+                        return result
+
+                    drift = "agent_environment" if manifest.get("changelog") else "archive_environment"
+                    with patch.object(w, drift, return_value="previous toolchain"):
+                        inputs = w.configured_review_inputs(state, w.agent_environment())
+                        sealed = recovery.run("verification-review", inputs, review)
+                        result = w.final_verification(state, recovery, sealed, paths)
+                        units, extras = w.run_host_checks(state, recovery, paths)
+                        self.assertTrue(any(line.startswith(output) for line in units["aggregated_output"].splitlines()))
+                        self.assertTrue(w.local_host_evidence(state, result["local"], "guarded", paths))
+                        stale = dict(result["local"], checks=[dict(result["local"]["checks"][0], inputDigest="stale")])
+                        self.assertFalse(w.local_host_evidence(state, stale, "guarded", paths))
+                    self.assertNotIn("local", sealed)
                     self.assertEqual(w.changelog(base, state["head"], result["report"]), decision)
                     with self.assertRaisesRegex(RuntimeError, "Stale archive|stale wrapper"):
                         w.verify_checks(state, result, [], dict(units, head=base), extras)
-                    w.verify_checks(state, result, [], units, extras)
-                    self.assertTrue(w.local_host_evidence(state, result["local"], "guarded", paths))
-                    stale = dict(result["local"], checks=[dict(result["local"]["checks"][0], inputDigest="stale")])
-                    self.assertFalse(w.local_host_evidence(state, stale, "guarded", paths))
                     self.assertFalse(w.allowed_paths([workflow], [workflow], "guarded"))
+                    state, published_body = self.recover_published(folder, state, ticket, subject, result, drift)
 
                 with chdir(repo):
                     w.git("merge", "--no-ff", "--no-edit", state["branch"])
                     merge = w.head()
                 with chdir(tree):
-                    self.check_merge(folder, state, ticket, done, workflow, manifest["jobs"], subject, merge)
+                    self.check_merge(folder, state, ticket, done, workflow, manifest["jobs"], subject, merge,
+                                     published_body)
                 with chdir(repo):
                     self.write(w.project.MANIFEST, json.dumps(dict(manifest, jobs=["Changed policy"])))
                     w.git("add", w.project.MANIFEST)
@@ -200,14 +215,96 @@ class ConfiguredProjects(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "Project configuration or target changed"):
                         w.project_contract(state, base=w.head())
 
-    def check_merge(self, folder, state, ticket, done, workflow, names, subject, merge):
+    def recover_published(self, folder, state, ticket, subject, result, drift):
+        url = "https://github.com/fixture/project/pull/1"
+        state.update(phase="publish", verified=state["head"], number=1, url=url,
+                     prEvidence=w.digest("sealed PR"), local=result["local"],
+                     localDigest=w.digest(w.policy.canonical(result["local"])))
+        for phase, text in (("verification", result["report"]), ("delivery", subject)):
+            self.write(folder / (phase + ".md"), text)
+            state[phase] = w.digest(text)
+        w.save(folder, state)
+        pull = dict(state="OPEN", number=1, title=subject, body="sealed PR", url=url,
+                    headRefOid=state["head"], headRefName=state["branch"], baseRefName=state["target"],
+                    baseRefOid=state["base"], autoMergeRequest=None, isCrossRepository=False,
+                    statusCheckRollup=[])
+        args = SimpleNamespace(action="resume", key=state["key"])
+        run = w.run
+        review = state["stages"]["verification-review"]
+        phases = []
+
+        def session(folder, current, *args, **kwargs):
+            phases.append(current["phase"])
+            if current["phase"] == "verification":
+                return dict(review["result"])
+            return dict(ok=True, report=subject)
+
+        def edit(*command, **kwargs):
+            if command[0] == "git":
+                return run(*command, **kwargs)
+            self.assertEqual(command, ("gh", "pr", "edit", "1", "-R", state["repo"], "--body-file", "-"))
+            pull["body"] = kwargs["data"]
+
+        with (
+            patch.object(w, "pr", return_value=pull),
+            patch.object(w, "origin", return_value=state["repo"]),
+            patch.object(w, "ticket", return_value=ticket),
+            patch.object(w, "run", side_effect=edit),
+            patch.object(w, "session", side_effect=session),
+            patch.object(w, "archive_units", wraps=w.archive_units) as archive,
+            patch.object(w, "scan", return_value=None),
+        ):
+            with patch.object(w, "head", return_value="different"):
+                with self.assertRaisesRegex(RuntimeError, "unchanged published"):
+                    w.workflow(folder, args)
+            with patch.object(w, "origin", return_value="other/project"):
+                with self.assertRaisesRegex(RuntimeError, "Published repository"):
+                    w.restore_verification(folder, state, w.stage_recovery(folder, state))
+            with patch.dict(state, approval="other"):
+                with self.assertRaisesRegex(RuntimeError, "stale approval"):
+                    w.restore_verification(folder, state, w.stage_recovery(folder, state))
+            with patch.object(w.policy, "changes", return_value=("other", ["outside.py"])):
+                with self.assertRaisesRegex(RuntimeError, "Published scope changed"):
+                    w.restore_verification(folder, state, w.stage_recovery(folder, state))
+            with patch.dict(review["result"], report="changed"):
+                with self.assertRaisesRegex(w.stages.StageFailed, "stored evidence changed"):
+                    w.restore_verification(folder, state, w.stage_recovery(folder, state))
+            with patch.dict(state["stages"]["archive-units"]["result"], aggregated_output="changed"):
+                with self.assertRaisesRegex(w.stages.StageFailed, "stored evidence changed"):
+                    w.restore_verification(folder, state, w.stage_recovery(folder, state))
+            for change in (dict(headRefOid="other"), dict(headRefName="other"), dict(baseRefName="other"),
+                           dict(baseRefOid="other"), dict(isCrossRepository=True), dict(body="edited"),
+                           dict(number=2), dict(url=url + "2"), dict(url=url.replace("fixture", "other")),
+                           dict(autoMergeRequest={"mergeMethod": "MERGE"}), dict(state="MERGED")):
+                with self.subTest(change=change), patch.dict(pull, change), self.assertRaises(RuntimeError):
+                    w.restore_verification(folder, state, w.stage_recovery(folder, state))
+            archive.assert_not_called()
+            self.assertEqual(state, scheduler.read(folder))
+            w.workflow(folder, args)
+            archive.assert_called_once()
+        fresh = scheduler.read(folder)
+        self.assertEqual(fresh["phase"], "publish")
+        self.assertEqual(fresh["verified"], state["head"])
+        self.assertEqual(fresh["number"], 1)
+        self.assertEqual(fresh["prEvidence"], w.digest(pull["body"]))
+        self.assertNotIn("revalidatingPR", fresh)
+        if drift == "archive_environment":
+            self.assertEqual(phases, ["delivery"])
+            self.assertEqual(fresh["stages"]["verification-review"], review)
+        else:
+            self.assertEqual(phases, ["verification", "delivery"])
+            self.assertNotEqual(fresh["stages"]["verification-review"]["input"], review["input"])
+        self.assertNotEqual(fresh["stages"]["archive-units"]["input"], state["stages"]["archive-units"]["input"])
+        self.assertTrue(w.current_archive(fresh, w.project_contract(fresh)))
+        return fresh, pull["body"]
+
+    def check_merge(self, folder, state, ticket, done, workflow, names, subject, merge, published_body):
         head, base = state["head"], state["base"]
-        state.update(verified=head, number=1, phase="publish", prEvidence=w.digest("sealed PR"))
         jobs = [dict(name=name, run_id=5, head_sha=head, status="completed", conclusion="success",
                      html_url=f"https://example.test/jobs/{i}") for i, name in enumerate(names)]
         run = dict(id=5, path=workflow, event="pull_request", head_sha=head,
                    display_title=f"PR 1 at {base}..{head}", status="completed", conclusion="success")
-        pull = dict(state="MERGED", title=subject, body="sealed PR", url="https://example.test/pull/1",
+        pull = dict(state="MERGED", number=1, title=subject, body=published_body, url=state["url"],
                     headRefOid=head, headRefName=state["branch"], baseRefName=state["target"],
                     autoMergeRequest=None, isCrossRepository=False, mergeCommit={"oid": merge},
                     statusCheckRollup=[dict(name=job["name"], detailsUrl=job["html_url"],
@@ -227,6 +324,7 @@ class ConfiguredProjects(unittest.TestCase):
         with (
             patch.object(w, "api", side_effect=lambda _, path: responses[path]),
             patch.object(w, "pr", return_value=pull),
+            patch.object(w, "origin", return_value=state["repo"]),
             patch.object(w, "ticket", return_value=ticket),
             patch.object(w, "linear", side_effect=finish) as linear,
         ):
@@ -248,6 +346,14 @@ class ConfiguredProjects(unittest.TestCase):
                 w.close(folder, state)
             linear.assert_not_called()
             w.git("push", "origin", state["target"])
+            with patch.object(w, "agent_environment", return_value="changed again"):
+                with self.assertRaisesRegex(RuntimeError, "final archive before closure"):
+                    w.close(folder, state)
+                with patch.dict(ticket, state=dict(name=done, type="completed")):
+                    with self.assertRaisesRegex(RuntimeError, "final archive before reconciliation"):
+                        w.reconcile_done(folder, state)
+            linear.assert_not_called()
+            self.assertEqual(state["phase"], "closing")
             w.close(folder, state)
             linear.assert_called_once()
         self.assertEqual(state["status"], done)
