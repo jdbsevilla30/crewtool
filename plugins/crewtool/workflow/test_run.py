@@ -690,6 +690,75 @@ class GuardedVerification(unittest.TestCase):
             self.assertTrue(w.current_review(s))
             self.assertIsNone(w.current_archive(s, config))
 
+    def test_delivery_recovers_only_the_stale_supplemental_archive(self):
+        s = self.state
+        supplement = w.project.ArchiveCheck("comparison", ("comparison-tool",), ".")
+        config = replace(self.config, checks=(supplement,))
+        s.update(paths=["unknown.py"], phase="delivery", verified=s["head"], local={})
+        review = dict(ok=True, report="checked", observations=[
+            dict(id="AC1", command=command) for command in (config.command, supplement.command)])
+        units = dict(unit_result(s["head"], "Ran 1 test in 1s\nOK"), command=config.command)
+        compared = dict(unit_result(s["head"], "Comparison passed"), command=supplement.command)
+        tool = {None: "python", supplement: "comparison-v1"}
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "agent_environment", return_value="agent"),
+              patch.object(w, "archive_environment", side_effect=lambda _, check=None: tool[check]),
+              patch.object(w, "archive_units", return_value=compared) as archive,
+              patch.object(w, "save")):
+            self.recovery.reconcile("verification-review", w.configured_review_inputs(s, "agent"), review)
+            self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), units)
+            self.recovery.reconcile(supplement.stage, w.configured_archive_inputs(s, config, supplement), compared)
+            w.restore_verification(None, s)
+            self.assertEqual(s["phase"], "delivery")
+
+            tool[supplement] = "comparison-v2"
+            w.restore_verification(None, s)
+            self.assertEqual(s["phase"], "verification")
+            self.assertNotIn("verified", s)
+            self.assertEqual(w.current_review(s)["result"], review)
+            self.assertEqual(w.current_archive(s, config)["result"], units)
+            self.assertIsNone(w.current_archive_check(s, config, supplement))
+
+            w.run_host_checks(s, self.recovery, self.paths)
+            archive.assert_called_once_with(s["head"], config=config, check=supplement)
+            self.assertIsNotNone(w.current_archive_check(s, config, supplement))
+
+    def test_supplemental_unittest_rejects_empty_fresh_and_cached_evidence(self):
+        for name, argv, cwd in (
+            ("stages", (*self.config.argv[:-1], "test_stages.py"), self.config.cwd),
+            ("launcher", ("python", "-B", "-m", "unittest", "discover", "-s", "tests"), "."),
+        ):
+            with self.subTest(check=name):
+                check = w.project.ArchiveCheck(name, argv, cwd)
+                config = replace(self.config, checks=(check,))
+                s = dict(self.state, stages={}, stageFailures={})
+                recovery = w.stages.Recovery(None, s, lambda *_: None, w.redact)
+                review = dict(ok=True, report="checked", observations=[
+                    dict(id="AC1", command=command) for command in (config.command, check.command)])
+                good = dict(unit_result(s["head"], "Ran 1 test in 1s\nOK"), command=check.command)
+                empty = dict(good, aggregated_output="Ran 1 test in 1s\nOK\nRan 0 tests in 1s\nOK")
+                units = dict(good, command=config.command)
+                with (patch.object(w, "project_contract", return_value=config),
+                      patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+                      patch.object(w, "agent_environment", return_value="agent"),
+                      patch.object(w, "archive_environment", return_value="sdk"),
+                      patch.object(w, "archive_units", return_value=empty) as archive):
+                    recovery.reconcile("verification-review", w.configured_review_inputs(s, "agent"), review)
+                    recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), units)
+                    inputs = w.configured_archive_inputs(s, config, check)
+                    recovery.reconcile(check.stage, inputs, empty)
+                    self.assertIsNone(w.current_archive_check(s, config, check))
+                    with self.assertRaisesRegex(RuntimeError, "failed final archive"):
+                        w.run_host_checks(s, recovery, self.paths)
+                    archive.assert_called_once_with(s["head"], config=config, check=check)
+                    self.assertEqual(s["stages"][check.stage]["status"], "failed")
+                    self.assertIsNone(w.current_archive_check(s, config, check))
+                    archive.return_value = good
+                    retry = w.stages.Recovery(None, s, lambda *_: None, w.redact, check.stage)
+                    w.run_host_checks(s, retry, self.paths)
+                    self.assertEqual(w.current_archive_check(s, config, check)["result"], good)
+
     def test_worker_drift_invalidates_review_and_dependent_archive(self):
         s, config = self.state, self.config
         s.update(phase="delivery", verified=s["head"])

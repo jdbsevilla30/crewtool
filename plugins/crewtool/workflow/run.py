@@ -1556,15 +1556,22 @@ def final_verification(s, recovery, review, paths):
     return result
 
 
-def successful_archive(s, config, units):
+CREW_UNITTEST_COMMANDS = {
+    implementation.CREW_SUITE,
+    (*implementation.CREW_SUITE[:-1], "test_stages.py"),
+    ("python", "-B", "-m", "unittest", "discover", "-s", "tests"),
+}
+
+
+def successful_archive(s, check, units):
     if not isinstance(units, dict):
         return False
     output = units.get("aggregated_output")
-    if not (units.get("head") == s["head"] and units.get("command") == config.command
+    if not (units.get("head") == s["head"] and units.get("command") == check.command
             and units.get("status") == "completed" and units.get("exit_code") == 0
             and isinstance(output, str) and output.strip()):
         return False
-    if config.argv == implementation.CREW_SUITE:
+    if check.argv in CREW_UNITTEST_COMMANDS:
         # Nested launcher tests can also print a summary. Check the outer run.
         summaries = re.findall(r"(?m)^Ran (\d+) tests? in [^\n]*\n\s*([^\r\n]*)", output)
         return bool(summaries and int(summaries[-1][0]) > 0
@@ -1575,14 +1582,20 @@ def successful_archive(s, config, units):
 def current_archive(s, config):
     if not current_review(s):
         return None
-    inputs = configured_archive_inputs(s, config)
-    record = stages.completed_stage(s, "archive-units", inputs)
-    return record if record and successful_archive(s, config, record["result"]) else None
+    return current_archive_check(s, config)
+
+
+def current_archive_check(s, config, check=None):
+    name = check.stage if check else "archive-units"
+    record = stages.completed_stage(s, name, configured_archive_inputs(s, config, check))
+    return record if record and successful_archive(s, check or config, record["result"]) else None
 
 
 def configured_archive_receipts(s, config):
     return {(check or config).command: stages.checksum(configured_archive_inputs(s, config, check))
             for check in (None, *selected_archive_checks(s, config))}
+
+
 def configured_commands(s, config):
     return {config.command, *(check.command for check in selected_archive_checks(s, config))}
 
@@ -1611,8 +1624,7 @@ def local_host_evidence(s, local, tier, paths):
     for entry in passed:
         command = entry["command"]
         record = (current_archive(s, config) if command == config.command else
-                  stages.completed_stage(s, checks[command].stage,
-                                         configured_archive_inputs(s, config, checks[command])))
+                  current_archive_check(s, config, checks[command]))
         if not record or not archive_matches(entry, record):
             return False
     return {entry["id"] for entry in local["checks"]} == set(s["criteria"])
@@ -1622,24 +1634,29 @@ def run_host_checks(s, recovery, paths):
     config = project_contract(s)
     if config:
         require(current_review(s), "Missing or stale verification review")
-        inputs = configured_archive_inputs(s, config)
 
-        def execute():
-            units = archive_units(s["head"], config=config)
-            require(successful_archive(s, config, units) and current_review(s)
-                    and inputs == configured_archive_inputs(s, config), "Stale or failed final archive")
-            return units
+        def run_check(check=None):
+            inputs = configured_archive_inputs(s, config, check)
+            name = check.stage if check else "archive-units"
 
-        units = recovery.run("archive-units", inputs, execute)
-        require(successful_archive(s, config, units), "Stale or failed final archive")
-        supplements = []
-        for check in selected_archive_checks(s, config):
-            check_inputs = configured_archive_inputs(s, config, check)
-            observed = recovery.run(check.stage, check_inputs,
-                                    lambda check=check: archive_units(s["head"], config=config, check=check))
-            supplements.append(dict(observed, inputDigest=stages.checksum(check_inputs),
-                                    check=archive_check_description(check)))
-        return dict(units, inputDigest=stages.checksum(inputs)), supplements
+            def acceptable(result):
+                return successful_archive(s, check or config, result)
+
+            def execute():
+                options = {"check": check} if check else {}
+                result = archive_units(s["head"], config=config, **options)
+                require(acceptable(result) and current_review(s)
+                        and inputs == configured_archive_inputs(s, config, check),
+                        f"{name}: stale or failed final archive")
+                return result
+
+            result = recovery.run(name, inputs, execute, accept_cached=acceptable)
+            return dict(result, inputDigest=stages.checksum(inputs))
+
+        units = run_check()
+        supplements = [dict(run_check(check), check=archive_check_description(check))
+                       for check in selected_archive_checks(s, config)]
+        return units, supplements
     supplements = []
     archive_input = [s["head"], archive_environment(), ARCHIVE_RUNNER]
     launcher = s.get("launcherRepair")
@@ -3114,7 +3131,8 @@ def restore_verification(folder, s):
     if "number" in s or "prEvidence" in s or "pr-create" in s.get("stages", {}):
         return
     config = project_contract(s)
-    if not config or current_archive(s, config):
+    if not config or (current_archive(s, config) and all(
+            current_archive_check(s, config, check) for check in selected_archive_checks(s, config))):
         return
     s["phase"] = "verification"
     for key in ("verified", "verification", "delivery", "local", "localDigest"):

@@ -51,7 +51,7 @@ def measure(scenario, *, baseline=False):
             return "git." + args[1]
         return "testProcess"
 
-    def stage(recovery, name, inputs, execute):
+    def stage(recovery, name, inputs, execute, **kwargs):
         if recovery.retry == name:
             counts["retry"] += 1
         return "stage." + name

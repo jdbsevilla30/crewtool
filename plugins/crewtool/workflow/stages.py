@@ -165,9 +165,9 @@ class Recovery:
             self.retried = True
         self.save(self.folder, self.state)
 
-    def run(self, name, inputs, execute):
+    def run(self, name, inputs, execute, *, accept_cached=None):
         completed = self.completed(name, inputs)
-        if completed:
+        if completed and (accept_cached is None or accept_cached(completed["result"])):
             return completed["result"]
         if self.retry and not self.retried and name != self.retry:
             raise StageFailed(f"{name} must run before {self.retry}. Resume the current checkpoint.")
