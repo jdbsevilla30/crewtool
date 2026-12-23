@@ -13,6 +13,32 @@ from unittest.mock import patch
 
 import run as w
 import scheduler
+import project_schema as schema
+
+
+class RosterConfiguration(unittest.TestCase):
+    def load(self, config):
+        manifest = w.project.MANIFEST
+        entries = {manifest: "100644 blob abc", w.project.GUIDANCE: None}
+        workflow = {w.project.WORKFLOWS + "checks.yml": "100644 blob def"}
+        with patch.object(w.project.implementation, "entries", side_effect=[entries, workflow]), patch.object(
+                w.project.tier_policy, "git_bytes", side_effect=[b"100", json.dumps(config).encode()]):
+            return w.project.load("published")
+
+    def test_optional_selector_round_trip(self):
+        original = dict(test=["npm", "test"], jobs=["checks"], workflow="checks.yml")
+        self.assertIsNone(self.load(original).linear_project)
+        for selector in ("b8e07441-ae8c-4f82-8e63-cb3431fd68ad", "PROJ-7", "ab9ee1"):
+            setup = dict(version=1, stack="configured", project=dict(linearProject=selector))
+            config = schema.publish_project(setup, original)
+            self.assertEqual(schema.load_project(schema.serialize_project(config)), config)
+            self.assertEqual(self.load(config).linear_project, selector)
+        for invalid in (None, [], "", " ", "not a slug", "--team", "secret_key", "a" * 40):
+            config = dict(original, linearProject=invalid)
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "linearProject"):
+                self.load(config)
+            with self.assertRaises(ValueError):
+                schema.validate_project(config)
 
 
 @contextmanager

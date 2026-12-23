@@ -3,7 +3,7 @@ import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 
-PROJECT_KEYS = frozenset(("test", "cwd", "workflow", "jobs", "linearStates"))
+PROJECT_KEYS = frozenset(("test", "cwd", "workflow", "jobs", "linearStates", "linearProject"))
 SETUP_KEYS = frozenset(("version", "stack", "project", "local"))
 _DISCOVERY = ("python", "-B", "-m", "unittest", "discover", "-s", "workflow", "-p", "test_run.py")
 PYTHON_TESTS = ("python", "-B", "-m", "unittest", "discover", "-s", "tests")
@@ -39,11 +39,23 @@ def _test_command(command, cwd, root):
     _path(command[command.index("-s") + 1], Path(root or Path.cwd()) / cwd)
 
 
+def linear_project(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", value):
+        try:
+            _text(value, r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,30}")
+        except ValueError:
+            raise ValueError("linearProject must be a Linear project UUID, slug ID or custom identifier") from None
+    return value
+
+
 def validate_project(project, *, strict=False, root=None):
     if not isinstance(project, dict) or set(project) - PROJECT_KEYS:
         raise ValueError("unknown project fields")
     for key, value in project.items():
-        if key in ("cwd", "workflow"):
+        if key == "linearProject":
+            linear_project(value)
+        elif key in ("cwd", "workflow"):
             if strict:
                 _path(value, root)
             elif not isinstance(value, str) or not value:
@@ -99,7 +111,7 @@ def publish_project(setup, existing=None, root=None):
     if setup["stack"] == "pending":
         # Leave a working project intact, including its implicit defaults.
         if not {"test", "workflow", "jobs"} <= result.keys():
-            for key in ("workflow", "jobs", "linearStates"):
+            for key in ("workflow", "jobs", "linearStates", "linearProject"):
                 if key in incoming:
                     result.setdefault(key, incoming[key])
         return result

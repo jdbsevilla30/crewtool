@@ -26,6 +26,17 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from workflow import capabilities as cap
 
 
+def load_tests(loader, tests, pattern):
+    # The published archive selects only test_run.py. Wider discovery already
+    # includes these modules independently.
+    if pattern == "test_run.py":
+        import test_project
+        import test_roster
+        for module in (test_project, test_roster):
+            tests.addTests(loader.loadTestsFromModule(module))
+    return tests
+
+
 class RepositoryRootTests(unittest.TestCase):
     def test_repository_root_discovery(self):
         """Run the required root suite inside the same verified source archive."""

@@ -9,9 +9,10 @@ import shlex
 import shutil
 
 if __package__:
-    from . import implementation, stages, tier_policy
+    from . import implementation, project_schema, stages, tier_policy
 else:
     import implementation
+    import project_schema
     import stages
     import tier_policy
 
@@ -38,6 +39,7 @@ class Project:
     states: tuple
     guidance: str
     digest: str
+    linear_project: str | None = None
 
     @property
     def command(self):
@@ -69,8 +71,9 @@ def load(base):
     config = json.loads(read(MANIFEST, 8192), object_pairs_hook=unique)
     required = {"test", "workflow", "jobs"}
     require(isinstance(config, dict) and required <= config.keys()
-            and config.keys() <= required | {"cwd", "changelog", "linearStates"},
-            f"Expected test, workflow and jobs with optional cwd, changelog and linearStates in {MANIFEST}")
+            and config.keys() <= required | {"cwd", "changelog", "linearStates", "linearProject"},
+            f"Expected test, workflow and jobs with optional cwd, changelog, linearStates and linearProject in {MANIFEST}")
+    selector = project_schema.linear_project(config["linearProject"]) if "linearProject" in config else None
     argv, workflow, jobs = (config[key] for key in ("test", "workflow", "jobs"))
     cwd = config.get("cwd", ".")
     changelog = config.get("changelog")
@@ -97,7 +100,7 @@ def load(base):
             "Configured cwd is missing from the published target")
     guidance = read(GUIDANCE, 16000) if files[GUIDANCE] else ""
     receipt = stages.checksum([files, entries[paths[0]]])
-    return Project(tuple(argv), cwd, workflow, tuple(jobs), changelog, tuple(states), guidance, receipt)
+    return Project(tuple(argv), cwd, workflow, tuple(jobs), changelog, tuple(states), guidance, receipt, selector)
 
 
 def protected(path):

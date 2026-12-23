@@ -29,7 +29,7 @@ class CrewtoolTests(unittest.TestCase):
             data = real_read(path)
             return data + b"changed" if path == target else data
 
-        for name in ("project_schema.py", "project.py", "implementation.py", "routing.py",
+        for name in ("project_schema.py", "project.py", "roster.py", "implementation.py", "routing.py",
                      "providers.py", "telemetry.py", "worker.md"):
             target = PLUGIN / "workflow" / name
             with self.subTest(name=name), patch.object(Path, "read_bytes", changed):
@@ -61,6 +61,26 @@ class CrewtoolTests(unittest.TestCase):
 
     def enable(self):
         self.command("enable", "--profile", "guarded-npm")
+
+    def test_roster_direct_dispatch(self):
+        with self.assertRaisesRegex(ValueError, "opt-in"):
+            self.command("generate-roster")
+        self.command("enable", "--profile", "configured", "--target", "trunk")
+        original = Path.cwd()
+        with patch("workflow.roster.generate", return_value="Roster is up to date") as generate, patch.object(
+                crewtool.subprocess, "call") as worker:
+            self.assertEqual(self.command("generate-roster"), 0)
+            generate.assert_called_once_with("trunk", None, None)
+            for mode in ("dry-run", "next", "diff"):
+                self.command("generate-roster", "--project", "ABC", "--" + mode)
+                generate.assert_called_with("trunk", "ABC", mode)
+            for flags in (("--next", "--diff"), ("--project", "A", "--project", "B"), ("--dry",)):
+                with self.assertRaises(SystemExit), patch("sys.stderr"):
+                    self.command("generate-roster", *flags)
+            self.assertEqual(generate.call_count, 4)
+            worker.assert_not_called()
+        self.assertEqual(Path.cwd(), original)
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_requires_opt_in_and_preserves_a_clean_worktree(self):
         with self.assertRaisesRegex(ValueError, "personal opt-in"):
