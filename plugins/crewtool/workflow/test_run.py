@@ -70,7 +70,11 @@ class ConfiguredRuntimeTests(unittest.TestCase):
     def test_required_archive_checks_reach_review_and_delivery_after_retry(self):
         self.run_configured_ticket(additional=True)
 
-    def run_configured_ticket(self, *, replan=False, scenario="normal", baseline=False, additional=False):
+    def test_archive_drift_after_lost_push_reply_recovers_before_pr_creation(self):
+        self.run_configured_ticket(interrupted_push=True)
+
+    def run_configured_ticket(self, *, replan=False, scenario="normal", baseline=False, additional=False,
+                              interrupted_push=False):
         implementation_blocked = replan
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -215,7 +219,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             patch.object(w, "execute_session", side_effect=execute),
             patch.object(w, "archive_units", side_effect=run_archive) as archive,
             patch.object(w, "scan", return_value=None) as scan,
-            patch.object(w, "publish") as publish,
+            patch.object(w, "publish", wraps=w.publish if interrupted_push else None) as publish,
         ):
             invoke("preflight")
             invoke("/project-plan")
@@ -312,6 +316,9 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 invoke("rework", state["version"])
                 expected_phases[3:3] = ["implementation", "verification"]
                 target = base
+            elif interrupted_push:
+                self.check_push_recovery(invoke, folder, state["version"], phases, archive_calls)
+                return
             else:
                 if additional:
                     with self.assertRaisesRegex(RuntimeError, "Fixture interrupted before comparison"):
@@ -352,6 +359,50 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 stale["checks"][-1]["archiveHead"] = state["head"]
                 stale["checks"][-1]["inputDigest"] = "wrong"
                 self.assertFalse(w.local_host_evidence(state, stale, "guarded", ["probe.py"]))
+
+    def check_push_recovery(self, invoke, folder, version, phases, archive_calls):
+        run = w.run
+        attempts = []
+
+        def interrupt(*args, **kwargs):
+            if args[:3] == ("gh", "pr", "create"):
+                attempts.append("create")
+                raise TimeoutError("lost PR reply")
+            result = run(*args, **kwargs)
+            if args[:2] == ("git", "push"):
+                attempts.append("push")
+                raise TimeoutError("lost push reply")
+            return result
+
+        with (patch.object(w, "gh", return_value=[]), patch.object(w, "run", side_effect=interrupt),
+              patch.object(w, "archive_environment", return_value="first") as environment):
+            with self.assertRaisesRegex(TimeoutError, "lost push reply"):
+                invoke("approve", version, "guarded")
+            pushed = scheduler.read(folder)
+            self.assertEqual(pushed["stages"]["branch-push"]["status"], "failed")
+            self.assertIn("prEvidence", pushed)
+            self.assertNotIn("pr-create", pushed["stages"])
+            self.assertNotIn("number", pushed)
+
+            environment.return_value = "second"
+            with self.assertRaisesRegex(TimeoutError, "lost PR reply"):
+                invoke("resume")
+            creating = scheduler.read(folder)
+            self.assertEqual(creating["stages"]["branch-push"]["status"], "completed")
+            self.assertEqual(creating["stages"]["pr-create"]["status"], "failed")
+            self.assertEqual(creating["stages"]["verification-review"], pushed["stages"]["verification-review"])
+            self.assertNotEqual(creating["stages"]["archive-units"]["input"],
+                                pushed["stages"]["archive-units"]["input"])
+            self.assertEqual(creating["verified"], pushed["head"])
+
+            # A lost creation reply may already have left a live PR.
+            environment.return_value = "third"
+            with self.assertRaisesRegex(RuntimeError, "Stale verification"):
+                invoke("resume")
+            self.assertEqual(scheduler.read(folder)["prEvidence"], creating["prEvidence"])
+            self.assertEqual(phases, ["planning", "implementation", "verification", "delivery"])
+            self.assertEqual(archive_calls, ["units", "units"])
+            self.assertEqual(attempts, ["push", "create"])
 
     def test_loader_reads_only_the_named_revision(self):
         import project
@@ -786,10 +837,16 @@ class GuardedVerification(unittest.TestCase):
                     self.assertIsNone(w.current_review(s))
                     self.assertIsNone(w.current_archive(s, config))
             self.assertTrue(w.current_archive(s, config))
+            s.update(phase="publish", prEvidence=w.digest("proposed body"))
+            s["stages"]["branch-push"] = dict(status="running")
             identity.return_value = [sys.executable, 123, 456]
+            published = dict(s, number=1)
+            w.restore_verification(None, published)
+            self.assertEqual(published, dict(s, number=1))
             w.restore_verification(None, s)
             self.assertEqual(s["phase"], "verification")
             self.assertNotIn("verified", s)
+            self.assertNotIn("prEvidence", s)
             self.assertIsNone(w.current_review(s))
             self.recovery.run("verification-review", w.configured_review_inputs(s, "agent"), lambda: review)
             self.assertTrue(w.current_review(s))

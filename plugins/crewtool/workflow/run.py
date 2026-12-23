@@ -3127,15 +3127,17 @@ def configured_review_inputs(s, environment, choice=None):
 
 
 def restore_verification(folder, s):
-    """Resume at the first invalid checkpoint before publication begins."""
-    if "number" in s or "prEvidence" in s or "pr-create" in s.get("stages", {}):
+    """Resume at the first invalid checkpoint until PR creation is attempted."""
+    # The push checkpoint already contains prEvidence for the proposed body.
+    # Only a creation attempt can leave an unconfirmed PR on the remote.
+    if "number" in s or "pr-create" in s.get("stages", {}):
         return
     config = project_contract(s)
     if not config or (current_archive(s, config) and all(
             current_archive_check(s, config, check) for check in selected_archive_checks(s, config))):
         return
     s["phase"] = "verification"
-    for key in ("verified", "verification", "delivery", "local", "localDigest"):
+    for key in ("verified", "verification", "delivery", "local", "localDigest", "prEvidence"):
         s.pop(key, None)
     save(folder, s)
 
