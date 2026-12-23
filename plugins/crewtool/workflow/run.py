@@ -825,7 +825,7 @@ def optional_check_names(config):
 
 
 def selected_archive_checks(s, config):
-    names = s["plan"].get("archiveChecks", [])
+    names = s.get("plan", {}).get("archiveChecks", [])
     require(isinstance(names, list) and all(isinstance(name, str) for name in names)
             and len(set(names)) == len(names) and set(names) <= optional_check_names(config),
             "Invalid optional archive checks in the approved plan")
@@ -1517,7 +1517,7 @@ def current_review(s):
 
 def configured_archive_inputs(s, config, check=None):
     review = s.get("stages", {}).get("verification-review", {})
-    environment = archive_environment(config, check=check)
+    environment = archive_environment(config, check=check) if check else archive_environment(config)
     inputs = [s["head"], environment, ARCHIVE_RUNNER, project.PROFILE,
             s["base"], s["worktree"], s["approval"], s["approvedDecision"], config.digest,
             config.argv, config.cwd, policy.VERSION,
