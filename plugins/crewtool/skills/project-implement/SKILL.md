@@ -13,7 +13,7 @@ Use a separate worktree for each implementation. For a Crewtool ticket, make edi
 
 For configured projects, require Guarded verification and manual merge. Report the archive result and each required hosted job for the reviewed revision. Follow the [configured project guide](../../workflow/usage.md#configured-projects) when the target or its verification contract changes.
 
-Keep the final archive pending during configured review. The host joins isolated diagnostics, stops on findings and records the full suite after review succeeds. Report the original source of reused diagnostics separately. Require the final reviewed revision, successful hosted checks and a confirmed merge before reporting completion. See [configured verification](../../workflow/usage.md#configured-guarded-verification).
+When a configured review supplies `pendingArchive`, map each covered criterion to its command with an empty result. The host joins isolated diagnostics before recording findings and runs the full suite after review passes. Keep the source revision of reused diagnostics separate from final evidence. Require the final archive and hosted checks on the reviewed revision and a confirmed manual merge before reporting completion. See [configured verification](../../workflow/usage.md#configured-guarded-verification).
 
 Use the [replanning guide](../../workflow/usage.md#replanning-after-a-prerequisite-merge) when a configured ticket stops before any implementation edits and the missing prerequisite lands on the published target. Present the new exact review before seeking approval.
 

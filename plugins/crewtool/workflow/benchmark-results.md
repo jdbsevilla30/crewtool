@@ -1,6 +1,6 @@
 # CREW-29 verification measurements
 
-All 12 corrected fixture tickets ran **one local suite each**. Active time fell **23.3%** when the baseline and corrected passes ran in both orders, below the 40% target. The first comparison measured a 46.6% decrease, but Git calls were slower during its baseline. Neither comparison includes real hosted or approval waits. The earlier 28.8% result and the historical 44m 32s ticket used different runs and are excluded.
+In the earlier CREW-29 comparison, all 12 revised fixture tickets ran **one local probe suite each**. Active time fell **23.3%** when the baseline and revised passes ran in both orders, below the 40% target. The measurements below predate the scope correction. Performance on the corrected head remains unverified. The first comparison measured a 46.6% decrease, but Git calls were slower during its baseline. Neither comparison includes real hosted or approval waits. The earlier 28.8% result and the historical 44m 32s ticket used different runs and are excluded.
 
 ## Method
 
@@ -58,6 +58,10 @@ The test profiler times each test including setup and cleanup, excluding class s
 
 ## Gate audit and limitations
 
-The configured archive runs `python -B -m unittest discover -s workflow -p test_run.py` from the plugin and includes project, roster and nested launcher coverage. Hosted **Crewtool tests** checks out the PR head on Ubuntu with Python 3.13 and adds explicit stage and root launcher discovery. The event title binds PR number, base and head. The wrapper checks the latest workflow path, event, revision, success, required job identity and rollup URL. Missing, ambiguous, pending, stale or failed evidence cannot confirm completion. Closure requires current sealed review and archive evidence, matching manual merge parents and target ancestry.
+On a normal ticket, the wrapper checks the exact approval and assigned worktree, records the reviewed implementation and commits it. The verification worker reads the full range while the host runs any applicable focused diagnostics. The host joins them before recording findings. After a successful sealed review the host checks commits and changelog, runs the full configured archive and attaches its evidence to the acceptance mapping. The scan and delivery review follow. Publication requires fresh local evidence and a separate publication scan.
+
+A finding stops the run before the full archive. Approved rework preserves the previous commit and reviews the correction, then verifies the updated range. Before publication, resume can reuse matching diagnostic, review and archive checkpoints. An archive-only input change preserves the review. A changed review invalidates the final archive. A failed scan can reuse both stages.
+
+The configured archive runs `python -B -m unittest discover -s workflow -p test_run.py` from the plugin and includes project, roster and nested launcher coverage. Hosted **Crewtool tests** checks out the PR head on Ubuntu with Python 3.13 and adds explicit stage and root launcher discovery. The event title binds PR number, base and head. The wrapper checks the latest workflow path, event, revision, success, required job identity and rollup URL. Missing, ambiguous, pending, stale or failed hosted evidence cannot confirm completion. Closure requires a confirmed manual merge with matching parents and target ancestry.
 
 The one-suite count is for `python -B probe.py` and excludes focused diagnostics and hosted execution. Retain both archive and hosted gates for AC1 through AC5 because environment, archive construction and coverage differ. Actual hosted duration, model latency and end-to-end savings remain unmeasured. Corrected-head archive, stage, launcher, redacted scan and hosted results belong to the wrapper.

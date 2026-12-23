@@ -460,9 +460,15 @@ class GuardedVerification(unittest.TestCase):
                 w.run_host_checks(s, self.recovery, self.paths)
             inputs = w.configured_review_inputs(s, agent.return_value)
             review = dict(ok=True, report="checked", observations=[dict(id="AC1", command=config.command)])
-            for status, ok in (("failed", True), ("running", True), ("completed", False)):
+            for change in (dict(report=" "), dict(observations=[]), dict(ok=False),
+                           dict(observations=[dict(id="AC1", command="focused")])):
                 s.pop("stages")
-                self.recovery.reconcile("verification-review", inputs, dict(review, ok=ok))
+                self.recovery.reconcile("verification-review", inputs, dict(review, **change))
+                self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), good)
+                self.assertIsNone(w.current_archive(s, config))
+            for status in ("failed", "running"):
+                s.pop("stages")
+                self.recovery.reconcile("verification-review", inputs, review)
                 s["stages"]["verification-review"]["status"] = status
                 self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), good)
                 self.assertIsNone(w.current_archive(s, config))
@@ -480,6 +486,12 @@ class GuardedVerification(unittest.TestCase):
             s["stages"].pop("archive-units")
             self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, config), good)
             self.assertTrue(w.current_archive(s, config))
+            for name in ("verification-review", "archive-units"):
+                with self.subTest(stage=name), patch.dict(s["stages"][name], resultDigest="wrong"):
+                    with self.assertRaisesRegex(w.stages.StageFailed, "stored evidence changed"):
+                        w.current_archive(s, config)
+            with patch.object(w.policy, "VERSION", "other"):
+                self.assertIsNone(w.current_archive(s, config))
             agent.return_value = "changed"
             self.assertIsNone(w.current_archive(s, config))
             agent.return_value = "agent"
@@ -513,45 +525,76 @@ class GuardedVerification(unittest.TestCase):
             archive.assert_called_once()
             self.assertTrue(archive.call_args.kwargs["focused"])
 
-    def test_hosted_identity_and_merge_cannot_replace_local_evidence(self):
+    def test_configured_hosted_evidence_requires_the_reviewed_run_and_job(self):
         s = self.state
-        s.update(number=1, verified="first", phase="closing", mergeSHA="merge")
+        s.update(number=1, verified=s["head"])
         checks, responses = hosted_fixture(s["base"], s["head"], self.config)
-        merged = dict(state="MERGED", mergeCommit=dict(oid="merge"), statusCheckRollup=checks)
-        jobs = responses["/actions/runs/42/jobs?filter=latest"]["jobs"]
+        pull = dict(state="OPEN", baseRefOid=s["base"], statusCheckRollup=checks)
+        runs, results, _ = responses.values()
+        run = runs["workflow_runs"][0]
+        job = results["jobs"][0]
         with (patch.object(w, "project_contract", return_value=self.config),
-              patch.object(w, "api", side_effect=lambda state, path: responses[path]),
-              patch.object(w, "archive_environment", return_value="sdk"),
-              patch.object(w, "observe", return_value=merged), patch.object(w, "approved"),
-              patch.object(w, "transition") as transition):
-            self.assertTrue(w.hosted_revision(s, merged))
+              patch.object(w, "api", side_effect=lambda state, path: responses[path])):
+            self.assertTrue(w.hosted_revision(s, pull))
+            for update in (dict(path="other.yml"), dict(event="push"), dict(display_title="PR 1 at old..first"),
+                           dict(head_sha="other"), dict(conclusion="failure")):
+                with self.subTest(run=update), patch.dict(run, update):
+                    self.assertFalse(w.hosted_revision(s, pull))
             for update in (dict(head_sha="stale"), dict(conclusion="failure"), dict(run_id=41),
                            dict(name="Other"), dict(html_url="different")):
-                with patch.dict(jobs[0], update):
-                    self.assertFalse(w.hosted_revision(s, merged))
-            with self.assertRaisesRegex(RuntimeError, "final archive"):
-                w.close(None, s, self.recovery)
-            transition.assert_not_called()
+                with self.subTest(job=update), patch.dict(job, update):
+                    self.assertFalse(w.hosted_revision(s, pull))
 
     def test_resume_invalidates_only_from_the_first_changed_stage(self):
         s = self.state
-        s.update(phase="delivery", verified="first", verification="report", local={})
+        # Without a focused command, changing the suite toolchain affects only the archive.
+        s.update(paths=["unknown.py"], phase="delivery", verified="first", verification="report", local={})
         with (patch.object(w, "project_contract", return_value=self.config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
               patch.object(w, "archive_environment", return_value="old") as env,
-              patch.object(w, "agent_environment", return_value="review"),
-              patch.object(w, "configured_review_inputs", return_value=["review"]),
+              patch.object(w, "agent_environment", return_value="review") as agent,
               patch.object(w, "save")):
-            self.recovery.reconcile("verification-review", ["review"], dict(ok=True))
+            review = dict(ok=True, report="checked", observations=[dict(id="AC1", command=self.config.command)])
+            inputs = w.configured_review_inputs(s, agent.return_value)
+            self.recovery.reconcile("verification-review", inputs, review)
             self.recovery.reconcile("archive-units", w.configured_archive_inputs(s, self.config),
                                     dict(unit_result("first", "Ran 1 test in 1s\nOK"), command=self.config.command))
-            w.restore_verification(None, s, self.recovery)
+            w.restore_verification(None, s)
             self.assertEqual(s["phase"], "delivery")
             env.return_value = "new"
-            w.restore_verification(None, s, self.recovery)
+            w.restore_verification(None, s)
             self.assertEqual(s["phase"], "verification")
             self.assertNotIn("verified", s)
-            self.assertIsNotNone(self.recovery.completed("verification-review", ["review"]))
+            self.assertEqual(w.current_review(s)["result"], review)
             self.assertIsNone(w.current_archive(s, self.config))
+            agent.return_value = "changed"
+            self.assertIsNone(w.current_review(s))
+
+    def test_final_archive_requires_sealed_review_and_reuses_matching_result(self):
+        s, config = self.state, self.config
+        s.update(plan=dict(render="", interaction=""), version="approved", decision=dict(reason="logic"))
+        review = dict(ok=True, report="checked", checks=[dict(id="AC1", command=config.command, result="")])
+        units = dict(unit_result(s["head"], "Ran 5 tests in 1s\nOK\n"), command=config.command)
+        with (patch.object(w, "project_contract", return_value=config),
+              patch.object(w, "crewtool_profile", return_value=w.project.PROFILE),
+              patch.object(w, "selection", return_value="guarded"), patch.object(w, "check_checkout"),
+              patch.object(w.policy, "changes", return_value=("diff", self.paths)),
+              patch.object(w, "archive_environment", return_value="sdk"),
+              patch.object(w, "agent_environment", return_value="review"),
+              patch.object(w, "archive_units", return_value=units) as archive):
+            w.verify_checks(s, review, [], defer_archive=True)
+            with self.assertRaisesRegex(RuntimeError, "verification review"):
+                w.final_verification(s, self.recovery, review, self.paths)
+            archive.assert_not_called()
+            inputs = w.configured_review_inputs(s, w.agent_environment())
+            self.recovery.run("verification-review", inputs, lambda: review)
+            result = w.final_verification(s, self.recovery, review, self.paths)
+            self.assertNotIn("local", review)
+            self.assertEqual(result, w.final_verification(s, self.recovery, review, self.paths))
+            archive.assert_called_once_with(s["head"], config=config)
+            self.assertTrue(w.local_host_evidence(s, result["local"], "guarded", self.paths))
+            result["local"]["checks"][0]["outputDigest"] = "wrong"
+            self.assertFalse(w.local_host_evidence(s, result["local"], "guarded", self.paths))
 
 
 class CapabilityContractTests(unittest.TestCase):

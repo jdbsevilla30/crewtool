@@ -270,7 +270,7 @@ def approve_review(folder, s, version, tier, *, rework=False):
     s.pop("priorTier", None)
 
 
-def reassess(folder, s, *, verify_evidence=True, recovering=False):
+def reassess(folder, s, *, verify_evidence=True):
     tier = selection(s)
     if s.get("launcherRepair"):
         repaired = s["launcherCommit"]
@@ -285,7 +285,6 @@ def reassess(folder, s, *, verify_evidence=True, recovering=False):
     diff, paths = policy.changes(s["base"], s["head"])
     if (not allowed_paths(paths, s["plan"]["paths"], tier)
             or not policy.safe_scope(s["base"], s["head"], paths, tier)):
-        require(not recovering, "Published scope changed. Review the approved paths.")
         validate_decision(s)
         s["priorTier"] = dict(decision=s["decision"], seal=s["approvedDecision"])
         s.update(phase="review", approval=None, blocked="Scope changed. Revise the brief.")
@@ -293,15 +292,15 @@ def reassess(folder, s, *, verify_evidence=True, recovering=False):
             s.pop(name, None)
         save(folder, s)
         raise RuntimeError(s["blocked"])
-    if verify_evidence and s["phase"] in ("delivery", "publish", "closing"):
+    if verify_evidence and s["phase"] in ("delivery", "publish"):
         local = s.get("local")
         require(isinstance(local, dict) and local.get("head") == s["head"]
                 and local.get("base") == s["base"]
                 and local.get("diff") == diff and local.get("tier") == tier
                 and local.get("ticket") == s["key"] and local.get("decision") == s["decision"]
                 and local.get("version") == s["version"]
-                and digest(policy.canonical(local)) == s.get("localDigest")
-                and local_host_evidence(s, local, tier, paths, recovering=recovering),
+                and local_host_evidence(s, local, tier, paths)
+                and digest(policy.canonical(local)) == s.get("localDigest"),
                 "Stale verification. Reverify.")
         if s.get("launcherRepair"):
             require(launcher_commands() <= {c["command"] for c in local["checks"]
@@ -1450,20 +1449,30 @@ def session(folder, s, t, brief, *, draft=None, units=None, supplements=()):
     return result
 
 
-def current_review(s, *, previous=None):
+def current_review(s):
     if "verification-review" not in s.get("stages", {}):
         return None
-    inputs = (configured_review_inputs(s, agent_environment()) if previous is None else
-              configured_review_inputs(s, previous["agent"], archive=previous["archive"]))
+    inputs = configured_review_inputs(s, agent_environment())
     review = stages.completed_stage(s, "verification-review", inputs)
-    if review and isinstance(review["result"], dict) and review["result"].get("ok") is True:
+    if not review:
+        return None
+    result = review["result"]
+    if not (isinstance(result, dict) and result.get("ok") is True
+            and isinstance(result.get("report"), str) and result["report"].strip()):
+        return None
+    observations = result.get("observations")
+    command = project_contract(s).command
+    if (isinstance(observations, list) and observations
+            and all(isinstance(c, dict) and c.get("command") for c in observations)
+            and {c.get("id") for c in observations} == set(s["criteria"])
+            and any(c["command"] == command for c in observations)):
         return review
     return None
 
 
-def configured_archive_inputs(s, config, *, archive=None):
+def configured_archive_inputs(s, config):
     review = s.get("stages", {}).get("verification-review", {})
-    environment = archive_environment(config) if archive is None else archive
+    environment = archive_environment(config)
     return [s["head"], environment, ARCHIVE_RUNNER, project.PROFILE,
             s["base"], s["worktree"], s["approval"], s["approvedDecision"], config.digest,
             config.argv, config.cwd, policy.VERSION,
@@ -1477,8 +1486,6 @@ def final_verification(s, recovery, review, paths):
     sealed = current_review(s)
     require(sealed and sealed["result"] == review, "Missing or stale verification review")
     observations = review["observations"]
-    require({c["id"] for c in observations} == set(s["criteria"])
-            and any(c["command"] == config.command for c in observations), "Incomplete acceptance evidence")
     units, _ = run_host_checks(s, recovery, paths)
     check_checkout(s)
     lines = [line for line in units["aggregated_output"].splitlines()
@@ -1516,15 +1523,15 @@ def successful_archive(s, config, units):
     return True
 
 
-def current_archive(s, config, *, previous=None):
-    if not current_review(s, previous=previous):
+def current_archive(s, config):
+    if not current_review(s):
         return None
-    inputs = configured_archive_inputs(s, config, archive=previous["archive"] if previous else None)
+    inputs = configured_archive_inputs(s, config)
     record = stages.completed_stage(s, "archive-units", inputs)
     return record if record and successful_archive(s, config, record["result"]) else None
 
 
-def local_host_evidence(s, local, tier, paths, *, recovering=False):
+def local_host_evidence(s, local, tier, paths):
     if tier == "ui-only":
         return True
     config = project_contract(s)
@@ -1533,9 +1540,7 @@ def local_host_evidence(s, local, tier, paths, *, recovering=False):
               and c.get("archiveHead") == s["head"] and c.get("outcome") == "passed"]
     if not config:
         return bool(passed)
-    # Historical inputs may establish the starting point for recovery only.
-    previous = local.get("environment") if recovering else None
-    record = current_archive(s, config, previous=previous)
+    record = current_archive(s, config)
     if not record:
         return False
     units = record["result"]
@@ -1664,7 +1669,6 @@ def record_local(s, result, recorded, tier, config):
                  interaction=plan["interaction"])
     result["local"] = local
     if config:
-        local["environment"] = dict(agent=agent_environment(), archive=archive_environment(config))
         result["report"] += (f"\n\nGuarded at {s['head']} against {s['base']}, brief {s['version']}. "
                              f"Local {config.command} passed in {config.cwd}. "
                              f"Hosted jobs pending at publication: {', '.join(config.jobs)}.")
@@ -1709,24 +1713,12 @@ def pr(s):
         "-R",
         s["repo"],
         "--json",
-        "id,number,url,title,body,state,headRefOid,headRefName,baseRefName,baseRefOid,mergeCommit,statusCheckRollup,autoMergeRequest,isCrossRepository",
+        "id,url,title,body,state,headRefOid,headRefName,baseRefName,baseRefOid,mergeCommit,statusCheckRollup,autoMergeRequest,isCrossRepository",
     )
     return p
 
 
-def configured_pr_identity(s, p):
-    if crewtool_profile() != project.PROFILE:
-        return
-    number = s["number"]
-    url = f"https://github.com/{s['repo']}/pull/{number}"
-    require(type(number) is int and number > 0 and p.get("number") == number and origin() == s["repo"]
-            and s["branch"] == "feature/" + s["key"] and s["branch"] != s["target"]
-            and p["url"].casefold() == url.casefold() and p["url"] == s.get("url", p["url"]),
-            "Published repository, branch or PR number changed")
-
-
 def validate_pr(s, p):
-    configured_pr_identity(s, p)
     require(
         p["headRefOid"] == s["verified"] == s["head"]
         and not p["isCrossRepository"]
@@ -1788,9 +1780,8 @@ def changelog(base, head, report):
     return decision
 
 
-def updatable_pr(s, current, *allowed_bodies, base=None):
+def updatable_pr(s, current, *allowed_bodies):
     p = pr(s)
-    configured_pr_identity(s, p)
     require(p["state"] == "OPEN" and not p["autoMergeRequest"]
             and not p["isCrossRepository"] and p["baseRefName"] == s["target"]
             and p["headRefOid"] == current and p["headRefName"] == s["branch"],
@@ -1798,9 +1789,6 @@ def updatable_pr(s, current, *allowed_bodies, base=None):
     validate_title(p["title"], s["key"])
     require(digest(p["body"].replace("\r\n", "\n").strip()) in allowed_bodies,
             "PR evidence changed. Preserve external edits and inspect manually.")
-    if base is not None:
-        require(p["baseRefOid"] == base and p["url"] == s.get("url"),
-                "Published PR or reviewed base changed")
     return p
 
 
@@ -1891,8 +1879,7 @@ def publish(folder, s, t, brief, *, recovery=None):
         check(s)
         body_digest = digest(body)
         inputs = [s["repo"], s["number"], s["base"], s["verified"], body_digest]
-        base = s["base"] if crewtool_profile() == project.PROFILE else None
-        p = updatable_pr(s, s["verified"], s["prEvidence"], body_digest, base=base)
+        p = updatable_pr(s, s["verified"], s["prEvidence"], body_digest)
         if digest(p["body"].replace("\r\n", "\n").strip()) != body_digest:
             s["pendingEvidence"] = body_digest
             save(folder, s)
@@ -1902,7 +1889,7 @@ def publish(folder, s, t, brief, *, recovery=None):
                     "--body-file", "-", data=body)
 
             recovery.run("pr-edit", inputs, edit)
-            p = updatable_pr(s, s["verified"], body_digest, base=base)
+            p = updatable_pr(s, s["verified"], body_digest)
             require(digest(p["body"].replace("\r\n", "\n").strip()) == body_digest,
                     "GitHub has not confirmed the updated PR evidence")
         recovery.reconcile("pr-edit", inputs, None)
@@ -2159,7 +2146,6 @@ def validate_pr_report(s, p):
 def observe(folder, s, *, snapshot=None, completed_main=None):
     p = pr(s) if snapshot is None else snapshot
     validate_pr_report(s, p)
-    validate_pr(s, p)
     checks = {}
     failed = False
     for c in p["statusCheckRollup"]:
@@ -2184,6 +2170,7 @@ def observe(folder, s, *, snapshot=None, completed_main=None):
     )
     save(folder, s)
     print(p["url"], p["state"], checks, "auto-merge", s["armed"])
+    validate_pr(s, p)
     require(not failed, "CI failed. Stop delivery and inspect any armed request.")
     require(p["state"] in ("OPEN", "MERGED"), "PR closed without merging")
     require(s["auto"] or not s["armed"], "Unexpected GitHub auto-merge")
@@ -2479,10 +2466,6 @@ def reconcile_done(folder, s):
         s.pop("mergeBlocker", None)
         save(folder, s)
     else:
-        config = project_contract(s)
-        if config:
-            require(current_archive(s, config), "Missing or stale final archive before reconciliation")
-            reassess(folder, s)
         observe(folder, s, snapshot=p, completed_main=main)
         require(check(s, external_done=True)["state"] == t["state"], "Linear status changed")
     require(s["phase"] == "closing" and s["mergeSHA"] == sha, "Merge not confirmed")
@@ -2500,10 +2483,7 @@ def close(folder, s, recovery=None):
     approved(folder, s)
     require(s["verified"] == s["head"], "Verification invalid")
     recovery = recovery or stage_recovery(folder, s)
-    config = project_contract(s)
-    if config:
-        require(current_archive(s, config), "Missing or stale final archive before closure")
-        reassess(folder, s)
+    if project_contract(s):
         git("merge-base", "--is-ancestor", s["mergeSHA"], fetch_main(folder))
     done = tracker_states(s)[2]
     transition(folder, s, done, "completed", recovery)
@@ -2595,14 +2575,6 @@ def shared_files(folder, s):
         print(s["key"], "Shared files", overlaps, "conflicts or unknown mergeability", conflicts)
 
 
-def require_reviewed_target(s, latest):
-    if latest != s["base"]:
-        git("merge-base", "--is-ancestor", s["base"], latest)
-        raise RuntimeError("Published target changed. Hold manual merge. For a clean target update, "
-                           f"merge {latest} into {s['branch']} with a ticket subject, update the same PR "
-                           "and resume for fresh verification. Review conflicts separately.")
-
-
 def refresh(folder, s):
     """Accept clean descendant updates and invalidate stale verification."""
     require(not git("status", "--porcelain"),
@@ -2614,9 +2586,7 @@ def refresh(folder, s):
     latest = fetch_main(folder)
     if crewtool_profile():
         require_published_launcher(latest)
-    if project_contract(s, base=latest) and "number" in s:
-        require(current == s["head"], "Restore the unchanged published ticket revision")
-        require_reviewed_target(s, latest)
+    project_contract(s, base=latest)
     if s.get("launcherRepair"):
         validate_launcher_tree(s, current)
         if current != s["head"]:
@@ -3020,66 +2990,24 @@ def stage_recovery(folder, s, retry=None):
     return stages.Recovery(folder, s, save, redact, retry, progress=progress)
 
 
-def configured_review_inputs(s, environment, *, archive=None):
+def configured_review_inputs(s, environment):
     # Delivery adds a verification digest after the review was recorded.
     config = project_contract(s)
     argv = implementation.focused_command(config, s["paths"])
-    diagnostics = [argv, archive if archive is not None else archive_environment(config)] if argv else []
+    diagnostics = [argv, archive_environment(config)] if argv else []
     return stage_input(dict(s, phase="verification", verification=None), environment, diagnostics)
 
 
-def published_checkpoint(folder, s, current, target):
-    """Validate the previous verification and the live PR before replacing either."""
-    require(s["phase"] in ("publish", "delivery") and s.get("verified") == s["head"]
-            and not s.get("pendingStatus") and not s.get("mergeSHA"),
-            "Expected the verified published revision")
-    approved(folder, s)
-    reassess(folder, s, recovering=True)
-    evidence(folder, s, "implementation")
-    evidence(folder, s, "verification")
-    if s["phase"] == "publish":
-        evidence(folder, s, "delivery")
-    updatable_pr(s, current, s["prEvidence"], s.get("pendingEvidence"), base=target)
-
-
-def invalidate_verification(s):
-    s["phase"] = "verification"
-    for key in ("verified", "verification", "delivery", "local", "localDigest"):
-        s.pop(key, None)
-
-
-def refresh_published_target(folder, s, current):
-    """A clean target merge starts a new review, never same-head evidence recovery."""
-    latest = fetch_main(folder)
-    require(current != s["head"] and latest != s["base"],
-            "Restore the unchanged published ticket revision")
-    candidate = dict(s, base=latest, head=current, phase="verification", revalidatingPR=True)
-    check(candidate)
-    require(git("show", "-s", "--format=%P", current).split() == [s["head"], latest]
-            and git("merge-base", s["head"], latest) == s["base"]
-            and git("merge-tree", "--write-tree", s["head"], latest) == git("rev-parse", current + "^{tree}"),
-            "Expected only a clean merge of the published target into the reviewed head")
-    validate_title(git("show", "-s", "--format=%s", current), s["key"])
-    check_commits(latest, current, s["key"])
-    published_checkpoint(folder, s, current, latest)
-    reassess(folder, candidate, recovering=True)
-    s.update(candidate)
-    invalidate_verification(s)
-    shared_files(folder, s)
-
-
-def restore_verification(folder, s, recovery):
-    """Re-enter the stage loop on drift without discarding compatible earlier records."""
+def restore_verification(folder, s):
+    """Resume at the first invalid checkpoint before publication begins."""
+    if "number" in s or "prEvidence" in s or "pr-create" in s.get("stages", {}):
+        return
     config = project_contract(s)
     if not config or current_archive(s, config):
         return
-    if "number" in s:
-        check_checkout(s)
-        published_checkpoint(folder, s, s["head"], s["base"])
-        # Check the fetched target while the verified checkpoint is still intact.
-        refresh(folder, s)
-        s["revalidatingPR"] = True
-    invalidate_verification(s)
+    s["phase"] = "verification"
+    for key in ("verified", "verification", "delivery", "local", "localDigest"):
+        s.pop(key, None)
     save(folder, s)
 
 
@@ -3216,14 +3144,8 @@ def workflow(folder, a):
         require(s["status"] == tracker_states(s)[1],
                 "Status does not match phase")
         require(git("branch", "--show-current") == s["branch"], "Wrong branch")
-        current = head()
-        changed = current != s["head"] or git("status", "--porcelain")
-        if changed and "number" in s and crewtool_profile() == project.PROFILE:
-            require(a.action == "resume" and s["phase"] in ("publish", "delivery"),
-                    "Restore the unchanged published ticket revision")
-            refresh_published_target(folder, s, current)
-            refreshed = True
-        elif changed:
+        changed = head() != s["head"] or git("status", "--porcelain")
+        if changed:
             require(s["phase"] != "closing", "Restore the merged checkpoint")
             s.pop("verified", None)
             s["phase"] = "verification"
@@ -3232,9 +3154,9 @@ def workflow(folder, a):
                 if s.get("armed"):
                     s["previouslyArmed"] = True
             save(folder, s)
-        if s.get("revalidatingPR") and not refreshed:
+        if s.get("revalidatingPR"):
             updatable_pr(s, head(), s["prEvidence"], s.get("pendingEvidence"))
-        if not refreshed and (changed or (s["phase"] == "delivery" and a.action == "resume")):
+        if changed or (s["phase"] == "delivery" and a.action == "resume"):
             require(a.action == "resume", "Resume to revalidate changes")
             refresh(folder, s)
             refreshed = True
@@ -3300,9 +3222,7 @@ def workflow(folder, a):
     if a.action == "approve":
         approve_review(folder, s, a.value, getattr(a, "tier", None), rework=getattr(a, "rework", False))
     if a.action == "resume" and s["phase"] in ("delivery", "publish"):
-        restore_verification(folder, s, recovery)
-        if "number" in s and s["phase"] == "verification":
-            refreshed = True
+        restore_verification(folder, s)
     if s["phase"] == "review":
         require(s.get("plan"), "Legacy brief. Revise before approval.")
         show(folder, s)
