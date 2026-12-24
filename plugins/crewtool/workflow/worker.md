@@ -34,6 +34,8 @@ When ready to commit, include one standalone `Commit: <subject>` line. Include t
 
 ## Verification
 
+When supplied, use `affectedChange` to check the earlier finding and its correction first. Cover the full approved scope and revisit any checks whose inputs changed.
+
 Independently inspect the complete base-to-head diff, including the changelog. Report one standalone `Changelog: updated` or `Changelog: skip - reason` and justify any omission.
 
 Map every acceptance ID in `checks`. Inspect the tests to establish coverage. For each criterion covered by the published suite, use the exact `pendingArchive.command` and an empty result string. Include at least one such mapping. Explain the coverage and any limitations. The host fills these results from the successful final archive after review. Keep the command pending and never run it yourself. Focused diagnostics cannot establish final acceptance.

@@ -1261,6 +1261,9 @@ def configured_session(folder, s, t, brief, draft, *, choice=None):
         job["reviewDraft"] = draft is not None
     if phase == "verification":
         config = project_contract(s)
+        change = affected_change(s)
+        if change:
+            job["affectedChange"] = change
         job["pendingArchive"] = dict(command=config.command, cwd=config.cwd)
         job["pendingArchiveChecks"] = [
             archive_check_description(check) for check in selected_archive_checks(s, config)]
@@ -2649,7 +2652,7 @@ def fetch_main(folder):
 
 
 def shared_files(folder, s):
-    paths = set(git("diff", "--name-only", s["base"], s["head"]).splitlines())
+    paths = set(implementation.changed_paths(s["base"], s["head"]))
     s["paths"] = sorted(paths)
     save(folder, s)
     overlaps = {}
@@ -2712,7 +2715,14 @@ def refresh(folder, s):
                                "commit with a ticket subject and resume for fresh tests")
     if current != s["head"] or latest != s["base"]:
         check_commits(latest, current, s["key"])
-        s.update(head=current, base=latest, phase="verification")
+        if current != s["head"] and crewtool_profile() == project.PROFILE and "number" not in s:
+            review = s.get("stages", {}).get("verification-review", {})
+            if (review.get("status") == "failed" and review.get("category") in
+                    ("application", "verification", "rework-limit") and (
+                        not review.get("checkpoint") or review["checkpoint"][2] == s["head"])):
+                approved(folder, s)
+                reserve_rework(s)
+        s.update(head=current, base=latest, phase="verification", blocked=None)
         for field in ("verified", "verification", "delivery"):
             s.pop(field, None)
         save(folder, s)
@@ -2731,6 +2741,61 @@ def review_files(s):
     require(all(Path(name).is_file() and not Path(name).is_symlink() for name in paths),
             "Expected regular files in rework")
     return {name: git("hash-object", "--", name) for name in paths}
+
+
+# One configured correction per exact approval, independent of model routing limits.
+MAX_APPROVED_REWORK = 1
+
+
+def bind_legacy_rework(folder, s):
+    """Freeze unversioned history against the saved approval before any revision."""
+    history = s.get("reworkHistory", ())
+    version = s.get("approval") or s.get("priorTier", {}).get("decision", {}).get("version")
+    if version and any("approval" not in entry for entry in history):
+        s["reworkHistory"] = [dict(entry, approval=entry.get("approval", entry.get("cleanApproval", version)))
+                              for entry in history]
+        save(folder, s)
+
+
+def rework_limit_reached(s):
+    if crewtool_profile() != project.PROFILE or "number" in s:
+        return False
+    return sum(entry.get("approval", entry.get("cleanApproval")) == s["approval"]
+               for entry in s.get("reworkHistory", ())) >= MAX_APPROVED_REWORK
+
+
+def rework_limit(s, finding):
+    return stages.StageFailed(
+        f"Correction limit reached for this approved brief. Latest finding: {finding[:450]}",
+        category="rework-limit", persistent=True,
+        recommendation="Revise the brief with the latest finding and approve the new exact version before correcting",
+        action=f'revise {s["key"]} "Describe the latest finding and the required correction"')
+
+
+def reserve_rework(s, *, clean_only=False):
+    if rework_limit_reached(s):
+        raise rework_limit(s, (s.get("blocked") or "See the saved correction history."))
+    entry = dict(head=s["head"], approval=s["approval"], blocked=s.get("blocked"),
+                 implementation=s.get("implementation"))
+    if clean_only:
+        entry["cleanApproval"] = s["approval"]
+    s["reworkHistory"] = [*s.get("reworkHistory", ()), entry]
+
+
+def recover_interrupted_correction(folder, s, recovery):
+    record = s.get("stages", {}).get("implementation-review", {})
+    if (s["phase"] != "implementation" or s.get("pendingDraft") or s.get("pendingTree")
+            or record.get("status") != "running"
+            or record.get("checkpoint") != stages.checkpoint_identity(s)
+            or not rework_limit_reached(s) or not git("status", "--porcelain")):
+        return
+    approved(folder, s)
+    edits = review_files(s)
+    check(s, draft=edits)
+    s.update(pendingDraft=draft_digest(s, edits), reworkDraft=True)
+    save(folder, s)
+    if recovery.retry == "implementation-review":
+        recovery.retry = None
 
 
 def prepare_rework(folder, s, version, *, clean_only=False):
@@ -2761,13 +2826,10 @@ def prepare_rework(folder, s, version, *, clean_only=False):
                             if record.get("status") == "failed" and record.get("category") == "application"), None)
     if archive_failure:
         s["blocked"] = archive_failure
-    history = dict(head=s["head"], blocked=s.get("blocked"), implementation=s["implementation"])
+    reserve_rework(s, clean_only=not draft)
     if draft:
         s["pendingDraft"] = draft_digest(s, draft)
         s["reworkDraft"] = True
-    else:
-        history["cleanApproval"] = s["approval"]
-    s["reworkHistory"] = [*s.get("reworkHistory", ()), history]
     s["phase"] = "implementation"
     return draft_files(s) if draft else None
 
@@ -3115,11 +3177,27 @@ def review_worker_receipt(selection):
     return stages.checksum(workers)
 
 
+def affected_change(state):
+    """Project the correction range while retaining the approved full-range review."""
+    version = state.get("approval")
+    prior = next((entry for entry in reversed(state.get("reworkHistory", ()))
+                  if entry.get("approval", entry.get("cleanApproval")) == version
+                  and entry.get("blocked")), None)
+    if prior is None:
+        return None
+    return dict(previousHead=prior["head"],
+                correctedPaths=sorted(implementation.changed_paths(prior["head"], state["head"])),
+                finding=prior["blocked"][:600])
+
+
 def configured_review_inputs(s, environment, choice=None):
     # Delivery adds a verification digest after the review was recorded.
     config = project_contract(s)
     argv = implementation.focused_command(config, s["paths"])
     diagnostics = [argv, archive_environment(config)] if argv else []
+    change = affected_change(s)
+    if change:
+        diagnostics.append(change)
     if choice is None:
         choice = worker_selection("verification-review", s, None, routing_config())
     return stage_input(dict(s, phase="verification", verification=None), environment, diagnostics,
@@ -3261,6 +3339,12 @@ def workflow(folder, a):
     require(s["key"] == key and s["worktree"] == str(Path.cwd()), "Wrong ticket or worktree")
     require(type(s.get("auto")) is bool, "Invalid merge mode")
     validate_history(s)
+    if crewtool_profile() == project.PROFILE:
+        bind_legacy_rework(folder, s)
+    if s["phase"] == "verification" and a.action in ("resume", "rework") and rework_limit_reached(s):
+        review = s.get("stages", {}).get("verification-review", {})
+        if review.get("category") == "rework-limit" and review.get("checkpoint") == stages.checkpoint_identity(s):
+            raise rework_limit(s, s.get("blocked") or "See the saved verification finding.")
     if a.action == "replan-on-target":
         if s["phase"] == "verification":
             replan_archive_checks(folder, s, a.value, a.replan_target, getattr(a, "launcher_base", None))
@@ -3286,6 +3370,8 @@ def workflow(folder, a):
         restore_approval(folder, s)
         require("number" in s or not TIER_FIELDS.isdisjoint(s),
                 "Untiered approval. Inspect the saved version and use attest-guarded or revise.")
+    if a.action == "resume" and crewtool_profile() == project.PROFILE:
+        recover_interrupted_correction(folder, s, recovery)
     if s.get("launcherRepair") and s["phase"] == "implementation":
         require(a.action == "resume" and s["head"] == s["launcherRepair"]["parent"]
                 and (s.get("pendingDraft") or s.get("pendingTree")), "Resume the sealed repair")
@@ -3309,6 +3395,8 @@ def workflow(folder, a):
                 "Rework requires the approved unpublished version and a draft needing correction. "
                 "Resume a pending review or retry its failed stage.")
         approved(folder, s)
+        if crewtool_profile() == project.PROFILE:
+            reserve_rework(s)
         if s.get("reworkDraft"):
             edits = review_files(s)
             check(dict(s, pendingDraft=None), draft=edits)
@@ -3485,6 +3573,13 @@ def workflow(folder, a):
                     if not checkpoint["ok"] and (phase != "implementation" or draft or repair
                                                  or not git("status", "--porcelain")):
                         s["blocked"] = checkpoint["report"]
+                        category = (checkpoint.get("context") or {}).get("blocker") or phase
+                        if configured_review and "number" not in s and category in ("application", "verification"):
+                            if rework_limit_reached(s):
+                                raise rework_limit(s, s["blocked"])
+                            raise stages.StageFailed(s["blocked"], category=category, persistent=True,
+                                                     recommendation="Correct the approved implementation",
+                                                     action=f'rework {key} {s["approval"]}')
                         raise stages.StageFailed(checkpoint["report"], category=phase)
                     if (phase == "implementation" and checkpoint["ok"] and not s.get("launcherRepair")
                             and git("status", "--porcelain") and checkpoint["paths"]

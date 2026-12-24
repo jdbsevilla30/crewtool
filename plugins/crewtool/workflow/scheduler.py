@@ -229,26 +229,59 @@ def dispatch(root, jobs, limit):
 def status(root, key):
     """Read the atomic checkpoint without credentials, a worker, or a model session."""
     valid(key)
-    s = read(root / key)
+    folder = root / key
+    s = read(folder)
     w.require(s.get("key") == key, "Missing or unexpected checkpoint")
+    try:
+        with lock(folder):
+            s = read(folder)
+        owned = False
+    except FileExistsError:
+        owned = True
+        s = read(folder)
     print(key, s["phase"], s.get("version", ""))
-    if s.get("pendingReplan"):
+    print("Current head", s.get("head") or "pending")
+    records = s.get("stages", {})
+    identity = w.stages.checkpoint_identity(s)
+    name = s.get("currentStage")
+    record = records.get(name, {})
+    if record.get("checkpoint") != identity:
+        name, record = None, {}
+        legacy = [(stage, entry) for stage, entry in records.items()
+                  if "checkpoint" not in entry and entry.get("status") in ("running", "failed")
+                  and w.stages.stage_allowed(s["phase"], stage)]
+        if legacy:
+            name, record = next((item for item in reversed(legacy) if item[1]["status"] == "running"),
+                                legacy[-1])
+    for stage, entry in records.items():
+        if entry["status"] == "completed":
+            print(stage, "completed attempts", entry["attempts"])
+    if owned:
+        print("Active stage", name if record.get("status") == "running" else s["phase"])
+    elif s.get("pendingReplan"):
         pending = s["pendingReplan"]
-        print("Interrupted baseline advance. Repeat replan-on-target",
-              key, pending["approval"], pending["target"])
-    if s.get("pendingDraft"):
-        print("Saved unstaged draft. Read-only review pending.")
-    if s.get("pendingTree"):
-        print("Saved staged tree. Commit recovery pending.")
-    if s.get("blocked"):
-        print(w.redact(s["blocked"]))
-    recovery = w.stages.Recovery(root / key, s, w.save, w.redact)
-    for name, record in s.get("stages", {}).items():
-        print(name, record["status"], "attempts", record["attempts"])
-        if record["status"] in ("failed", "running"):
+        print("Recovery: replan-on-target", key, pending["approval"], pending["target"])
+    elif name and record.get("status") in ("failed", "running"):
+        if record["status"] == "running":
+            print("Interrupted stage", name)
+        if record.get("action"):
+            print(w.redact(record.get("error", name)))
+            print("Recovery:", record["action"])
+        elif name == "commit" and s.get("pendingTree"):
+            print("Recovery: resume", key)
+        else:
+            recovery = w.stages.Recovery(folder, s, w.save, w.redact)
             print(w.redact(str(recovery.blocked(
                 name, record, exhausted=record["attempts"] >= w.stages.MAX_ATTEMPTS,
                 persistent=record.get("persistent") or record.get("category") == "application"))))
+    elif s.get("pendingDraft") or s.get("pendingTree"):
+        print("Saved unstaged draft. Read-only review pending." if s.get("pendingDraft")
+              else "Saved staged tree. Commit recovery pending.")
+        print("Recovery: resume", key)
+    elif s["phase"] == "review" and s.get("blocked"):
+        print(w.redact(s["blocked"]))
+    elif s["phase"] in w.ACTIVE | {"planning", "creating", "queued"}:
+        print("Recovery: resume", key)
 
 
 def schedule(a):

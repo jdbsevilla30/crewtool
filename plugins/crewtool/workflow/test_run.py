@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
 from threading import Barrier, Event
@@ -63,6 +64,9 @@ class ConfiguredRuntimeTests(unittest.TestCase):
 
     def test_unrelated_correction_still_needs_the_final_suite(self):
         self.run_configured_ticket(scenario="unrelated")
+
+    def test_interrupted_correction_hits_the_approval_limit_on_the_next_rejection(self):
+        self.run_configured_ticket(scenario="rework-limit")
 
     def test_replan_recovers_an_interrupted_fast_forward_and_requires_fresh_approval(self):
         self.run_configured_ticket(replan=True)
@@ -176,6 +180,9 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                     paths = ["probe.py"]
                     if job["reviewDraft"]:
                         paths = ["notes.md" if scenario == "unrelated" else "probe.py"]
+                    elif scenario == "rework-limit" and phases.count(phase) == 2:
+                        Path("probe.py").write_text("print('correction')\n")
+                        raise KeyboardInterrupt
                     else:
                         Path("probe.py").write_text("print('verified probe')\n")
                     result.update(report="Commit: Test the probe (EX-7)", paths=paths)
@@ -188,7 +195,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 result.update(report="Changelog: skip - no project changelog",
                               checks=[dict(id="AC1", command="python -B probe.py",
                                            result="verified probe" if baseline else "")])
-                if scenario != "normal" and phases.count(phase) == 1:
+                if scenario == "rework-limit" or (scenario != "normal" and phases.count(phase) == 1):
                     result.update(ok=False, report="Review finding")
                     result["context"].update(blocker="application", resolution="Correct fixture")
                 if additional:
@@ -309,6 +316,29 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 self.assertEqual(archive.call_count, int(baseline))
                 self.assertNotIn("verified", failed)
                 tree = Path(failed["worktree"])
+                if scenario == "rework-limit":
+                    with self.assertRaises(KeyboardInterrupt):
+                        invoke("rework", state["version"])
+                    with redirect_stdout(io.StringIO()) as interrupted:
+                        invoke("status")
+                    self.assertIn("Interrupted stage implementation-review", interrupted.getvalue())
+                    with self.assertRaisesRegex(RuntimeError, "Correction limit reached"):
+                        invoke("resume", "--retry-stage", "implementation-review")
+                    corrected = scheduler.read(folder)
+                    self.assertNotEqual(corrected["head"], failed["head"])
+                    self.assertEqual(corrected["approvedDecision"], failed["approvedDecision"])
+                    with redirect_stdout(io.StringIO()) as stopped:
+                        invoke("status")
+                    self.assertIn("Current head " + corrected["head"], stopped.getvalue())
+                    self.assertIn("Recovery: revise " + key, stopped.getvalue())
+                    self.assertEqual(stopped.getvalue().count("Recovery:"), 1)
+                    with self.assertRaisesRegex(RuntimeError, "Correction limit reached"):
+                        invoke("rework", state["version"])
+                    self.assertEqual(phases, ["planning", "implementation", "verification",
+                                              "implementation", "implementation", "verification"])
+                    archive.assert_not_called()
+                    publish.assert_not_called()
+                    return
                 if scenario == "unrelated":
                     (tree / "notes.md").write_text("clarification\n")
                 else:
