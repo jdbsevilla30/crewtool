@@ -62,6 +62,10 @@ def checksum(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
+def checkpoint_identity(state):
+    return [state.get(k) for k in ("phase", "base", "head", "approval")]
+
+
 def completed_stage(state, name, inputs):
     record = state.get("stages", {}).get(name)
     if record and record.get("input") == checksum(inputs) and record.get("status") == "completed":
@@ -121,6 +125,9 @@ class Recovery:
         detail = record.get("error") or "The previous execution was interrupted"
         resolution = RESOLUTION.get(category, "Inspect the failing gate and correct the reported cause.")
         checkpoint = f"resume {self.state.get('key', 'KEY')}"
+        if record.get("action"):
+            return StageFailed(f"{name} ({category}): {detail}", persistent=True, category=category,
+                               recommendation=record.get("recommendation"), action=record["action"])
         if exhausted or persistent:
             resolution = (f"Fix the underlying condition. {resolution} "
                           f"Then use {checkpoint} with changed "
@@ -189,7 +196,9 @@ class Recovery:
                 raise self.blocked(name, previous)
             attempt = previous["attempts"] + 1
 
-        record = dict(input=fingerprint, status="running", attempts=attempt)
+        record = dict(input=fingerprint, status="running", attempts=attempt,
+                      checkpoint=checkpoint_identity(self.state))
+        self.state["currentStage"] = name
         self.state.setdefault("stages", {})[name] = record
         self.state.setdefault("stageFailures", {}).setdefault(name, {})[progress] = record
         self.save(self.folder, self.state)
@@ -213,12 +222,15 @@ class Recovery:
             record.update(status="failed", error=self.redact(str(error))[:600],
                           persistent=isinstance(error, StageFailed) and error.persistent,
                           category=category)
+            if isinstance(error, StageFailed) and error.action:
+                record.update(action=error.action, recommendation=error.recommendation)
             self.save(self.folder, self.state)
             if attempt >= MAX_ATTEMPTS:
                 raise self.blocked(name, record, exhausted=True) from error
             raise
         self.state["stages"][name] = dict(input=fingerprint, status="completed", attempts=attempt,
-                                         result=result, resultDigest=checksum(result))
+                                         checkpoint=record["checkpoint"], result=result,
+                                         resultDigest=checksum(result))
         self.clear_failure(name, progress)
         self.save(self.folder, self.state)
         return result
