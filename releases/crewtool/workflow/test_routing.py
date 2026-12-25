@@ -1,5 +1,6 @@
 """Routing regressions using the real launcher arguments and fixture transcripts."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -290,6 +291,44 @@ class Routing(unittest.TestCase):
             result, _, _ = self.route("implementation-review")
         self.assertFalse(result["ok"])
         self.assertEqual(len(self.events), 1)
+
+    def test_resume_reconciles_completed_native_result_without_launching(self):
+        self.finish("completed-native")
+        task = "verification-review"
+        choice = routing.select(task, routing.load())
+        fingerprint = stages.checksum("fixture inputs")
+        stage = dict(status="running", input=fingerprint, attempts=1, worker=run.routing_receipt(choice))
+        self.state["stages"] = {task: stage}
+        run.routed_worker(self.folder, self.state, task, choice, "fixture", self.schema, None)
+        record = self.state["sessions"][-1]
+        record.update(exit="interrupted", ids=[])
+        record.pop("checkpoint")
+        record.pop("checkpointDigest")
+        log = self.folder / "agent-logs" / record["log"]
+        log.with_suffix(".exit").write_text(json.dumps(dict(
+            exit=0, stdout=hashlib.sha256(log.with_suffix(".jsonl").read_bytes()).hexdigest())), encoding="ascii")
+        recovery = stages.Recovery(self.folder, self.state, run.save, run.redact)
+        result = recovery.run(
+            task, "fixture inputs",
+            lambda: run.routed_worker(self.folder, self.state, task, choice, "fixture", self.schema, None)[0],
+            worker=stage["worker"], recover=lambda: run.native_candidate(self.folder, self.state, task))
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(self.events), 1)
+        self.assertEqual(self.state["stages"][task]["attempts"], 1)
+
+    def test_stable_probe_cache_is_scoped_by_tool_environment_and_command(self):
+        executable = self.folder / "probe"
+        executable.touch()
+        args = [str(executable), "--help"]
+        with patch.object(providers, "probe", return_value=SimpleNamespace(returncode=0)) as probe:
+            with providers.probe_scope():
+                providers.executable_probe(args, {}, self.folder)
+                providers.executable_probe(args, {}, self.folder)
+                providers.executable_probe(args, {"PATH": "different"}, self.folder)
+                executable.write_bytes(b"new")
+                providers.executable_probe(args, {}, self.folder)
+            providers.executable_probe(args, {}, self.folder)
+        self.assertEqual(probe.call_count, 4)
 
     def test_interrupted_reservation_and_changed_configuration_share_task_budget(self):
         self.configure({"budget": {"task_attempts": 1}})

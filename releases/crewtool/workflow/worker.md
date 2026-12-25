@@ -81,3 +81,7 @@ Read the focused check manifest at `.crewtool/verification.json` when present. U
 Map the published test command and named hosted jobs to the acceptance criteria. Flag changes to project configuration, GitHub workflow files or archive attributes for separate review.
 
 Map the published additional archive checks to the criteria they cover. When the schema includes `archiveChecks`, list the optional check names needed for this brief and omit irrelevant checks. The runner automatically includes mandatory checks. Plan to add requested regression tests to the existing suite when its published command can run them. Record optional live checks and any limits as observations. Block for a missing command only when an explicit acceptance requirement or the published policy requires evidence the existing commands cannot produce.
+
+## Configured archive receipts
+
+For a configured runner-owned archive, map its exact command to the applicable acceptance IDs and use `archive-receipt` for the result. Use the working directory and baseline metadata when assessing what each check proves. Preserve exact observations for worker-run commands. Use `code-defect` only when the report names the changed behavior, the violated requirement and the evidence tying them together.

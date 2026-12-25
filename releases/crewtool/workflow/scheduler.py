@@ -98,7 +98,10 @@ def cycle_from(root, state):
     path = []
 
     def next_dependencies(key):
-        candidate = state if key == start else read(root / key)
+        try:
+            candidate = state if key == start else read(root / key)
+        except (OSError, ValueError):
+            return iter(())
         if candidate.get("repo") != state["repo"] or candidate.get("phase") == "done":
             return iter(())
         return iter(candidate.get("waiting", candidate.get("dependencies", ())))
@@ -143,29 +146,38 @@ def queued(folder, a, s):
     for key in deps:
         valid(key)
     s.update(dependencies=list(deps), waiting=[], merges=[])
+    recovery = []
     for key, status in deps.items():
-        prior = read(folder.parent / key)
-        if (status == "completed" and prior.get("phase") in ("publish", "closing")
-                and "number" in prior and not prior.get("revalidatingPR")):
-            worker(folder.parent, SimpleNamespace(action="reconcile", key=key))
-            prior = read(folder.parent / key)
-        if status != "completed" or (prior and prior["phase"] != "done"):
+        if status != "completed":
             s["waiting"].append(key)
-        elif prior:
-            w.require(prior["repo"] == s["repo"], "Different dependency repository")
-            if "rewriteEvidence" in prior or "rewriteDigest" in prior:
-                w.require(prior["key"] == key and prior["target"] == target, "Unexpected recovered dependency")
-                s["merges"].append(merge_recovery.confirmed_merge(folder.parent / key, prior))
-            else:
-                s["merges"].append(prior["mergeSHA"])
-        else:
-            prs = w.gh("pr", "list", "-R", s["repo"], "--base", target,
-                       "--head", "feature/" + key, "--state", "merged",
-                       "--json", "mergeCommit,isCrossRepository")
-            if len(prs) == 1 and not prs[0]["isCrossRepository"]:
-                s["merges"].append(prs[0]["mergeCommit"]["oid"])
-            else:
+            continue
+        try:
+            prior = read(folder.parent / key)
+            if (status == "completed" and prior.get("phase") in ("publish", "closing")
+                    and "number" in prior and not prior.get("revalidatingPR")):
+                worker(folder.parent, SimpleNamespace(action="reconcile", key=key))
+                prior = read(folder.parent / key)
+            if prior and prior["phase"] != "done":
                 s["waiting"].append(key)
+            elif prior:
+                w.require(prior["repo"] == s["repo"], "Different dependency repository")
+                if "rewriteEvidence" in prior or "rewriteDigest" in prior:
+                    w.require(prior["key"] == key and prior["target"] == target, "Unexpected recovered dependency")
+                    s["merges"].append(merge_recovery.confirmed_merge(folder.parent / key, prior))
+                else:
+                    s["merges"].append(prior["mergeSHA"])
+            else:
+                prs = w.gh("pr", "list", "-R", s["repo"], "--base", target,
+                           "--head", "feature/" + key, "--state", "merged",
+                           "--json", "mergeCommit,isCrossRepository")
+                if len(prs) == 1 and not prs[0]["isCrossRepository"]:
+                    s["merges"].append(prs[0]["mergeCommit"]["oid"])
+                else:
+                    s["waiting"].append(key)
+        except (OSError, RuntimeError, ValueError, KeyError, w.subprocess.TimeoutExpired) as error:
+            s["waiting"].append(key)
+            recovery.append(f"{key}: {w.operator_error(error) if hasattr(w, 'operator_error') else w.redact(str(error))}")
+    s["dependencyRecovery"] = recovery
     s["dependencyCycle"] = cycle_from(folder.parent, s)
     w.save(folder, s)
     if s["dependencyCycle"]:
@@ -173,8 +185,10 @@ def queued(folder, a, s):
                            "Correct the cyclic blocking relations", f"resume {a.key}"))
         return
     if s["waiting"]:
+        for detail in recovery:
+            print("Prerequisite recovery", detail)
         print(save_blocker(folder, s, "dependency", "Waiting for confirmed merges " + ", ".join(s["waiting"]),
-                           "Finish and confirm the listed prerequisite merges", f"resume {a.key}"))
+                           "Confirm the listed prerequisite merges, then resume this ticket", f"resume {a.key}"))
         return
     w.eligible(t, ready, a.key)
     base = w.fetch_main(folder)
@@ -217,7 +231,7 @@ def worker(root, a):
             raise FileExistsError(f"Legacy running lock exists. Confirm no worker is active before "
                                   f"clearing the lock, then run resume {a.key}.")
         state = read(folder)
-        with w.telemetry.execution(folder, a.key, a.action, state):
+        with w.providers.probe_scope(), w.telemetry.execution(folder, a.key, a.action, state):
             return locked_worker(root, folder, a, original, state)
 
 
@@ -238,7 +252,7 @@ def locked_worker(root, folder, a, original, s):
                     w.validate_history(s)
                     tier = w.restore_approval(folder, s)
                     print(a.key, "Already approved", s["approval"], s["phase"], tier or "",
-                          folder / "brief.md")
+                          w.brief_path(folder, s))
                     if tier is None and s["phase"] != "done" and "number" not in s:
                         print("Untiered approval. Review workflow/usage.md before attest-guarded or revise.")
                     elif s.get("blocker"):
@@ -427,6 +441,11 @@ def status(root, key):
         cycle = cycle_from(root, s) if s.get("repo") else []
         if cycle:
             print("Dependency cycle", " → ".join(cycle), f"Correct the blocking relations, then resume {key}.")
+    for detail in s.get("dependencyRecovery", ()):
+        print("Prerequisite recovery", detail)
+    if s.get("pendingReplan"):
+        pending = s["pendingReplan"]
+        print("Recovery: replan-on-target", key, pending["approval"], pending["target"])
     if s.get("number"):
         print("PR", s["number"], s.get("url", ""), s.get("prStatus", "unobserved"),
               "auto-merge", bool(s.get("armed")))
@@ -471,16 +490,25 @@ def schedule(a):
     s = read(root / keys[0])
     if s["phase"] == "done":
         waiting = []
+        skipped = 0
+        if merge_event:
+            print(keys[0], "Confirmed complete", s.get("mergeSHA", ""))
         for folder in sorted(root.iterdir()):
             if folder.is_dir() and (folder / "state.json").exists():
-                state = read(folder)
-                if state["phase"] == "queued" and keys[0] in state["dependencies"]:
+                try:
+                    state = read(folder)
+                except (OSError, ValueError):
+                    skipped += 1
+                    continue
+                if state.get("phase") == "queued" and keys[0] in state.get("dependencies", ()):
                     if merge_event and (state["repo"] != s["repo"]
                                         or state.get("target", s["target"]) != s["target"]
                                         or keys[0] not in state.get("waiting", state["dependencies"])):
                         continue
                     waiting.append(SimpleNamespace(key=folder.name, action="wake", value=None,
                                                    launcher_base=getattr(a, "launcher_base", None)))
+        if skipped:
+            print(f"Skipped {skipped} unreadable checkpoint(s). Inspect local checkpoint diagnostics before retrying.")
         if merge_event:
             available = len(waiting)
             if available > MERGE_WAKE_LIMIT:
@@ -490,6 +518,14 @@ def schedule(a):
                 with w.telemetry.execution(root / keys[0], keys[0], "wake-after-merge", s):
                     w.telemetry.event("reconciliation_dependents", eligible=available, dispatched=len(waiting))
                     with w.telemetry.reconciliation_step("dependents", "dependency"):
-                        dispatch(root, waiting, min(s.get("parallel", 2), 2))
+                        try:
+                            dispatch(root, waiting, min(s.get("parallel", 2), 2))
+                        except Exception as error:
+                            print(f"Dependent processing deferred. Repeat reconcile-merge {keys[0]}.")
+                            print(w.operator_error(error))
         else:
-            dispatch(root, waiting, s.get("parallel", 2))
+            try:
+                dispatch(root, waiting, s.get("parallel", 2))
+            except Exception as error:
+                print(f"Dependent processing deferred. Repeat {a.action} {keys[0]}.")
+                print(w.operator_error(error))

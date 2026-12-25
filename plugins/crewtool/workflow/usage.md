@@ -231,7 +231,7 @@ Resume an interrupted rework with its saved approval. Use the named stage retry 
 - A clean checkout allows one explicit rework session for the current approval. If a correction fails again, inspect the cause and prepare changed files in the assigned checkout. With existing edits, first inspect the ticket diff. The wrapper only accepts unstaged modifications to approved tracked files and starts a read-only review of that draft. It rejects staged, untracked, deleted or out-of-scope files and checks the reviewed contents again before committing.
 - If a saved unstaged implementation still needs code changes after read-only review, `rework` can repair that exact sealed draft under the existing approval. The wrapper checks its recorded bytes before starting the edit session and seals the result again. Use this path for code defects, not for sandbox or host failures.
 - Rework validates the existing approval, decision, branch, head, live ticket and previous implementation. It preserves the prior commit and records the previous report digest and blocker in reworkHistory. The wrapper invalidates old verification, checks the full updated range and requires fresh verification and delivery. A scope change still stops publication.
-- If main advanced, the existing base-update checkpoint applies after committing the correction. Merge the requested main commit in the ticket worktree and resume. Never change the checkpoint manually. When Git lacks an identity, the wrapper uses Codex attribution only for that commit.
+- If main advanced, the existing base-update checkpoint applies after committing the correction. Merge the requested main commit in the ticket worktree and resume. Never change the checkpoint manually.
 
 ### Configured Guarded verification
 

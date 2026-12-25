@@ -151,10 +151,18 @@ class ConfiguredHostedReview(unittest.TestCase):
                 folder = root / name
                 folder.mkdir(parents=True)
                 w.save(folder, state)
+            corrupt = root / "EX-4"
+            corrupt.mkdir()
+            (corrupt / "state.json").write_text("{", encoding="utf8")
             request = SimpleNamespace(action="reconcile-merge", keys=[key], parallel=2)
+            output = io.StringIO()
             with (patch.object(w, "git", return_value=str(common)),
-                  patch.object(scheduler, "dispatch") as dispatch, redirect_stdout(io.StringIO())):
+                  patch.object(scheduler, "dispatch", side_effect=[None, FileExistsError("busy")]) as dispatch,
+                  redirect_stdout(output)):
                 scheduler.schedule(request)
+            self.assertIn("Confirmed complete", output.getvalue())
+            self.assertIn("unreadable checkpoint", output.getvalue())
+            self.assertIn("Dependent processing deferred", output.getvalue())
             first, second = [call.args for call in dispatch.call_args_list]
             self.assertEqual([job.key for job in first[1]], [key])
             self.assertEqual([(job.key, job.action) for job in second[1]],
@@ -1026,7 +1034,7 @@ class Workflow(unittest.TestCase):
     def test_legacy_revision_finalizes_cached_planning_without_new_session(self):
         self.invoke()
         state = self.state()
-        brief_path = self.folder / "brief.md"
+        brief_path = w.brief_path(self.folder, state)
         brief = brief_path.read_text(encoding="utf8")
         result = state["stages"]["planning-review"]["result"]
         del state["plan"], state["recommendation"]
@@ -1053,6 +1061,26 @@ class Workflow(unittest.TestCase):
     def test_planning_result_rejects_incompatible_saved_schema(self):
         self.assertRaisesRegex(RuntimeError, "Incompatible planning-review", w.planning_result,
                                dict(ok=True, report="A", criteria=["A"], paths=[]))
+
+    def test_interruption_before_brief_pointer_preserves_the_previous_review(self):
+        self.invoke()
+        previous = self.state()
+        self.plan_update = " with a changed criterion"
+        persist = w.persist_brief
+
+        def interrupted(folder, state, report):
+            with patch.object(w, "save", side_effect=KeyboardInterrupt):
+                persist(folder, state, report)
+
+        with patch.object(w, "persist_brief", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            self.invoke("revise", "clarify AC1")
+        mid = self.state()
+        self.assertEqual(mid["briefFile"], previous["briefFile"])
+        self.assertEqual(mid["version"], previous["version"])
+        self.assertEqual(len(list(self.folder.glob("brief-*.md"))), 2)
+        self.invoke("resume")
+        self.assertNotEqual(self.state()["version"], previous["version"])
+        self.assertEqual(self.events, ["planning", "planning"])
 
     def test_invalid_planning_result_is_retryable_without_promoting_it(self):
         valid = dict(ok=True, report="AC1 fixture", criteria=["AC1"], paths=["edit.txt"],
@@ -1377,7 +1405,7 @@ class Workflow(unittest.TestCase):
         self.plan_update = " with a changed criterion"
         self.invoke("revise", "clarify the criterion")
         self.assertRaises(RuntimeError, self.invoke, "approve", old, tier="guarded")
-        (self.folder / "brief.md").write_text("different")
+        w.brief_path(self.folder, self.state()).write_text("different")
         self.assertRaises(RuntimeError, self.approve)
         self.invoke("reject")
         self.assertRaises(RuntimeError, self.invoke, "resume")
@@ -1504,7 +1532,8 @@ class Workflow(unittest.TestCase):
             w.git("--git-dir", str(self.remote), "fetch", str(self.primary),
                   "feature/EX-1:main")
             self.ci = "FAILURE"
-            self.assertRaisesRegex(RuntimeError, "CI failed", scheduler.worker, root, job)
+            scheduler.worker(root, job)
+            self.assertIn("CI failed", scheduler.read(root / job.key)["dependencyRecovery"][0])
             self.assertEqual(self.state()["phase"], "publish")
             self.assertEqual(scheduler.read(root / job.key)["waiting"], ["EX-1", "EX-3"])
             self.ci = "SUCCESS"
@@ -1679,7 +1708,7 @@ class Workflow(unittest.TestCase):
         s = self.state()
         s.pop("plan")
         s.pop("recommendation")
-        brief = (self.folder / "brief.md").read_text(encoding="utf8")
+        brief = w.brief_path(self.folder, s).read_text(encoding="utf8")
         token = w.digest(json.dumps([s["key"], s["auto"], s["revision"], brief, s["criteria"]]))
         s.update(approval=token, version=token, phase="publish")
         w.save(self.folder, s)
@@ -1773,7 +1802,7 @@ class Workflow(unittest.TestCase):
         self.assertRaises(RuntimeError, self.approve)
         s = self.state()
         token = s["approval"]
-        brief = self.folder / "brief.md"
+        brief = w.brief_path(self.folder, s)
         original = brief.read_text()
         brief.write_text("stale copy")
         w.save(self.folder, dict(s, version="outdated", criteria=["wrong"]))
@@ -1797,10 +1826,10 @@ class Workflow(unittest.TestCase):
         self.assertRaises(RuntimeError, self.approve)
         s = self.state()
         (self.folder / ("approved-" + s["approval"] + ".json")).unlink()
-        (self.folder / "brief.md").unlink()
+        w.brief_path(self.folder, s).unlink()
         w.save(self.folder, dict(s, approval="f" * 64))
         self.assertRaisesRegex(RuntimeError, "exact approved", self.invoke, "resume")
-        self.assertFalse((self.folder / "brief.md").exists())
+        self.assertFalse(w.brief_path(self.folder, s).exists())
         w.save(self.folder, s)
         self.failed_phase = ""
         self.invoke("resume", retry_stage="verification-review")
@@ -1967,6 +1996,21 @@ class Workflow(unittest.TestCase):
         self.assertEqual([(r["routingTier"], r["routingTrigger"]) for r in review],
                          [("standard", "initial"), ("standard", "provider-fallback"), ("advanced", "reasoning")])
         self.assertEqual(state["stages"]["verification-review"]["attempts"], 1)
+
+    def test_optional_summary_timeout_preserves_delivery_eligibility(self):
+        self.invoke()
+        routes = self.primary.parent / "routing-summary.json"
+        routes.write_text(json.dumps({"tasks": {"delivery-summary": {}}}), encoding="utf8")
+        timeout = w.stages.StageFailed("fixture summary timeout", category="timeout")
+        with (patch.dict(os.environ, CREWTOOL_ROUTING_FILE=str(routes)),
+              patch.object(w, "summarize_delivery", side_effect=timeout)):
+            self.approve()
+        state = self.state()
+        self.assertEqual(state["phase"], "publish")
+        self.assertEqual(state["verified"], state["head"])
+        self.assertEqual(state["deliveryWarning"]["category"], "timeout")
+        self.assertEqual(w.evidence(self.folder, state, "delivery"),
+                         state["stages"]["delivery-report"]["result"]["report"])
 
     def test_revision_change_invalidates_active_evidence_before_retry(self):
         self.invoke()
@@ -2392,7 +2436,8 @@ if __name__ == "__main__":
         for key in ("EX-1", "EX-2"):
             self.assertEqual(state(key)["phase"], "review", result.stderr)
             self.assertEqual(state(key)["branch"], "feature/" + key)
-            self.assertEqual((self.folder.parent / key / "brief.md").read_text(), "AC1 " + key)
+            folder = self.folder.parent / key
+            self.assertEqual(w.brief_path(folder, scheduler.read(folder)).read_text(), "AC1 " + key)
         self.assertEqual(state("EX-4")["waiting"], ["EX-1"])
         self.assertEqual(state("EX-5")["waiting"], ["EX-3"])
         self.assertNotIn("worktree", state("EX-4"))

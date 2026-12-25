@@ -1,6 +1,7 @@
 """Run from the root of a Git checkout with Python 3.10+."""
 
 import argparse
+from dataclasses import replace
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 if __package__:
@@ -9,7 +10,7 @@ else:
     import conventions, implementation, project, providers, routing, stages, telemetry, tier_policy as policy, verification
 import hashlib
 from functools import cached_property, lru_cache
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import inspect
 import json
 import os
@@ -52,7 +53,11 @@ def require(condition, reason):
 
 
 def operator_error(error):
-    return getattr(error, "blocker_summary", None) or redact(str(error))
+    detail = getattr(error, "blocker_summary", None)
+    if detail:
+        return detail
+    action = getattr(error, "action", None)
+    return redact(str(error)) + (f"\nRecovery: {action}" if action else "")
 
 
 def digest(value):
@@ -338,7 +343,7 @@ def approve_review(folder, s, version, tier, *, rework=False):
     require(s.get("plan"), "Legacy brief. Revise before approval.")
     if s["phase"] != "review" or s.get("blocked") or version != s["version"]:
         raise stages.StageFailed("Wrong version or blocked", category="request")
-    brief = (folder / "brief.md").read_text(encoding="utf8")
+    brief = brief_path(folder, s).read_text(encoding="utf8")
     require(brief_version(s, brief, s["criteria"]) == version, "Stale brief. Revise.")
     candidate = dict(s)
     if tier is not None:
@@ -560,7 +565,7 @@ def attest_guarded(folder, s, version):
                                          "legacyAttestation", "pendingTree"})
             and version == s["version"] == s["approval"] and re.fullmatch("[0-9a-f]{64}", version),
             "Expected an unpublished manual legacy approval and exact version")
-    brief = (folder / "brief.md").read_text(encoding="utf8")
+    brief = brief_path(folder, s).read_text(encoding="utf8")
     require(approved_version(s, brief, s["criteria"]) == version, "Stale legacy approval")
     report = evidence(folder, s, "implementation")
     plan = recovery_plan(brief, s["paths"])
@@ -577,7 +582,7 @@ def attest_guarded(folder, s, version):
     require(policy.allowed_paths(diff_paths, plan["paths"], "guarded"), "Scope changed")
     backup = folder / ("before-attestation-" + uuid.uuid4().hex)
     backup.mkdir(mode=0o700)
-    for name in ("state.json", "brief.md", "implementation.md", "verification.md", "delivery.md"):
+    for name in ("state.json", brief_path(folder, s).name, "implementation.md", "verification.md", "delivery.md"):
         if (folder / name).exists():
             shutil.copyfile(folder / name, backup / name)
     for field in ("verified", "verification", "delivery", "prEvidence"):
@@ -603,12 +608,36 @@ def approved_version(s, brief, criteria):
     return brief_version(s, brief, criteria)
 
 
+def brief_path(folder, state):
+    pointer = state.get("briefFile")
+    if pointer is None:
+        return folder / "brief.md"
+    require(re.fullmatch(r"brief-[0-9a-f]{64}\.md", pointer) is not None,
+            "Invalid saved brief pointer")
+    return folder / pointer
+
+
+def persist_brief(folder, state, report):
+    path = folder / ("brief-" + state["version"] + ".md")
+    if path.exists():
+        require(path.read_text(encoding="utf8") == report, "Versioned brief bytes changed")
+    else:
+        pending = folder / ("brief-" + uuid.uuid4().hex + ".pending")
+        try:
+            pending.write_text(report, encoding="utf8", newline="\n")
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+    state["briefFile"] = path.name
+    save(folder, state)
+
+
 def restore_approval(folder, s):
     """Only the recorded human approval can identify a recoverable brief."""
     token = s.get("approval")
     require(s["phase"] in ACTIVE | {"done"} and isinstance(token, str)
             and re.fullmatch("[0-9a-f]{64}", token), "Missing recorded approval")
-    path = folder / "brief.md"
+    path = brief_path(folder, s)
     brief = path.read_text(encoding="utf8") if path.exists() else None
     criteria = s.get("criteria")
     if brief is None or approved_version(s, brief, criteria) != token:
@@ -643,14 +672,18 @@ def restore_approval(folder, s):
 
 
 WORKER_BINDING = ("log", "phase", "base", "head", "approval", "cwd", "routingTask")
+WORKER_BINDING_V2 = (*WORKER_BINDING, "task", "routingConfig", "routingTier", "provider", "model",
+                     "effort", "engine", "stageInput", "schemaDigest", "promptDigest")
 
 
 def session_result(folder, last, *, object_pairs_hook=None):
     if "checkpointVersion" in last:
         receipt = last.get("checkpoint")
-        binding = {key: last.get(key) for key in WORKER_BINDING}
+        version = last["checkpointVersion"]
+        keys = WORKER_BINDING_V2 if version == 2 else WORKER_BINDING
+        binding = {key: last.get(key) for key in keys}
         require(isinstance(receipt, dict) and last["exit"] == 0
-                and last["checkpointVersion"] == receipt.get("version") == 1
+                and version == receipt.get("version") and version in (1, 2)
                 and receipt.get("binding") == binding and isinstance(receipt.get("result"), dict)
                 and stages.checksum(receipt) == last.get("checkpointDigest"),
                 "Worker checkpoint missing or changed")
@@ -686,7 +719,7 @@ def validate_recovered_scope(s, brief):
 
 
 def approved(folder, s):
-    brief = (folder / "brief.md").read_text(encoding="utf8")
+    brief = brief_path(folder, s).read_text(encoding="utf8")
     require(
         s["approval"] == s["version"] == approved_version(s, brief, s["criteria"]),
         "Missing or stale approval",
@@ -897,6 +930,9 @@ def routing_receipt(selection):
                              for tier, choices in routes.items()}, limits])
 
 
+NATIVE_DRAFT_CAPTURE = ContextVar("native_draft_capture", default=None)
+
+
 def execute_session(args, prompt, env, log, *, cwd=None, timeout=1800):
     errors = []
 
@@ -935,6 +971,19 @@ def execute_session(args, prompt, env, log, *, cwd=None, timeout=1800):
             require(not errors and not any(r.is_alive() for r in readers),
                     "Incomplete session logs")
             err.write(f"\nexit={code}\n")
+            completion = log.with_suffix(".exit-pending")
+            with log.with_suffix(".jsonl").open("rb") as transcript:
+                stdout_digest = hashlib.file_digest(transcript, "sha256").hexdigest()
+            receipt = dict(exit=code, stdout=stdout_digest)
+            capture_draft = NATIVE_DRAFT_CAPTURE.get()
+            if code == 0 and capture_draft is not None:
+                try:
+                    receipt["draftSeal"] = capture_draft()
+                except (RuntimeError, OSError, ValueError):
+                    # An unvalidated draft can still go through the ordinary read-only recovery.
+                    pass
+            completion.write_text(json.dumps(receipt), encoding="ascii")
+            completion.replace(log.with_suffix(".exit"))
             return code
 
 
@@ -1037,10 +1086,10 @@ def archive_units(revision, script="test", *, repair=None, baseline=False, confi
                 and git("merge-tree", "--write-tree", merge_parent, checkout_head)
                 == git("rev-parse", revision + "^{tree}"), "Unexpected merge archive")
     else:
-        require(revision == checkout_head or (baseline and re.fullmatch(verification.SCRIPT, script)
+        require(revision == checkout_head or (baseline and (config or re.fullmatch(verification.SCRIPT, script))
                 and git("merge-base", revision, checkout_head) == revision), "Stale archive head")
     if config:
-        require(not repair and not baseline and script == "test", "Unsupported configured archive check")
+        require(not repair and script == "test", "Unsupported configured archive check")
         name = (check or config).argv[0]
     else:
         name = "npm.cmd" if os.name == "nt" else "npm"
@@ -1102,8 +1151,9 @@ def archive_units(revision, script="test", *, repair=None, baseline=False, confi
                 details = "\n".join(output.splitlines()[-18:])
                 permissions = re.search(r"\b(?:EACCES|EPERM|UnauthorizedAccessException)\b|access is denied",
                                         output, re.I)
-                test_failed = not configured and operation not in ("archive", "ci") and re.search(
-                    r"Failed:\s*[1-9]\d*\s*,\s*Passed:|^# fail [1-9]\d*\s*$", output, re.M)
+                test_failed = operation not in ("archive", "ci") and re.search(
+                    r"Failed:\s*[1-9]\d*\s*,\s*Passed:|^# fail [1-9]\d*\s*$|"
+                    r"^FAILED \(failures=[1-9]\d*(?:, errors=\d+)?\)$", output, re.M)
                 network = re.search(r"\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN)\b", output)
                 category = ("permissions" if permissions else "infrastructure" if network or operation == "archive"
                             else "environment" if operation == "ci"
@@ -1117,6 +1167,7 @@ def archive_units(revision, script="test", *, repair=None, baseline=False, confi
                     diagnostic = output.replace(cwd.as_uri(), "file:///archive")
                     diagnostic = diagnostic.replace(str(cwd), "<archive>").replace(cwd.as_posix(), "<archive>")
                     diagnostic = re.sub(r"(?m)^[ \t]*#?[ \t]*duration_ms:.*$", "", diagnostic)
+                    diagnostic = re.sub(r"(?m)^Ran (\d+) tests? in .*", r"Ran \1 tests", diagnostic)
                     error.test_signature = digest(diagnostic)
                 raise error
             return p.stdout
@@ -1195,8 +1246,8 @@ def local_host_evidence(s, local, tier, paths):
         for script, check_input in inputs.items())
 
 
-def full_archive_inputs(s, environment):
-    inputs = [s["head"], environment, ARCHIVE_RUNNER, crewtool_profile()]
+def full_archive_inputs(s, environment, *, runner=ARCHIVE_RUNNER):
+    inputs = [s["head"], environment, runner, crewtool_profile()]
     if crewtool_profile() == project.PROFILE:
         inputs.extend([s["base"], s["worktree"], s["approval"], project_contract(s).digest])
     if s.get("launcherRepair"):
@@ -1204,29 +1255,37 @@ def full_archive_inputs(s, environment):
     return inputs
 
 
-def configured_archive_execution_inputs(s, config):
+# Shipped 0.2.13 successful archive execution uses the same commands, isolation, and receipts.
+COMPATIBLE_ARCHIVE_RUNNER = "63fd43d3b2f8bbe0519e8de9bdce56f30ad3cc4e1804c864cffd2fd60eb75a33"
+
+
+def configured_archive_execution_inputs(s, config, *, runner=ARCHIVE_RUNNER):
     return [s["head"], archive_environment(config, execution=True),
-            ARCHIVE_RUNNER, project.PROFILE, config.digest]
+            runner, project.PROFILE, config.digest]
 
 
-def additional_archive_inputs(s, config, check):
-    return [s["head"], archive_environment(config, execution=True, check=check), ARCHIVE_RUNNER,
+def additional_archive_inputs(s, config, check, *, runner=ARCHIVE_RUNNER):
+    return [s["head"], archive_environment(config, execution=True, check=check), runner,
             project.PROFILE, s["base"], s["worktree"], s["approval"], s["approvedDecision"],
             config.digest, archive_check_description(check)]
 
 
 def valid_additional_archive_receipts(s, config, results):
-    expected = {check.command: stages.checksum(additional_archive_inputs(s, config, check))
+    expected = {check.command: {stages.checksum(additional_archive_inputs(s, config, check, runner=runner))
+                                for runner in (ARCHIVE_RUNNER, COMPATIBLE_ARCHIVE_RUNNER)}
                 for check in selected_archive_checks(s, config)}
     return (len(results) == len(expected) and {entry["command"] for entry in results} == expected.keys()
-            and all(entry.get("inputDigest") == expected[entry["command"]] for entry in results))
+            and all(entry.get("inputDigest") in expected[entry["command"]] for entry in results))
 
 
 def valid_full_archive_receipt(s, config, receipt):
-    if config and receipt == stages.checksum(configured_archive_execution_inputs(s, config)):
+    runners = (ARCHIVE_RUNNER, COMPATIBLE_ARCHIVE_RUNNER)
+    if config and any(receipt == stages.checksum(configured_archive_execution_inputs(s, config, runner=runner))
+                      for runner in runners):
         return True
     environment = archive_environment(config) if config else archive_environment()
-    return receipt == stages.checksum(full_archive_inputs(s, environment))
+    return any(receipt == stages.checksum(full_archive_inputs(s, environment, runner=runner))
+               for runner in runners)
 
 
 def validate_configured_archive(s, check, result):
@@ -1243,7 +1302,9 @@ def validate_configured_archive(s, check, result):
 def observed_archive_check(stage, revision, *args, **kwargs):
     start = time.monotonic()
     fields = dict(checkId=uuid.uuid4().hex, source="host", kind=telemetry.stage_label(stage),
-                  baseline=kwargs.get("baseline", False))
+                  baseline=kwargs.get("baseline", False),
+                  testIdentity=stages.checksum([stage, revision, args,
+                      getattr(kwargs.get("check") or kwargs.get("config"), "command", None)]))
     telemetry.event("test_started", **fields)
     try:
         result = archive_units(revision, *args, **kwargs)
@@ -1268,7 +1329,11 @@ def run_host_checks(s, recovery, paths):
     def run_check(name, inputs, execute, *, diagnosis=None):
         try:
             return recovery.run(name, inputs, execute, diagnosis=diagnosis)
-        except stages.StageFailed as error:
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+            if not isinstance(error, stages.StageFailed):
+                classified = stages.StageFailed(redact(str(error)), category="evidence")
+                classified.stage = name
+                error = classified
             failures.append(error)
             return None
 
@@ -1290,21 +1355,42 @@ def run_host_checks(s, recovery, paths):
                                             inputDigest=stages.checksum(check_input)))
     elif config:
         def configured_check(check=None, prior=None):
-            result = prior["result"] if prior else observed_archive_check(
-                check.stage if check else "archive-units", s["head"], config=config, check=check)
+            if prior:
+                return validate_configured_archive(s, check or config, prior["result"])
+            name = check.stage if check else "archive-units"
+
+            def run_current():
+                return observed_archive_check(name, s["head"], config=config, check=check)
+
+            def diagnose():
+                with archive_batch(fresh=True):
+                    baseline = observed_archive_check(name, s["base"], config=config, check=check, baseline=True)
+                return validate_configured_archive(dict(s, head=s["base"]), check or config, baseline)
+
+            result = (run_current() if check and check.baseline else
+                      verification.classify(run_current, diagnose))
             return validate_configured_archive(s, check or config, result)
 
         archive_input = configured_archive_execution_inputs(s, config)
         prior = recovery.completed("archive-units", archive_input)
         if not prior and s.get("stages", {}).get("archive-units", {}).get("status") == "completed":
-            prior = recovery.completed("archive-units", full_archive_inputs(s, archive_environment(config)))
+            compatible = [configured_archive_execution_inputs(s, config, runner=COMPATIBLE_ARCHIVE_RUNNER)]
+            compatible.extend(full_archive_inputs(s, archive_environment(config), runner=runner)
+                              for runner in (ARCHIVE_RUNNER, COMPATIBLE_ARCHIVE_RUNNER))
+            for previous_input in compatible:
+                prior = recovery.completed("archive-units", previous_input)
+                if prior:
+                    break
         with archive_batch():
             units = run_check("archive-units", archive_input, lambda: configured_check(prior=prior))
             if units:
                 validate_configured_archive(s, config, units)
             for check in selected_archive_checks(s, config):
                 check_inputs = additional_archive_inputs(s, config, check)
-                observed = run_check(check.stage, check_inputs, lambda check=check: configured_check(check))
+                prior = recovery.completed(check.stage, additional_archive_inputs(
+                    s, config, check, runner=COMPATIBLE_ARCHIVE_RUNNER))
+                observed = run_check(check.stage, check_inputs,
+                                     lambda check=check, prior=prior: configured_check(check, prior))
                 if observed:
                     validate_configured_archive(s, check, observed)
                     supplements.append(dict(observed, inputDigest=stages.checksum(check_inputs),
@@ -1408,8 +1494,14 @@ def worker_job(folder, s, t, brief, *, draft, units, supplements, defer_archives
         job["archiveUnits"] = archive_preview(units)
     if supplements:
         job["archiveChecks"] = [archive_preview(result) | result.get("check", {}) for result in supplements]
-        if units is None:
-            job["localSuite"] = "focused"
+    if supplements and units is None:
+        job["localSuite"] = "focused"
+    if phase == "verification" and crewtool_profile() == project.PROFILE and not s.get("rewrite"):
+        archives = [job["archiveUnits"]] if units is not None else []
+        archives.extend(job.get("archiveChecks", ()))
+        for receipt in archives:
+            receipt["lines"] = receipt["lines"][-5:]
+            receipt["status"] = "passed"
     context = job.get("context")
     if context is not None:
         telemetry.event("context_discovery",
@@ -1434,6 +1526,11 @@ def session(folder, s, t, brief, *, draft=None, units=None, supplements=(), task
                                             supplements=supplements, defer_archives=defer_archives)
     if defer_archives:
         instructions += "\n\n" + deferred_review_guidance()
+    if phase == "verification" and crewtool_profile() == project.PROFILE and not s.get("rewrite"):
+        guidance = re.search(r"^## Configured archive receipts\n([\s\S]*?)(?=^## |\Z)",
+                             packaged_worker_text(), re.M)
+        require(guidance, "Missing configured archive receipt instructions")
+        instructions += "\n\n" + guidance[1].strip()
     if s.get("rewrite"):
         require(phase == "verification" and recovery_evidence, "Missing evidence for recovery review")
         job["rewrite"].update(recovery_evidence)
@@ -1533,6 +1630,40 @@ def session(folder, s, t, brief, *, draft=None, units=None, supplements=(), task
     return result
 
 
+def eligible_worker(route, require_shell):
+    return not require_shell or route.adapter.shell_evidence
+
+
+def native_candidate(folder, state, task):
+    stage = state.get("stages", {}).get(task, {})
+    if not stage.get("input"):
+        return None
+    record = next((entry for entry in reversed(state["sessions"])
+                   if entry.get("task") == task and entry.get("stageInput") == stage["input"]), None)
+    if not record or any(record.get(key) != state.get(key)
+                         for key in ("phase", "base", "head", "approval")):
+        return None
+    if record.get("cwd") != str(Path.cwd()) or record.get("cwd") != state.get("worktree", str(Path.cwd())):
+        return None
+    if not re.fullmatch(re.escape(state["phase"]) + "-[0-9a-f]{32}", record.get("log", "")):
+        return None
+    marker = folder / "agent-logs" / (record["log"] + ".exit")
+    if not marker.is_file():
+        return record if record.get("exit") == 0 and record.get("checkpoint") else None
+    try:
+        completed = json.loads(marker.read_text(encoding="ascii"))
+        with marker.with_suffix(".jsonl").open("rb") as transcript:
+            fingerprint = hashlib.file_digest(transcript, "sha256").hexdigest()
+        require(completed["stdout"] == fingerprint, "Completed worker transcript changed")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise stages.StageFailed("Invalid worker completion marker", category="evidence") from error
+    if type(completed.get("exit")) is not int or completed["exit"] != 0:
+        return None
+    if completed.get("draftSeal"):
+        record["nativeDraftSeal"] = completed["draftSeal"]
+    return record
+
+
 def routed_worker(folder, s, task, selection, prompt, schema, draft):
     routes, limits = selection
     phase = s["phase"]
@@ -1543,13 +1674,29 @@ def routed_worker(folder, s, task, selection, prompt, schema, draft):
                                s.get("approval"), s.get("feedback"), draft_input])
     previous = [record for record in s["sessions"] if record.get("routingTask") == task_id]
     config_receipt = routing_receipt(selection)
+    prompt_digest = digest(prompt)
     tiers = list(routes)
     last = previous[-1] if previous else {}
+    stage = s.get("stages", {}).get(task, {})
+    recovered_output = None
+    if stage.get("recoverNative"):
+        recovered = native_candidate(folder, s, task)
+        require(recovered == last and recovered["routingConfig"] == config_receipt
+                and recovered["schemaDigest"] == digest(schema.read_text(encoding="utf8"))
+                and recovered["promptDigest"] == prompt_digest,
+                "Native worker result inputs changed")
+        route = routing.Route(last["provider"], last["model"], last["effort"])
+        require(route in routes.get(last["routingTier"], ()) and eligible_worker(route, require_shell),
+                "Native worker route is no longer eligible")
+        log = folder / "agent-logs" / last["log"]
+        last["exit"] = 0
+        result, output = accept_worker_output(folder, s, last, log, route.adapter, schema)
+        recovered_output = (result, output.commands, log)
     same_routes = last.get("routingConfig") == config_receipt
     tier_index = tiers.index(last["routingTier"]) if same_routes and last.get("routingTier") in routes else 0
     choices = routes[tiers[tier_index]]
     def eligible(route):
-        return not require_shell or route.adapter.shell_evidence
+        return eligible_worker(route, require_shell)
 
     index = next((i for i, route in enumerate(choices) if same_routes and eligible(route) and route == routing.Route(
         last.get("provider"), last.get("model"), last.get("effort"))), None)
@@ -1561,19 +1708,34 @@ def routed_worker(folder, s, task, selection, prompt, schema, draft):
     trigger = "retry" if previous else "initial"
     route_reason = "same_task" if previous else "task_routing"
     clean_start = not writable or not git("status", "--porcelain")
-    tried = set()
+    tried = {routing.Route(item["provider"], item["model"], item["effort"])
+             for item in previous if item.get("routingConfig") == config_receipt
+             and item.get("routeOutcome") == "unavailable"}
+    if same_routes and choices[index] in tried and clean_start:
+        alternative = next((i for i, route in enumerate(choices)
+                            if eligible(route) and route not in tried), None)
+        if alternative is not None:
+            index = alternative
+            trigger = "provider-fallback"
+            route_reason = "provider_unavailable"
     while True:
         tier = tiers[tier_index]
         route = routes[tier][index]
-        reservation = routing.reserve(s["sessions"], task_id, task, tier, route, trigger, limits)
-        reservation["routingConfig"] = config_receipt
         tried.add(route)
         try:
-            attempts = [record for record in s["sessions"] if record.get("routingTask") == task_id]
-            result, commands, log = observed_worker_attempt(
-                folder, s, writable, route, reservation, prompt, schema, draft,
-                attempt=len(attempts) + 1, prior=attempts[-1] if attempts else {}, reason=route_reason,
-                shell_required=require_shell)
+            if recovered_output is not None:
+                result, commands, log = recovered_output
+                recovered_output = None
+            else:
+                reservation = routing.reserve(s["sessions"], task_id, task, tier, route, trigger, limits)
+                reservation.update(routingConfig=config_receipt, stageInput=stage.get("input"),
+                                   schemaDigest=digest(schema.read_text(encoding="utf8")),
+                                   promptDigest=prompt_digest)
+                attempts = [record for record in s["sessions"] if record.get("routingTask") == task_id]
+                result, commands, log = observed_worker_attempt(
+                    folder, s, writable, route, reservation, prompt, schema, draft,
+                    attempt=len(attempts) + 1, prior=attempts[-1] if attempts else {}, reason=route_reason,
+                    shell_required=require_shell)
         except providers.ProviderUnavailable:
             alternative = next((i for i in range(index + 1, len(routes[tier]))
                                 if eligible(routes[tier][i]) and routes[tier][i] not in tried), None)
@@ -1674,6 +1836,7 @@ def observe_worker_test(state, item, invocation_id):
         if type(code) is int:
             outcome = "passed" if code == 0 and item.get("status") == "completed" else "failed"
         telemetry.event("test_finished", invocationId=invocation_id, source="agent", kind=kind,
+                        testIdentity=stages.checksum([state["head"], command]),
                         classification=classification, durationMs=dict(value=None, source="unavailable"),
                         outcome=outcome)
 
@@ -1711,7 +1874,8 @@ def read_worker_output(log, adapter, code, *, observe=None):
             raise providers.ProviderUnavailable(f"Model route unavailable. Inspect {log}.log", category="provider",
                                                 recommendation="Check provider capacity or select an eligible route")
         category = ("timeout" if code == "timeout" else
-                    "provider" if output.unavailable or providers.PROVIDER_ERROR.search(errors) else "workflow")
+                    "provider" if output.unavailable or providers.PROVIDER_ERROR.search(errors) else
+                    "evidence" if code == 0 else "interrupted")
         raise stages.StageFailed(f"Session interrupted. Inspect {log}.log", category=category)
     require(len(output.ids) == 1 and isinstance(output.ids[0], str) and output.ids[0],
             "Missing worker run identifier")
@@ -1741,7 +1905,7 @@ def worker_attempt(folder, s, writable, route, reservation, prompt, schema, draf
     log = folder / "agent-logs" / (s["phase"] + "-" + uuid.uuid4().hex)
     log.parent.mkdir(exist_ok=True)
     record = dict(phase=s["phase"], ids=[], log=log.name, exit="interrupted", engine=adapter.name,
-                  checkpointVersion=1,
+                  checkpointVersion=2,
                   base=s["base"], head=s["head"], approval=s.get("approval"),
                   cwd=s.get("worktree", str(tree)), **reservation, promptBytes=len(prompt.encode("utf8")))
     if draft is not None:
@@ -1749,33 +1913,68 @@ def worker_attempt(folder, s, writable, route, reservation, prompt, schema, draf
     s["sessions"].append(record)
     count_work("modelLaunches")
     save(folder, s)
-    code = execute_session(args, prompt, env, log)
+    draft_capture = (lambda: reviewed_draft_seal(draft_digest(s))) if writable and s.get("approvedDecision") else None
+    token = NATIVE_DRAFT_CAPTURE.set(draft_capture)
+    try:
+        code = execute_session(args, prompt, env, log)
+    finally:
+        NATIVE_DRAFT_CAPTURE.reset(token)
     record["exit"] = code
-    output = None
-
     def observe(decoded):
         record["usage"] = decoded.usage
         if observe_commands:
             observe_commands(decoded.commands)
 
+    result, output = accept_worker_output(folder, s, record, log, adapter, schema, observe=observe,
+                                          writable=writable)
+    return result, output.commands, log
+
+
+def reconcile_native_draft(folder, state, record):
+    schema = folder / "output.json"
+    require(record["schemaDigest"] == digest(schema.read_text(encoding="utf8")),
+            "Native draft output contract changed")
+    route = routing.Route(record["provider"], record["model"], record["effort"])
+    require(record["engine"] == route.adapter.name, "Native draft route changed")
+    if record.get("exit") == "interrupted":
+        record["exit"] = 0
+    log = folder / "agent-logs" / record["log"]
+    result, _ = accept_worker_output(folder, state, record, log, route.adapter, schema)
+    return result
+
+
+def accept_worker_output(folder, state, record, log, adapter, schema, *, observe=None, writable=False):
+    output = None
     try:
-        output = read_worker_output(log, adapter, code, observe=observe)
-        require(all(output.ids[0] not in prior["ids"] for prior in s["sessions"][:-1]
-                    if prior.get("engine", "codex") == adapter.name), "Repeated native worker run identifier")
+        if "checkpoint" in record:
+            saved = session_result(folder, record)
+        else:
+            saved = None
+        output = read_worker_output(log, adapter, record["exit"], observe=observe)
+        require((saved is None or saved == output.result and record["ids"] == output.ids)
+                and all(output.ids[0] not in prior["ids"] for prior in state["sessions"]
+                        if prior is not record and prior.get("engine", "codex") == adapter.name),
+                "Repeated or mismatched native worker identifier")
         result = output.result
         contract = json.loads(schema.read_text(encoding="utf8"))
-        require(providers.validate_result(result, contract), "Invalid structured worker result")
         encoded = json.dumps(result, ensure_ascii=False)
-        require(redact(encoded) == encoded,
-                "Worker result contains a credential-like value")
-        binding = {key: record[key] for key in WORKER_BINDING}
-        receipt = dict(version=1, binding=binding, result=json.loads(encoded))
-        record.update(checkpoint=receipt, checkpointDigest=stages.checksum(receipt))
+        if not providers.validate_result(result, contract) or redact(encoded) != encoded:
+            raise stages.StageFailed("Invalid structured worker result", category="evidence")
+        version = record["checkpointVersion"]
+        keys = WORKER_BINDING_V2 if version == 2 else WORKER_BINDING
+        binding = {key: record[key] for key in keys}
+        receipt = dict(version=version, binding=binding, result=json.loads(encoded))
+        record.update(checkpoint=receipt, checkpointDigest=stages.checksum(receipt), usage=output.usage)
+        if writable and result["ok"] and result["paths"] and state.get("approvedDecision"):
+            record["nativeDraftSeal"] = reviewed_draft_seal(draft_digest(state, result["paths"]))
+    except providers.ProviderUnavailable:
+        record["routeOutcome"] = "unavailable"
+        raise
     finally:
         if output:
             record["ids"] = output.ids
-        save(folder, s)
-    return result, output.commands, log
+        save(folder, state)
+    return result, output
 
 
 def routing_check(tier, task=None, index=1):
@@ -1893,11 +2092,20 @@ def verify_checks(s, result, commands, units=None, supplements=(), *, reusable=(
             continue
         latest = archives.get(command) or matching_command(commands, command)
         prior = None if latest or (tier == "ui-only" and command in needed) else cached.get((c["id"], command, line))
-        require(prior or valid_observation(latest, line), "Missing, failed or unverified evidence for " + c["id"])
+        runner_receipt = (config and not s.get("rewrite") and command in archives
+                          and line == "archive-receipt" and latest.get("exit_code") == 0
+                          and latest.get("status") == "completed")
+        require(prior or runner_receipt or valid_observation(latest, line),
+                "Missing, failed or unverified evidence for " + c["id"])
         recorded.append(dict(id=c["id"], command=command, result=line, outcome="passed",
                              outputDigest=prior["outputDigest"] if prior else output_digest(latest["aggregated_output"])))
         if command in archives:
             recorded[-1]["archiveHead"] = latest["head"]
+            if runner_receipt:
+                description = latest.get("check") or {"cwd": config.cwd}
+                recorded[-1]["receipt"] = {
+                    key: description[key] for key in ("cwd", "baseline") if key in description
+                }
             if "inputDigest" in latest:
                 recorded[-1]["inputDigest"] = latest["inputDigest"]
             if "sourceHead" in latest:
@@ -1946,10 +2154,7 @@ def finish_configured_review(s, review, units, supplements):
     for item in review["checks"]:
         command = item["command"].strip()
         if command in archives:
-            archive = archives[command]
-            line = next((line for line in archive["aggregated_output"].splitlines() if line.strip()), "")
-            require(valid_observation(archive, line), "Missing or invalid final archive output")
-            item = dict(item, result=line)
+            item = dict(item, result="archive-receipt")
         checks.append(item)
     result = dict(review, checks=checks)
     observations = result.pop("reviewObservations")
@@ -2913,23 +3118,24 @@ def approval_command(s):
 
 
 def show(folder, s):
-    brief = (folder / "brief.md").read_text(encoding="utf8")
+    brief = brief_path(folder, s).read_text(encoding="utf8")
     if "plan" not in s:
         require(approved_version(s, brief, s["criteria"]) == s["version"],
                 "Legacy brief changed. Preserve the checkpoint for inspection.")
-        print(folder / "brief.md", brief, sep="\n")
+        print(brief_path(folder, s), brief, sep="\n")
         print(s["key"], s["version"], "Legacy brief. Revise before approval.")
         return
     require(brief_version(s, brief, s["criteria"]) == s["version"],
             "Brief changed. Revise before approval.")
     presentation = stages.checksum([s["version"], s.get("blocked"), s.get("priorTier"), s.get("decision")])
     if s.get("reviewPresented") == presentation:
-        print(s["key"], "Saved review", s["version"], folder / "brief.md",
+        telemetry.event("approval_presentation", disposition="reused")
+        print(s["key"], "Saved review", s["version"], brief_path(folder, s),
               f"See status {s['key']} for the current action.")
         return
     s["reviewPresented"] = presentation
     save(folder, s)
-    print(folder / "brief.md", brief, sep="\n")
+    print(brief_path(folder, s), brief, sep="\n")
     print(s["key"], s["version"], "Recommended", s["recommendation"], s["plan"]["reason"])
     print("Planned scope and checks", policy.canonical(s["plan"]))
     config = project_contract(s)
@@ -3014,6 +3220,18 @@ def refresh(folder, s):
     latest = fetch_main(folder)
     if crewtool_profile():
         require_published_launcher(latest)
+    if crewtool_profile() == project.PROFILE and s["project"] != project_config(latest).digest:
+        old = project_contract(s)
+        new = project_config(latest)
+        if "number" not in s and additive_archive_contract(s["base"], latest, old, new):
+            raise stages.StageFailed(
+                f"Published target {latest} adds archive checks.", category="configuration",
+                recommendation="Integrate the published target into the assigned ticket branch and reopen review",
+                action=f'replan-on-target {s["key"]} {s["approval"]} {latest}')
+        raise stages.StageFailed(
+            f"Published contract at {latest} differs from the approved contract.", category="configuration",
+            recommendation="Have the project maintainer review the contract and publish a compatible revision",
+            action=f'resume {s["key"]} after the compatible contract is published')
     project_contract(s, base=latest)
     if s.get("launcherRepair"):
         validate_launcher_tree(s, current)
@@ -3042,7 +3260,7 @@ def refresh(folder, s):
         if current != s["head"] and crewtool_profile() == project.PROFILE and "number" not in s:
             review = s.get("stages", {}).get("verification-review", {})
             if review.get("status") == "failed" and review.get("category") in (
-                    "application", "code-defect", "verification", "rework-limit") and (
+                    "code-defect", "rework-limit") and (
                     "checkpoint" not in review or review["checkpoint"][2] == s["head"]):
                 approved(folder, s)
                 reserve_rework(s)
@@ -3085,6 +3303,11 @@ def bind_legacy_rework(folder, s):
         s["reworkHistory"] = [dict(entry, approval=entry.get("approval", entry.get("cleanApproval", version)))
                               for entry in history]
         save(folder, s)
+    if (s["phase"] == "implementation" and s.get("activeCorrection") is None and history
+            and history[-1].get("approval", history[-1].get("cleanApproval", version)) == s.get("approval")
+            and history[-1]["head"] == s["head"] and "completedHead" not in history[-1]):
+        s["activeCorrection"] = len(history) - 1
+        save(folder, s)
 
 
 def rework_limit_reached(s):
@@ -3103,13 +3326,28 @@ def rework_limit(s, finding):
 
 
 def reserve_rework(s, *, clean_only=False):
+    active = s.get("activeCorrection")
+    if active is not None:
+        entry = s["reworkHistory"][active]
+        if entry["head"] == s["head"] and entry["approval"] == s["approval"]:
+            telemetry.event("checkpoint_recovery", kind="correction_resumed")
+            return
     if rework_limit_reached(s):
         raise rework_limit(s, (s.get("blocked") or "See the saved correction history."))
     entry = dict(head=s["head"], approval=s["approval"], blocked=s.get("blocked"),
                  implementation=s.get("implementation"))
     if clean_only:
         entry["cleanApproval"] = s["approval"]
+    s["activeCorrection"] = len(s.get("reworkHistory", ()))
     s["reworkHistory"] = [*s.get("reworkHistory", ()), entry]
+
+
+def complete_correction(s):
+    index = s.pop("activeCorrection", None)
+    if index is not None:
+        history = list(s["reworkHistory"])
+        history[index] = dict(history[index], completedHead=s["head"])
+        s["reworkHistory"] = history
 
 
 def prepare_rework(folder, s, version, *, archive_failure=None, clean_only=False):
@@ -3186,6 +3424,16 @@ def recover_draft(folder, s):
     seal = draft_digest(s)
     if sealed == seal and record["status"] != "completed":
         return
+    if name == "implementation-review" and record["status"] == "running":
+        native = native_candidate(folder, s, name)
+        if native and native.get("nativeDraftSeal") == reviewed_draft_seal(seal):
+            result = reconcile_native_draft(folder, s, native)
+            require(result["ok"] and seal == draft_digest(s, result["paths"]), "Native draft evidence changed")
+            implementation.save_context(s, result)
+            recorded = dict(record, status="completed", result=result,
+                            resultDigest=stages.checksum(result), draftSeal=native["nativeDraftSeal"])
+            s["stages"][name] = record = recorded
+            telemetry.event("checkpoint_recovery", kind="native_result", stage=name)
     reviewed = (record["status"] == "completed"
                 and record.get("draftSeal") == reviewed_draft_seal(seal))
     candidate = dict(s, pendingDraft=seal, recoveredDraft=not reviewed)
@@ -3300,7 +3548,8 @@ def planning_review(folder, s, t, brief, recovery):
     choice = worker_selection("planning-review", s, t, routing_config())
     return recovery.run("planning-review", inputs,
                         lambda: validate(session(folder, s, t, brief, selection=choice)),
-                        worker=routing_receipt(choice))
+                        worker=routing_receipt(choice),
+                        recover=lambda: native_candidate(folder, s, "planning-review"))
 
 
 def planning_result(result, config=None):
@@ -3499,6 +3748,7 @@ def recover_commit(folder, s, recovery):
     if s.get("launcherRepair"):
         validate_launcher_tree(s, s["pendingTree"], exact=True)
     candidate = dict(s, head=head(), phase="verification", implementation=digest(report))
+    complete_correction(candidate)
     if s.get("launcherRepair"):
         candidate["launcherCommit"] = dict(head=head(), tree=s["pendingTree"], result=s["pendingResult"],
                                            implementation=digest(report))
@@ -3527,7 +3777,7 @@ def admit_repair(folder, s, version):
             and not set(s).intersection({"decision", "number", "pendingStatus", "pendingTree",
                                          "pendingDraft", "verified", "local", "repairAdmission"}),
             "Expected the exact unpublished blocked review")
-    brief = (folder / "brief.md").read_text(encoding="utf8")
+    brief = brief_path(folder, s).read_text(encoding="utf8")
     require(s["blocked"] == brief and brief_version(s, brief, s["criteria"]) == version
             and s["recommendation"] == "guarded", "Historical review changed")
     snapshot = json.loads((folder / f"approved-{REPAIR_APPROVAL}.json").read_text(encoding="utf8"))
@@ -3563,6 +3813,122 @@ def admit_repair(folder, s, version):
     show(folder, candidate)
 
 
+def replan_on_target(folder, s, version, target):
+    """Move a clean, unpublished ticket to a confirmed target and request a new review."""
+    require(crewtool_profile() == project.PROFILE and s["phase"] == "implementation"
+            and s["head"] == s["base"] and s["status"] == tracker_states(s)[1]
+            and not set(s).intersection({
+                "number", "pendingStatus", "pendingTree", "pendingDraft", "pendingResult",
+                "repairDraft", "reworkDraft", "launcherRepair", "revisionFrom",
+                "verified", "implementation", "verification", "delivery", "local",
+            })
+            and s.get("stages", {}).get("implementation-review", {}).get("status") == "failed",
+            "Replan on target requires a failed implementation review before any ticket changes")
+    require(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", target)
+            and target != s["base"] and version == s["approval"] == s["version"],
+            "Provide the existing approval version and an advanced target commit")
+    brief = approved(folder, s)
+    snapshot = json.loads((folder / ("approved-" + version + ".json")).read_text(encoding="utf8"))
+    require(snapshot == dict(ok=True, report=brief, criteria=s["criteria"]),
+            "Original approval snapshot changed")
+    latest = fetch_main(folder)
+    pending = s.get("pendingReplan")
+    receipt = dict(previousBase=s["base"], target=target, approval=version)
+    if pending is None:
+        require(latest == target, "Target advanced. Inspect the published commit before replanning.")
+    else:
+        require(pending == receipt, "Repeat replan-on-target with the original version and target")
+        git("merge-base", "--is-ancestor", target, latest)
+    git("merge-base", "--is-ancestor", s["base"], target)
+    project_contract(s, base=target)
+    current = head()
+    require(current == s["head"] or (pending and current == target),
+            "Assigned worktree has moved outside this replan")
+    check(dict(s, head=current))
+    require(not published_branch("refs/heads/" + s["branch"]),
+            "Published ticket branch requires its own recovery")
+    if pending is None:
+        s["pendingReplan"] = receipt
+        save(folder, s)
+    if current != target:
+        git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target)
+    require(head() == target, "Expected the confirmed target commit")
+    clean()
+    previous = dict(phase=s["phase"], inputs=s["inputs"], brief=brief,
+                    tier=dict(decision=s["decision"], seal=s["approvedDecision"]),
+                    fromTargetReplan=True)
+    history = dict(receipt, approvedAt=s["approvedAt"], tier=previous["tier"],
+                   implementationReview=s["stages"]["implementation-review"])
+    s.update(base=target, head=target, reviewBase=target, phase="planning", approval=None,
+             revisionFrom=previous,
+             feedback=f"Recheck the approved scope and prerequisites at published baseline {target}.",
+             targetReplans=[*s.get("targetReplans", []), history])
+    for field in ("pendingReplan", "approvedAt", "decision", "approvedDecision", "blocked",
+                  "implementationContext"):
+        s.pop(field, None)
+    save(folder, s)
+
+
+def additive_archive_contract(base, target, old, new):
+    workflow_path = project.WORKFLOWS + old.workflow
+    return (new.digest != old.digest and set(old.checks) < set(new.checks)
+            and replace(new, digest=old.digest, checks=old.checks) == old
+            and not git("diff", "--name-only", base, target, "--", workflow_path, project.GUIDANCE))
+
+
+def replan_archive_checks(folder, s, version, target, launcher_base):
+    """Replan an unpublished implementation after additive archive check changes."""
+    require(crewtool_profile() == project.PROFILE and s["phase"] == "verification"
+            and s.get("implementation") and s["status"] == tracker_states(s)[1]
+            and not set(s).intersection({
+                "number", "pendingStatus", "pendingStage", "pendingTree", "pendingDraft",
+                "pendingResult", "pendingEvidence", "pendingReplan", "revisionFrom",
+                "revalidatingPR", "prEvidence", "launcherRepair", "legacyAttestation",
+            }), "Archive check replan requires an unpublished verification checkpoint")
+    require(version == s["approval"] == s["version"], "Provide the existing approval version")
+    brief = approved(folder, s)
+    snapshot = json.loads((folder / ("approved-" + version + ".json")).read_text(encoding="utf8"))
+    require(snapshot == dict(ok=True, report=brief, criteria=s["criteria"]),
+            "Original approval snapshot changed")
+    require(target == launcher_base == fetch_main(folder),
+            "Inspect the current published target before replanning")
+    git("merge-base", "--is-ancestor", s["base"], target)
+    old = project_contract(s)
+    new = project_config(target)
+    require(additive_archive_contract(s["base"], target, old, new),
+            "Archive check replan requires additive checks and the same project settings")
+    current = head()
+    git("merge-base", "--is-ancestor", s["head"], current)
+    git("merge-base", "--is-ancestor", target, current)
+    ticket_snapshot = ticket(s["key"])
+    inputs = fingerprint(ticket_snapshot)
+    check(dict(s, head=current, inputs=inputs,
+               materialInputs=material_fingerprint(ticket_snapshot)), snapshot=ticket_snapshot)
+    check_commits(target, current, s["key"])
+    paths = policy.changes(target, current)[1]
+    require(allowed_paths(paths, s["plan"]["paths"], "guarded")
+            and policy.safe_scope(target, current, paths, "guarded"),
+            "Replan requires the existing approved implementation scope")
+    require(not published_branch("refs/heads/" + s["branch"]),
+            "Published ticket branch requires its own recovery")
+
+    tier = dict(decision=s["decision"], seal=s["approvedDecision"])
+    previous = dict(phase=s["phase"], inputs=s["inputs"], brief=brief, tier=tier, fromTargetReplan=True)
+    history = dict(previousBase=s["base"], previousHead=s["head"], target=target, head=current,
+                   previousProject=old.digest, project=new.digest, approval=version,
+                   approvedAt=s["approvedAt"], tier=tier)
+    s.update(base=target, head=current, reviewBase=target, project=new.digest,
+             phase="planning", approval=None, revisionFrom=previous, inputs=inputs,
+             feedback=("Recheck the current implementation scope and acceptance criteria against the "
+                       "published archive checks. Select relevant optional checks for the new review."),
+             targetReplans=[*s.get("targetReplans", []), history])
+    for field in ("approvedAt", "decision", "approvedDecision", "blocked", "blocker",
+                  "verified", "verification", "delivery", "local", "localDigest", "inspectionEvidence",
+                  "materialInputs", "requirementsInputs"):
+        s.pop(field, None)
+    save(folder, s)
+
+
 def workflow(folder, a):
     key = a.key
     state = folder / "state.json"
@@ -3589,6 +3955,16 @@ def workflow(folder, a):
             error = rework_limit(s, s.get("blocked") or "See the saved verification finding.")
             error.stage = "verification-review"
             raise error
+    if a.action == "replan-on-target":
+        if s["phase"] == "verification":
+            replan_archive_checks(folder, s, a.value, a.replan_target, a.launcher_base)
+        else:
+            replan_on_target(folder, s, a.value, a.replan_target)
+        a = SimpleNamespace(**dict(vars(a), action="resume", value=None))
+    elif s.get("pendingReplan"):
+        pending = s["pendingReplan"]
+        raise stages.StageFailed("Published-target replan is pending", category="request",
+                                 action=f'replan-on-target {key} {pending["approval"]} {pending["target"]}')
     if (crewtool_profile() == project.PROFILE and getattr(a, "launcher_base", None)
             and s["phase"] in ("planning", "review", "implementation")):
         project_contract(s, base=a.launcher_base)
@@ -3717,7 +4093,7 @@ def workflow(folder, a):
                 show(folder, s)
             return
         previous = dict(phase=s["phase"], inputs=s["inputs"], requirements=s.get("requirementsInputs"),
-                        brief=(folder / "brief.md").read_text(encoding="utf8"))
+                        brief=brief_path(folder, s).read_text(encoding="utf8"))
         if s.get("decision"):
             try:
                 if s.get("approval"):
@@ -3771,7 +4147,7 @@ def workflow(folder, a):
         elif s.get("revisionFrom"):
             brief = s["revisionFrom"]["brief"]
         else:
-            brief = (folder / "brief.md").read_text(encoding="utf8") if s["revision"] else ""
+            brief = brief_path(folder, s).read_text(encoding="utf8") if s["revision"] else ""
         if phase == "implementation" and draft is None:
             t = transition(folder, s, tracker_states(s)[1], "started", snapshot=t)
         if phase in ("verification", "delivery"):
@@ -3803,9 +4179,18 @@ def workflow(folder, a):
                 choice = worker_selection(task, s, t, config)
                 summary_inputs = stage_input(s, agent_environment(), s["verification"], s["localDigest"],
                                              producer=[task, 1])
-                summary = recovery.run(task, summary_inputs, lambda: summarize_delivery(folder, s, t, brief, choice),
-                                       worker=routing_receipt(choice))
-                result = dict(result, report=summary + "\n\n" + result["report"])
+                try:
+                    summary = recovery.run(task, summary_inputs, lambda: summarize_delivery(folder, s, t, brief, choice),
+                                           worker=routing_receipt(choice),
+                                           recover=lambda: native_candidate(folder, s, task))
+                except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+                    if recovery.retry == task:
+                        recovery.retried = True
+                    s["deliveryWarning"] = dict(stage=task, category=telemetry.category(getattr(error, "category", None)))
+                    print("Optional delivery summary unavailable. Using the sealed delivery report.")
+                else:
+                    s.pop("deliveryWarning", None)
+                    result = dict(result, report=summary + "\n\n" + result["report"])
         else:
             units = None
             supplements = []
@@ -3875,8 +4260,7 @@ def workflow(folder, a):
                         if phase == "implementation" and (draft or repair) and category in (
                                 "implementation", "application", "evidence", "scope") and rework_limit_reached(s):
                             raise rework_limit(s, s["blocked"])
-                        if phase == "verification" and crewtool_profile() == project.PROFILE and category in (
-                                "application", "code-defect", "verification") and "number" not in s:
+                        if phase == "verification" and crewtool_profile() == project.PROFILE and category == "code-defect" and "number" not in s:
                             if rework_limit_reached(s):
                                 raise rework_limit(s, s["blocked"])
                             raise stages.StageFailed(s["blocked"], category=category, persistent=True,
@@ -3895,7 +4279,8 @@ def workflow(folder, a):
                     result = completed["result"]
                 else:
                     choice = worker_selection(name, s, t, routing_config())
-                    result = recovery.run(name, inputs, lambda: review(choice), worker=routing_receipt(choice))
+                    result = recovery.run(name, inputs, lambda: review(choice), worker=routing_receipt(choice),
+                                          recover=lambda: native_candidate(folder, s, name))
         if phase == "planning":
             plan = planning_result(result, project_contract(s))
         report = result["report"].replace("\r\n", "\n")
@@ -3914,7 +4299,7 @@ def workflow(folder, a):
                 s["lastRevision"] = dict(feedback=s["feedback"], inputs=s["inputs"])
                 same_requirements = (s["inputs"] == previous["inputs"] or (
                     previous.get("requirements") and previous["requirements"] == s["requirementsInputs"]))
-                if (same_requirements and report == brief
+                if (not previous.get("fromTargetReplan") and same_requirements and report == brief
                         and plan == s.get("plan") and result["criteria"] == s["criteria"]
                         and result["ok"] == (previous["phase"] != "review" or not s.get("blocked"))):
                     s["phase"] = previous["phase"]
@@ -3947,10 +4332,7 @@ def workflow(folder, a):
             )
             if s["blocked"]:
                 s["blocker"] = review_blocker(s)
-            pending_brief = folder / "brief.pending"
-            pending_brief.write_text(report, encoding="utf8")
-            pending_brief.replace(folder / "brief.md")
-            save(folder, s)
+            persist_brief(folder, s, report)
             show(folder, s)
             return
         s["blocked"] = None if result["ok"] is True else report
@@ -3960,8 +4342,6 @@ def workflow(folder, a):
                     and not git("diff", "--name-only", "--diff-filter=D", "HEAD")):
                 s["pendingDraft"] = draft_digest(s, result["paths"])
         save(folder, s)
-        if s["blocked"] and phase in ("verification", "delivery") and "number" not in s and not s.get("launcherRepair"):
-            print("For corrections within this approval use rework", key, s["version"])
         require(not s["blocked"], report)
         approved(folder, s)
         if phase == "implementation":
@@ -4018,6 +4398,7 @@ def workflow(folder, a):
             repair = False
             s.pop("blocker", None)
             s.update(head=head(), phase="verification")
+            complete_correction(s)
         elif phase == "verification":
             clean()
             def review_commit():
@@ -4028,7 +4409,13 @@ def workflow(folder, a):
             recovery.run("commit-checks", gate_input(s, "commit-checks", stages.environment(child_env(), ("git",)),
                                                     digest(report)), review_commit)
             if defer_archives:
-                units, supplements = run_host_checks(s, recovery, changed_paths)
+                try:
+                    units, supplements = run_host_checks(s, recovery, changed_paths)
+                except stages.StageFailed as error:
+                    if error.category != "code-defect" or s["approval"] in s.get("archiveRepairs", ()):
+                        raise
+                    draft = begin_rework(folder, s, s["version"], archive_failure=error)
+                    continue
                 result = finish_configured_review(s, result, units, supplements)
                 report = result["report"].replace("\r\n", "\n")
             if not early_scan:
@@ -4114,7 +4501,7 @@ def main():
     parser.add_argument(
         "action", choices=["admit-repair", "attest-guarded", "/project-plan", "prepare", "authorize", "approve",
                            "revise", "reject", "resume", "rework", "status", "preflight", "routing-check",
-                           "recover-merge", "reconcile-merge"]
+                           "recover-merge", "reconcile-merge", "replan-on-target"]
     )
     parser.add_argument("keys", nargs="*")
     parser.add_argument("--parallel", type=int)
@@ -4163,10 +4550,14 @@ def main():
     if a.action != "/project-plan":
         require(a.parallel is None and not a.auto_merge, "Planning options only")
         a.tier = None
+        if a.action == "replan-on-target":
+            require(crewtool_profile() == project.PROFILE and len(a.keys) == 3,
+                    "Use replan-on-target KEY APPROVED_VERSION TARGET_COMMIT in a configured checkout")
+            a.replan_target = a.keys.pop()
         if a.action == "approve" and len(a.keys) == 3:
             a.tier = a.keys.pop()
         needs_value = a.action in ("admit-repair", "attest-guarded", "approve", "revise", "prepare",
-                                   "authorize", "rework", "recover-merge")
+                                   "authorize", "rework", "recover-merge", "replan-on-target")
         require(len(a.keys) == 1 + needs_value, "Expected one ticket and appropriate value")
         if needs_value:
             a.value = a.keys.pop()

@@ -17,7 +17,7 @@ TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoni
 CATEGORIES = frozenset({
     "application", "approval", "budget", "capability", "code-defect", "configuration",
     "dependencies", "dependency", "environment", "evidence", "hosted", "implementation",
-    "infrastructure", "interrupted", "merge", "permissions", "planning", "provider",
+    "existing-test-failure", "flaky-test", "infrastructure", "interrupted", "merge", "permissions", "planning", "provider",
     "request", "requirements", "rework-limit", "scope", "summary", "test-failure", "timeout", "tracker",
     "unclassified", "verification", "worker", "workflow",
 })
@@ -92,8 +92,10 @@ def checkpoint_saved(folder, state):
         execution["phase"] = phase
         event("phase_transition", fromPhase=previous, toPhase=phase)
     current = blocker(state)
-    if current != execution["blocker"]:
+    disposition = state.get("blocker")
+    if current != execution["blocker"] or disposition != execution.get("blockerDisposition"):
         execution["blocker"] = current
+        execution["blockerDisposition"] = disposition
         if current:
             event("blocker", category=current)
         else:

@@ -5,7 +5,6 @@ description: Resume or explicitly approve an existing Crewtool ticket checkpoint
 
 Use `crewtool.py` two directories above this skill in the installed plugin.
 
-Before starting or resuming implementation, verify that the target checkout resolves explicit Git `user.name` and `user.email` settings. If either is missing, configure the user's intended commit identity for that checkout before invoking the implementation workflow. Follow the [Git identity setup guide](../../workflow/usage.md#ticket-workflow).
 
 Use a separate worktree for each implementation. For a Crewtool ticket, make edits in the worktree assigned by the runner and reuse it when resuming. For an authorized fix based on a report without a ticket, create a dedicated worktree before editing. Follow the [implementation worktree guide](../../workflow/usage.md#implementation-worktrees).
 

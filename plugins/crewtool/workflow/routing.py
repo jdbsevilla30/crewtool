@@ -123,11 +123,14 @@ def select(task, config, *, paths=(), criteria=(), requirements="", dependencies
     floor = max(TIERS.index(TASKS[task]), TIERS.index(minimum))
     reasons = ["configured_minimum" if floor > TIERS.index(TASKS[task]) else "task_default"]
     if task != "delivery-summary":
-        reasons.extend(label for label, qualifies in (
-            ("path_count", len(paths) >= 12), ("criteria_count", len(criteria) >= 10),
-            ("requirements_length", len(requirements) >= 8000), ("dependency_count", dependencies >= 4),
-            ("risk_path", any(RISK_PATH.search(path) for path in paths)),
-        ) if qualifies)
+        signals = {
+            "risk_path": any(RISK_PATH.search(path) for path in paths),
+            "path_count": task != "planning-review" and len(paths) >= 12,
+            "criteria_count": task in ("planning-review", "verification-review") and len(criteria) >= 10,
+            "requirements_length": task == "planning-review" and len(requirements) >= 8000,
+            "dependency_count": task == "planning-review" and dependencies >= 4,
+        }
+        reasons.extend(label for label, qualifies in signals.items() if qualifies)
     if len(reasons) > 1:
         floor = TIERS.index("advanced")
     telemetry.event("routing_evaluated", task=task, minimumTier=TIERS[floor], reasons=reasons)

@@ -74,7 +74,7 @@ def install(w):
                 result["checks"].append(dict(id="AC1", command=command, result=line))
             if fixture != "passing":
                 result.update(ok=False, report=f"AC1 {changed.read_text()} failed")
-                context.update(blocker="application", resolution="Correct AC1")
+                context.update(blocker="code-defect", resolution="Correct the reproduced AC1 failure")
             elif job.get("pendingArchives"):
                 result["checks"].extend(dict(id="AC1", command=item["command"], result="pending")
                                         for item in job["pendingArchives"])

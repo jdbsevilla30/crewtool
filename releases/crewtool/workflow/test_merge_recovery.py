@@ -544,5 +544,8 @@ class RecoveryFixture(unittest.TestCase):
         self.assertEqual(scheduler.read(dependent)["merges"], [self.merge_sha])
         ledger = self.folder / "merge-recovery"
         w.save(ledger, dict(scheduler.read(ledger), head=self.old))
-        with self.assertRaisesRegex(RuntimeError, "Recovered verification changed"):
-            scheduler.queued(dependent, request, {})
+        scheduler.queued(dependent, request, {})
+        blocked = scheduler.read(dependent)
+        self.assertEqual(blocked["phase"], "queued")
+        self.assertEqual(blocked["waiting"], [self.key])
+        self.assertIn("Recovered verification changed", blocked["dependencyRecovery"][0])

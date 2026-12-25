@@ -256,3 +256,16 @@ Without this file or inspectable strict branch protection the PR stays open for 
 ## Local validation
 
 Run root `npm test` for full verification in the legacy checkout. In the Crewtool plugin directory run `python -B -m unittest discover -s workflow`. The NUnit failure-propagation fixture needs the .NET 10 SDK on `PATH` and its packages in the local NuGet cache. Tests use disposable Git repositories and simulate model output, Linear, the secret scanner, pushes and GitHub operations.
+
+## Published target recovery
+
+Run `workflow status KEY` through the enrolled launcher and inspect the current published target commit. Use `workflow replan-on-target KEY APPROVED_VERSION TARGET_COMMIT` for either supported case.
+
+- A clean unpublished ticket stopped during its first implementation review. The runner can fast-forward the assigned worktree to the published commit when the project contract matches.
+- An unpublished verification checkpoint whose published contract only adds archive checks. First integrate the published target into the assigned ticket branch. The runner validates the original approval, ancestry, changed paths and the additive contract before reopening review.
+
+Use the same version and target if the fast-forward is interrupted. Review and approve the resulting exact version before implementation or verification. Scope, workflow or other contract changes require the project maintainer to resolve the published contract before this automatic migration is available.
+
+## Local package transition
+
+Run `crewtool.py --repo CHECKOUT info` with the candidate package. It shows the current pin, candidate digest and the supported transition for that pair. Review the candidate before running the displayed `transition-package PREVIOUS CANDIDATE` command. The transition updates the package pin on the existing enrollment. For an incompatible pin, use the original pinned package and retain the checkpoint for inspection.

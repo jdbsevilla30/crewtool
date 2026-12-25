@@ -86,6 +86,59 @@ class InstalledVerification(unittest.TestCase):
         self.assertIn("Wrong version", self.cli("workflow", "approve", "EX-1", "wrong", "guarded", code=1))
         return version, self.cli("workflow", "approve", "EX-1", version, "guarded", code=code)
 
+    def package_pin(self):
+        records = list((Path(self.env["HOME"]) / ".crewtool/repositories").glob("*.json"))
+        self.assertEqual(len(records), 1)
+        return records[0]
+
+    def test_reviewed_package_transition_preserves_enrollment_and_checkpoint(self):
+        self.cli("workflow", "/project-plan", "EX-1", code=0)
+        state = self.state()
+        pin = self.package_pin()
+        enrollment = json.loads(pin.read_text(encoding="utf8"))
+        prior = "bf9f7401533efa038d446cd75e44cfc416faabb74ec80af1c1336df19ffb1245"
+        pin.write_text(json.dumps(dict(enrollment, install=prior)), encoding="utf8")
+        self.assertIn("Run info", self.cli("workflow", "status", "EX-1", code=1))
+        self.assertIn(f"transition-package {prior} {enrollment['install']}", self.cli("info", code=0))
+        self.cli("transition-package", prior, "f" * 64, code=1)
+        self.cli("transition-package", prior, enrollment["install"], code=0)
+        self.assertEqual(json.loads(pin.read_text(encoding="utf8")), enrollment)
+        self.assertEqual(self.state(), state)
+        self.cli("workflow", "status", "EX-1", code=0)
+        pin.write_text(json.dumps(dict(enrollment, install="0" * 64)), encoding="utf8")
+        self.assertIn("original pinned package", self.cli("info", code=0))
+        self.cli("transition-package", "0" * 64, enrollment["install"], code=1)
+
+    def test_built_package_replans_additive_published_contract(self):
+        self.env["CREW_FIXTURE_MODE"] = "passing"
+        approved, _ = self.start(code=89)
+        state = self.state()
+        tree = Path(state["worktree"])
+        manifest = self.repo / ".crewtool/project.json"
+        old = json.loads(manifest.read_text(encoding="utf8"))
+        incompatible = dict(old, jobs=["Different hosted job"])
+        manifest.write_text(json.dumps(incompatible), encoding="utf8")
+        self.git("commit", "-am", "Incompatible fixture contract")
+        self.git("push", str(self.root / "remote.git"), "main")
+        target = self.git("rev-parse", "HEAD")
+        self.assertIn("requires additive checks", self.cli(
+            "workflow", "replan-on-target", "EX-1", approved, target, code=1))
+        self.assertEqual(self.state()["approval"], approved)
+
+        old["checks"]["third"] = {"command": ["python", "-B", "-c", "print('third passed')"]}
+        manifest.write_text(json.dumps(old), encoding="utf8")
+        self.git("commit", "-am", "Add a fixture archive check")
+        self.git("push", str(self.root / "remote.git"), "main")
+        target = self.git("rev-parse", "HEAD")
+        self.git("merge", "--no-ff", "-m", "test: integrate target (EX-1)", target, cwd=tree)
+        self.cli("workflow", "replan-on-target", "EX-1", approved, target, code=0)
+        review = self.state()
+        self.assertEqual(review["phase"], "review")
+        self.assertIsNone(review["approval"])
+        self.assertNotEqual(review["version"], approved)
+        self.assertEqual(review["targetReplans"][-1]["approval"], approved)
+        self.assertTrue((self.folder / ("approved-" + approved + ".json")).exists())
+
     def test_repeated_rejection_and_interrupted_correction(self):
         version, first = self.start(code=1)
         self.assertIn("AC1 initial failed", first)
