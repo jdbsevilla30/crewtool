@@ -1,0 +1,54 @@
+name: Replay fixture
+run-name: Replay EX-2 PR 7
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    if: false  # Offline fixture only
+    name: Replay PR 7
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trusted helper
+        uses: actions/checkout@v4
+        with:
+          path: trusted
+          persist-credentials: false
+      - name: Historical baseline
+        uses: actions/checkout@v4
+        with:
+          path: baseline
+          ref: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Historical head
+        uses: actions/checkout@v4
+        with:
+          path: head
+          ref: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Historical merge
+        uses: actions/checkout@v4
+        with:
+          path: merge
+          ref: cccccccccccccccccccccccccccccccccccccccc
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Dotnet
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.x'
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+      - name: Verify and replay
+        run: python -I -B trusted/workflow/replay.py

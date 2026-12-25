@@ -8,7 +8,7 @@
       "name": "crewtool",
       "source": {
         "source": "local",
-        "path": "./plugins/crewtool"
+        "path": "./releases/crewtool"
       },
       "policy": {
         "installation": "AVAILABLE",
