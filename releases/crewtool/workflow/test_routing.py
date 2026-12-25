@@ -316,6 +316,27 @@ class Routing(unittest.TestCase):
         self.assertEqual(len(self.events), 1)
         self.assertEqual(self.state["stages"][task]["attempts"], 1)
 
+    def test_interrupted_fallback_skips_unavailable_routes(self):
+        self.configure({"tiers": {"standard": [
+            {"provider": "chatgpt", "model": "first", "effort": "medium"},
+            {"provider": "chatgpt", "model": "second", "effort": "medium"},
+            {"provider": "chatgpt", "model": "third", "effort": "medium"},
+        ]}})
+        self.sequence.extend([(1, [{"type": "error", "message": "model_not_found"}], "")] * 2)
+        attempt = run.worker_attempt
+
+        def interrupt_third(folder, state, writable, route, *args, **kwargs):
+            if route.model == "third":
+                raise KeyboardInterrupt
+            return attempt(folder, state, writable, route, *args, **kwargs)
+
+        with patch.object(run, "worker_attempt", side_effect=interrupt_third), self.assertRaises(KeyboardInterrupt):
+            self.route()
+        self.finish("third")
+        result, _, _ = self.route()
+        self.assertTrue(result["ok"])
+        self.assertEqual([entry["model"] for entry in self.state["sessions"]], ["first", "second", "third"])
+
     def test_stable_probe_cache_is_scoped_by_tool_environment_and_command(self):
         executable = self.folder / "probe"
         executable.touch()

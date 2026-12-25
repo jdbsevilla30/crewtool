@@ -2834,12 +2834,21 @@ def shared_files(folder, s):
     save(folder, s)
     overlaps = {}
     conflicts = []
+    unreadable = []
     for path in folder.parent.glob("*/state.json"):
         if path.parent == folder:
             continue
-        other = json.loads(path.read_text(encoding="utf8"))
-        if other["phase"] not in ("done", "rejected"):
-            common = paths.intersection(other.get("paths", []))
+        try:
+            other = json.loads(path.read_text(encoding="utf8"))
+            phase = other["phase"]
+            other_paths = other.get("paths", [])
+            if not isinstance(other_paths, list) or not all(isinstance(p, str) for p in other_paths):
+                raise ValueError("Invalid checkpoint paths")
+        except (OSError, ValueError, KeyError, TypeError):
+            unreadable.append(path.parent.name)
+            continue
+        if phase not in ("done", "rejected"):
+            common = paths.intersection(other_paths)
             if common:
                 overlaps[path.parent.name] = sorted(common)
                 if other.get("head"):
@@ -2847,6 +2856,10 @@ def shared_files(folder, s):
                         git("merge-tree", "--write-tree", s["head"], other["head"])
                     except RuntimeError:
                         conflicts.append(path.parent.name)
+    if unreadable:
+        print(s["key"], "Could not inspect shared-file overlap for", ", ".join(sorted(unreadable)))
+        if s["auto"]:
+            conflicts.extend(unreadable)
     s.update(overlaps=overlaps, conflicts=conflicts)
     save(folder, s)
     if overlaps:

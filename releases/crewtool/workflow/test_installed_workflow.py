@@ -104,6 +104,8 @@ class InstalledVerification(unittest.TestCase):
         self.cli("transition-package", prior, enrollment["install"], code=0)
         self.assertEqual(json.loads(pin.read_text(encoding="utf8")), enrollment)
         self.assertEqual(self.state(), state)
+        self.git("config", "--unset", "user.name")
+        self.git("config", "--unset", "user.email")
         self.cli("workflow", "status", "EX-1", code=0)
         pin.write_text(json.dumps(dict(enrollment, install="0" * 64)), encoding="utf8")
         self.assertIn("original pinned package", self.cli("info", code=0))
@@ -138,6 +140,19 @@ class InstalledVerification(unittest.TestCase):
         self.assertNotEqual(review["version"], approved)
         self.assertEqual(review["targetReplans"][-1]["approval"], approved)
         self.assertTrue((self.folder / ("approved-" + approved + ".json")).exists())
+
+    def test_completed_native_writer_is_committed_without_replacement(self):
+        self.env["CREW_FIXTURE_MODE"] = "writer-complete"
+        version, _ = self.start(code=90)
+        state = self.state()
+        self.assertEqual(state["phase"], "implementation")
+        output = self.cli("workflow", "resume", "EX-1", code=1)
+        self.assertIn("Fixture stopped at GitHub boundary", output)
+        final = self.state()
+        self.assertEqual(final["approval"], version)
+        self.assertEqual(final["verified"], final["head"])
+        self.assertEqual(self.events("worker"), ["planning", "implementation", "verification"])
+        self.assertNotEqual(state["head"], final["head"])
 
     def test_repeated_rejection_and_interrupted_correction(self):
         version, first = self.start(code=1)

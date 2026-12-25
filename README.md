@@ -27,7 +27,7 @@ These commands work from any directory. Use the installed plugin's `crewtool.py`
     python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project workflow preflight
     python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project workflow status TEAM-123
 
-Use `disable` to revoke opt-in. The allowlist lives in `~/.crewtool/repositories`, keyed to the local Git common directory. Enabling a worktree opts in its sibling worktrees too. Each entry pins the plugin files and the GitHub origin. For a Codex package update, use `info` to inspect the package digests and follow the [local package transition](releases/crewtool/workflow/usage.md#local-package-transition) when offered. The runner reuses ticket state under the target Git common directory.
+Use `disable` to revoke opt-in. The allowlist lives in `~/.crewtool/repositories`, keyed to the local Git common directory. Enabling a worktree opts in its sibling worktrees too. Each entry pins the plugin files and the GitHub origin. For a Crewtool package update, use `info` to inspect the package digests and follow the [local package transition](releases/crewtool/workflow/usage.md#local-package-transition) when offered. The runner reuses ticket state under the target Git common directory.
 
 ## Profiles
 

@@ -84,4 +84,4 @@ Map the published additional archive checks to the criteria they cover. When the
 
 ## Configured archive receipts
 
-For a configured runner-owned archive, map its exact command to the applicable acceptance IDs and use `archive-receipt` for the result. Use the working directory and baseline metadata when assessing what each check proves. Preserve exact observations for worker-run commands. Use `code-defect` only when the report names the changed behavior, the violated requirement and the evidence tying them together.
+For a passed configured runner-owned archive, map its exact command to the applicable acceptance IDs and use `archive-receipt` for the result. Use the working directory and baseline metadata when assessing what each check proves. Preserve exact observations for worker-run commands. Use `code-defect` only when the report names the changed behavior, the violated requirement and the evidence tying them together.

@@ -269,3 +269,5 @@ Use the same version and target if the fast-forward is interrupted. Review and a
 ## Local package transition
 
 Run `crewtool.py --repo CHECKOUT info` with the candidate package. It shows the current pin, candidate digest and the supported transition for that pair. Review the candidate before running the displayed `transition-package PREVIOUS CANDIDATE` command. The transition updates the package pin on the existing enrollment. For an incompatible pin, use the original pinned package and retain the checkpoint for inspection.
+
+A native result requires a runner completion marker or an already validated structured receipt. For an interrupted older session without either, use the saved stage action from `workflow status KEY`. When a draft remains, the runner checks the saved worktree and uses read-only draft review when needed.

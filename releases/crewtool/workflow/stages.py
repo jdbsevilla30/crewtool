@@ -184,7 +184,7 @@ class Recovery:
         start = monotonic()
         fields = dict(stage=label, stageAttemptId=uuid4().hex, retryCount=attempt - 1)
         telemetry.event("stage_started", **fields,
-                        changedInputs=bool(attempt == 1 and record_before))
+                        changedInputs=bool(attempt == 1 and record_before and not native), reconciled=native)
         try:
             result = execute()
             encoded = json.dumps(result, ensure_ascii=False)

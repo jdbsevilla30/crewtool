@@ -131,7 +131,12 @@ class ConfiguredHostedReview(unittest.TestCase):
                 for entry in (units, *supplements)])
             with self.assertRaisesRegex(RuntimeError, "Missing or stale"):
                 w.verify_checks(state, result, [], units, supplements[:-1])
+            state["criteria"].append("AC2")
+            result["checks"].append(dict(id="AC2", command=units["command"], result="archive-receipt"))
             w.verify_checks(state, result, [], units, supplements)
+            first, second = result["local"]["checks"][0], result["local"]["checks"][-1]
+            self.assertEqual(first["outputDigest"], second["outputDigest"])
+            self.assertEqual(second["receipt"]["cwd"], config.cwd)
             self.assertTrue(w.local_host_evidence(state, result["local"], "guarded", ["probe"]))
             result["local"]["checks"][-1]["inputDigest"] = "stale"
             self.assertFalse(w.local_host_evidence(state, result["local"], "guarded", ["probe"]))
