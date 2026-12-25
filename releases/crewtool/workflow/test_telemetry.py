@@ -21,6 +21,8 @@ class ExecutionTelemetry(unittest.TestCase):
         self.root = Path(temp.name)
         self.key = "EX-1"
         self.folder = self.root / self.key
+        self.schema = self.root / "output.json"
+        self.schema.write_text('{"type":"object"}', encoding="utf8")
         self.state = dict(key=self.key, phase="verification", base="base", head="head",
                           branch="branch", sessions=[])
 
@@ -102,7 +104,7 @@ class ExecutionTelemetry(unittest.TestCase):
         def invoke():
             run.save(self.folder, self.state)
             selection = routing.select("verification-review", config)
-            run.routed_worker(self.folder, self.state, "verification-review", selection, prompt, None, None)
+            run.routed_worker(self.folder, self.state, "verification-review", selection, prompt, self.schema, None)
 
         with (
             patch.dict(os.environ, CREWTOOL_TEST_SECRET="fixture-secret"),
@@ -143,7 +145,7 @@ class ExecutionTelemetry(unittest.TestCase):
 
         def work():
             run.save(self.folder, self.state)
-            run.routed_worker(self.folder, self.state, "verification-review", selection, "prompt", None, None)
+            run.routed_worker(self.folder, self.state, "verification-review", selection, "prompt", self.schema, None)
 
         with (
             patch.object(run, "worker_attempt", side_effect=attempt),

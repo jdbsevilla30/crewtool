@@ -128,7 +128,7 @@ def select(task, config, *, paths=(), criteria=(), requirements="", dependencies
             "path_count": task != "planning-review" and len(paths) >= 12,
             "criteria_count": task in ("planning-review", "verification-review") and len(criteria) >= 10,
             "requirements_length": task == "planning-review" and len(requirements) >= 8000,
-            "dependency_count": task == "planning-review" and dependencies >= 4,
+            "dependency_count": task in ("planning-review", "verification-review") and dependencies >= 4,
         }
         reasons.extend(label for label, qualifies in signals.items() if qualifies)
     if len(reasons) > 1:
