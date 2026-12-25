@@ -34,8 +34,8 @@ class CrewtoolTests(unittest.TestCase):
             target = PLUGIN / "workflow" / name
             with self.subTest(name=name), patch.object(Path, "read_bytes", changed):
                 self.assertNotEqual(crewtool.install_digest(), pinned)
-                with self.assertRaisesRegex(ValueError, "files changed"):
-                    self.command("info")
+                with self.assertRaisesRegex(ValueError, "differs from the local pin"):
+                    self.command("workflow", "status", "EX-1")
         self.assertEqual(crewtool.install_digest(), pinned)
         self.command("info")
         self.assertEqual(self.git("status", "--porcelain"), "")
@@ -100,14 +100,28 @@ class CrewtoolTests(unittest.TestCase):
     def test_enrollment_does_not_follow_a_changed_origin_or_plugin(self):
         self.enable()
         with patch.object(crewtool, "install_digest", return_value="changed"):
-            with self.assertRaisesRegex(ValueError, "files changed"):
-                self.command("info")
+            with self.assertRaisesRegex(ValueError, "differs from the local pin"):
+                self.command("workflow", "status", "EX-1")
         self.git("remote", "set-url", "origin", "https://github.com/example/other.git")
         with self.assertRaisesRegex(ValueError, "no longer matches"):
             self.command("info")
         self.git("remote", "set-url", "--push", "origin", "https://github.com/example/target.git")
         with self.assertRaisesRegex(ValueError, "same GitHub repository"):
             self.command("info")
+
+    def test_compatible_package_transition_preserves_the_configured_target(self):
+        self.command("enable", "--profile", "configured", "--target", "trunk")
+        pin = next((Path.home() / ".crewtool/repositories").glob("*.json"))
+        enrolled = json.loads(pin.read_text(encoding="utf8"))
+        previous = next(iter(crewtool.COMPATIBLE_INSTALLS))
+        crewtool.save(pin, dict(enrolled, install=previous))
+        self.command("info")
+        with self.assertRaisesRegex(ValueError, "Existing package pin differs"):
+            self.command("enable", "--profile", "configured")
+        with self.assertRaisesRegex(ValueError, "transition refused"):
+            self.command("transition-package", previous, "wrong")
+        self.command("transition-package", previous, enrolled["install"])
+        self.assertEqual(json.loads(pin.read_text(encoding="utf8")), enrolled)
 
     def test_configured_enrollment_is_guarded_and_target_bound(self):
         with self.assertRaisesRegex(ValueError, "requires the configured profile"):

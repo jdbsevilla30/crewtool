@@ -4,7 +4,7 @@ Publish the approved workflow and skills on origin/main before use. Sessions rea
 
 Install Python 3.10+, Git, Codex CLI with a native executable (set CODEX_BIN if needed), GitHub CLI and Gitleaks with the git subcommand. Authenticate Codex and gh. Use a trusted GitHub origin, standard HTTPS or SSH, and supply LINEAR_API_KEY from a secret manager in the wrapper environment. It needs issue read access and permission to update issue status. The wrapper uses Linear GraphQL directly. Keep credentials out of prompts, files and command arguments.
 
-Configure Git `user.name` and `user.email` for the target checkout before implementation. Use the noreply address from your own GitHub email settings for privacy. If the commit stops for missing identity, configure Git and follow the saved retry command. The staged files stay in place.
+Set Git `user.name` and `user.email` for commits in the target checkout. Use the noreply address from your own GitHub email settings for privacy. If the commit stops for missing identity, configure Git and follow the saved retry command. The staged files stay in place.
 
 ## Execution rosters
 
@@ -231,7 +231,7 @@ Resume an interrupted rework with its saved approval. Use the named stage retry 
 - A clean checkout allows one explicit rework session for the current approval. If a correction fails again, inspect the cause and prepare changed files in the assigned checkout. With existing edits, first inspect the ticket diff. The wrapper only accepts unstaged modifications to approved tracked files and starts a read-only review of that draft. It rejects staged, untracked, deleted or out-of-scope files and checks the reviewed contents again before committing.
 - If a saved unstaged implementation still needs code changes after read-only review, `rework` can repair that exact sealed draft under the existing approval. The wrapper checks its recorded bytes before starting the edit session and seals the result again. Use this path for code defects, not for sandbox or host failures.
 - Rework validates the existing approval, decision, branch, head, live ticket and previous implementation. It preserves the prior commit and records the previous report digest and blocker in reworkHistory. The wrapper invalidates old verification, checks the full updated range and requires fresh verification and delivery. A scope change still stops publication.
-- If main advanced, the existing base-update checkpoint applies after committing the correction. Merge the requested main commit in the ticket worktree and resume. Never change the checkpoint manually. When Git lacks an identity, the wrapper uses Codex attribution only for that commit.
+- If main advanced, the existing base-update checkpoint applies after committing the correction. Merge the requested main commit in the ticket worktree and resume. Never change the checkpoint manually.
 
 ### Configured Guarded verification
 

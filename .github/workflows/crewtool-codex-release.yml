@@ -22,6 +22,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: Check the Codex marketplace recovery commands
+        working-directory: releases/crewtool
+        run: |
+          python -B crewtool.py --help | grep -F transition-package
+          python -B workflow/run.py --help | grep -F replan-on-target
       - name: Test the Codex marketplace package
         working-directory: releases/crewtool
         run: python -B -m unittest discover -s workflow

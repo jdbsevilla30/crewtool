@@ -127,7 +127,7 @@ class Recovery:
         self.save(self.folder, self.state)
         telemetry.event("checkpoint_recovery", kind="reconciled", stage=telemetry.stage_label(name))
 
-    def run(self, name, inputs, execute, *, worker=None, diagnosis=None):
+    def run(self, name, inputs, execute, *, worker=None, diagnosis=None, recover=None):
         label = telemetry.stage_label(name)
         records = self.state.setdefault("stages", {})
         fingerprint = checksum(inputs)
@@ -138,8 +138,13 @@ class Recovery:
             if completed:
                 telemetry.event("checkpoint_recovery", kind="reused", stage=label)
                 return completed["result"]
+        native = bool(record and record["input"] == fingerprint and record["status"] == "running"
+                      and worker == record.get("worker") and recover and recover())
         diagnostic_input = checksum(diagnosis) if diagnosis is not None else None
-        if (record and record["input"] == fingerprint and record.get("diagnosticInput") == diagnostic_input
+        if native:
+            attempt = record["attempts"]
+            telemetry.event("checkpoint_recovery", kind="native_result", stage=label)
+        elif (record and record["input"] == fingerprint and record.get("diagnosticInput") == diagnostic_input
                 and (worker is None or worker == record.get("worker", worker))):
             category = record.get("category", "workflow")
             recommendation, action = stage_recovery(self.state.get("key", "KEY"), name, record)
@@ -168,6 +173,8 @@ class Recovery:
         if blocker and (blocker.get("stage") != name
                         or blocker.get("checkpoint", record["checkpoint"]) != record["checkpoint"]):
             self.state.pop("blocker")
+        if native:
+            record["recoverNative"] = True
         if diagnostic_input:
             record["diagnosticInput"] = diagnostic_input
         if worker is not None:
@@ -177,7 +184,7 @@ class Recovery:
         start = monotonic()
         fields = dict(stage=label, stageAttemptId=uuid4().hex, retryCount=attempt - 1)
         telemetry.event("stage_started", **fields,
-                        changedInputs=bool(attempt == 1 and record_before))
+                        changedInputs=bool(attempt == 1 and record_before and not native), reconciled=native)
         try:
             result = execute()
             encoded = json.dumps(result, ensure_ascii=False)
@@ -196,6 +203,7 @@ class Recovery:
             telemetry.event("stage_finished", **fields, outcome="failed",
                             category=telemetry.category(record["category"]), durationMs=telemetry.duration(start))
             raise
+        record.pop("recoverNative", None)
         record.update(status="completed", result=result, resultDigest=checksum(result))
         self.save(self.folder, self.state)
         telemetry.event("stage_finished", **fields, outcome="passed",

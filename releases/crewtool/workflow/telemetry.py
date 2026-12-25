@@ -17,7 +17,7 @@ TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoni
 CATEGORIES = frozenset({
     "application", "approval", "budget", "capability", "code-defect", "configuration",
     "dependencies", "dependency", "environment", "evidence", "hosted", "implementation",
-    "infrastructure", "interrupted", "merge", "permissions", "planning", "provider",
+    "existing-test-failure", "flaky-test", "infrastructure", "interrupted", "merge", "permissions", "planning", "provider",
     "request", "requirements", "rework-limit", "scope", "summary", "test-failure", "timeout", "tracker",
     "unclassified", "verification", "worker", "workflow",
 })
@@ -92,8 +92,10 @@ def checkpoint_saved(folder, state):
         execution["phase"] = phase
         event("phase_transition", fromPhase=previous, toPhase=phase)
     current = blocker(state)
-    if current != execution["blocker"]:
+    disposition = state.get("blocker")
+    if current != execution["blocker"] or disposition != execution.get("blockerDisposition"):
         execution["blocker"] = current
+        execution["blockerDisposition"] = disposition
         if current:
             event("blocker", category=current)
         else:
@@ -122,7 +124,7 @@ def reconciliation_step(step, failure_category):
 def execution(folder, ticket, action, state):
     context = dict(id=uuid4().hex, ticket=ticket, action=action, path=folder / FILENAME,
                    phase=state.get("phase"), blocker=blocker(state), outcome=outcome(state),
-                   unavailable=False)
+                   blockerDisposition=state.get("blocker"), unavailable=False)
     token = ACTIVE.set(context)
     start = monotonic()
     try:
@@ -162,6 +164,7 @@ def summary(folder):
     counts = Counter()
     failures = Counter()
     observed_agent_checks = set()
+    observed_host_checks = set()
     pending = set()
     signals = Counter()
     latest = None
@@ -207,7 +210,7 @@ def summary(folder):
             if item["trigger"] == "reasoning" and item["outcome"] != "passed":
                 signals["escalationsWithoutSuccessfulResult"] += 1
         elif name == "stage_started":
-            counts["stageRetries"] += item["retryCount"] > 0
+            counts["stageRetries"] += item["retryCount"] > 0 and not item.get("reconciled")
             signals["stageRerunsAfterChangedInputs"] += bool(item.get("changedInputs"))
         elif name == "stage_finished" and item["outcome"] == "failed":
             failures[("stage", item["stage"], item["category"])] += 1
@@ -215,6 +218,10 @@ def summary(folder):
             counts["testAttempts"] += 1
             if item["outcome"] == "failed":
                 failures[("test", item["kind"], item.get("category", "workflow"))] += 1
+            if item["source"] == "host" and item.get("testIdentity"):
+                identity = item["testIdentity"]
+                counts["repeatedHostCheckInputs"] += identity in observed_host_checks
+                observed_host_checks.add(identity)
             if item["source"] == "agent" and item["classification"] != "heuristic":
                 check = (item["invocationId"], item["kind"])
                 signals["repeatedAgentChecksWithinInvocation"] += check in observed_agent_checks
@@ -222,6 +229,9 @@ def summary(folder):
         elif name == "checkpoint_recovery":
             counts["checkpointRecoveries"] += item["kind"] != "loaded"
             counts["checkpointLoads"] += item["kind"] == "loaded"
+        elif name == "approval_presentation":
+            counts["approvalRequests"] += item["disposition"] == "requested"
+            counts["approvalReviewsReused"] += item["disposition"] == "reused"
         elif name == "blocker":
             counts["blockers"] += 1
         elif name == "context_discovery":

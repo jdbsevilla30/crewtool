@@ -16,7 +16,7 @@ From each checkout where you want the Claude Code skills, install with local sco
 
 Verify that Git ignores `.claude/settings.local.json`. Codex installs into your user configuration. Both clients use the wrapper's local opt-in to decide where it can run. Restart open client sessions after installation.
 
-The Codex marketplace installs the compatible release in `releases/crewtool`. Version 0.2.13 carries forward the local 0.2.12 workflow and the rejected-draft recovery fix. The Claude marketplace and development launcher remain under `plugins/crewtool`.
+The Codex marketplace installs the compatible release in `releases/crewtool`. The Claude marketplace and development launcher remain under `plugins/crewtool`.
 
 ## Choose a repository
 
@@ -27,7 +27,7 @@ These commands work from any directory. Use the installed plugin's `crewtool.py`
     python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project workflow preflight
     python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project workflow status TEAM-123
 
-Use `disable` to revoke opt-in. The allowlist lives in `~/.crewtool/repositories`, keyed to the local Git common directory. Enabling a worktree opts in its sibling worktrees too. Each entry pins the plugin files and the GitHub origin. Changing the plugin or remote requires explicit enrollment again. The runner reuses ticket state under the target Git common directory.
+Use `disable` to revoke opt-in. The allowlist lives in `~/.crewtool/repositories`, keyed to the local Git common directory. Enabling a worktree opts in its sibling worktrees too. Each entry pins the plugin files and the GitHub origin. For a Crewtool package update, use `info` to inspect the package digests and follow the [local package transition](releases/crewtool/workflow/usage.md#local-package-transition) when offered. The runner reuses ticket state under the target Git common directory.
 
 ## Profiles
 

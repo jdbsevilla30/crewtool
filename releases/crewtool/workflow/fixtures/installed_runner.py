@@ -1,5 +1,6 @@
 """External service fixtures for the installed runner subprocess."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -72,9 +73,9 @@ def install(w):
                     command=command, exit_code=0, status="completed",
                     aggregated_output=line + "\n")))
                 result["checks"].append(dict(id="AC1", command=command, result=line))
-            if fixture != "passing":
+            if fixture not in ("passing", "writer-complete"):
                 result.update(ok=False, report=f"AC1 {changed.read_text()} failed")
-                context.update(blocker="application", resolution="Correct AC1")
+                context.update(blocker="code-defect", resolution="Correct the reproduced AC1 failure")
             elif job.get("pendingArchives"):
                 result["checks"].extend(dict(id="AC1", command=item["command"], result="pending")
                                         for item in job["pendingArchives"])
@@ -87,6 +88,12 @@ def install(w):
             dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(result))),
             dict(type="turn.completed"),
         ])), encoding="utf8")
+        if fixture == "writer-complete" and phase == "implementation":
+            seal = w["NATIVE_DRAFT_CAPTURE"].get()()
+            transcript = log.with_suffix(".jsonl").read_bytes()
+            log.with_suffix(".exit").write_text(json.dumps(
+                dict(exit=0, stdout=hashlib.sha256(transcript).hexdigest(), draftSeal=seal)), encoding="ascii")
+            os._exit(90)
         return 0
 
     original_archive = w["observed_archive_check"]

@@ -4,7 +4,7 @@ For the installed plugin, use `python -B "<installed-plugin>/crewtool.py" --repo
 
 Install Python 3.10+, Git, GitHub CLI, Gitleaks with the git subcommand and the native CLI for your configured worker. Authenticate the worker and GitHub CLI. Use a trusted GitHub origin, standard HTTPS or SSH, and supply LINEAR_API_KEY from a secret manager in the wrapper environment. It needs issue read access and permission to update issue status. The wrapper uses Linear GraphQL directly. Keep credentials out of prompts, files and command arguments.
 
-Configure Git `user.name` and `user.email` for the target checkout before implementation. Use the noreply address from your own GitHub email settings for privacy. If the commit stops for missing identity, configure Git and follow the saved retry command. The staged files stay in place.
+Set Git `user.name` and `user.email` for commits in the target checkout. Use the noreply address from your own GitHub email settings for privacy. If the commit stops for missing identity, configure Git and follow the saved retry command. The staged files stay in place.
 
 ## Implementation worktrees
 
@@ -185,7 +185,7 @@ Resume an interrupted rework with its saved approval. Use the named stage retry 
 - With a clean checkout, rework starts another implementation session. With existing edits, first inspect the ticket diff. The wrapper only accepts unstaged modifications to approved tracked files and starts a read-only review of that draft. It rejects staged, untracked, deleted or out-of-scope files and checks the reviewed contents again before committing.
 - If a saved unstaged implementation still needs code changes after read-only review, `rework` can repair that exact sealed draft under the existing approval. The wrapper checks its recorded bytes before starting the edit session and seals the result again. Use this path for code defects, not for sandbox or host failures.
 - Rework validates the existing approval, decision, branch, head, live ticket and previous implementation. It preserves the prior commit and records the previous report digest and blocker in reworkHistory. The wrapper checks the full updated range, reuses matching check evidence and requires verification and delivery for the new revision. A scope change still stops publication.
-- If main advanced, the existing base-update checkpoint applies after committing the correction. Merge the requested main commit in the ticket worktree and resume. Never change the checkpoint manually. When Git lacks an identity, the wrapper applies Crewtool attribution to the commit.
+- If main advanced, the existing base-update checkpoint applies after committing the correction. Merge the requested main commit in the ticket worktree and resume. Never change the checkpoint manually.
 
 ### Windows verification
 
@@ -256,3 +256,18 @@ Without this file or inspectable strict branch protection the PR stays open for 
 ## Local validation
 
 Run root `npm test` for full verification in the legacy checkout. In the Crewtool plugin directory run `python -B -m unittest discover -s workflow`. The NUnit failure-propagation fixture needs the .NET 10 SDK on `PATH` and its packages in the local NuGet cache. Tests use disposable Git repositories and simulate model output, Linear, the secret scanner, pushes and GitHub operations.
+
+## Published target recovery
+
+Run `workflow status KEY` through the enrolled launcher and inspect the current published target commit. Use `workflow replan-on-target KEY APPROVED_VERSION TARGET_COMMIT` for either supported case.
+
+- A clean unpublished ticket stopped during its first implementation review. The runner can fast-forward the assigned worktree to the published commit when the project contract matches.
+- An unpublished verification checkpoint whose published contract only adds archive checks. First integrate the published target into the assigned ticket branch. The runner validates the original approval, ancestry, changed paths and the additive contract before reopening review.
+
+Use the same version and target if the fast-forward is interrupted. Review and approve the resulting exact version before implementation or verification. Scope, workflow or other contract changes require the project maintainer to resolve the published contract before this automatic migration is available.
+
+## Local package transition
+
+Run `crewtool.py --repo CHECKOUT info` with the candidate package. It shows the current pin, candidate digest and the supported transition for that pair. Review the candidate before running the displayed `transition-package PREVIOUS CANDIDATE` command. The transition updates the package pin on the existing enrollment. For an incompatible pin, use the original pinned package and retain the checkpoint for inspection.
+
+A native result requires a runner completion marker or an already validated structured receipt. For an interrupted older session without either, use the saved stage action from `workflow status KEY`. When a draft remains, the runner checks the saved worktree and uses read-only draft review when needed.

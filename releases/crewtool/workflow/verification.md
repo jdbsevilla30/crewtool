@@ -4,7 +4,7 @@ Use the section for the profile reported by `crewtool.py --repo CHECKOUT info`. 
 
 ## Configured
 
-Guarded is the only tier. The exact approved brief binds the published `.crewtool/project.json`, optional `.crewtool/project.md`, selected GitHub Actions workflow and target branch. Use the project's configured command and working directory for archive evidence. Map every acceptance ID and cite the exact command and a complete observed output line. Use additional read-only checks for criteria the archive results do not cover.
+Guarded is the only tier. The exact approved brief binds the published `.crewtool/project.json`, optional `.crewtool/project.md`, selected GitHub Actions workflow and target branch. Use the project's configured command and working directory for archive evidence. Map every acceptance ID. Cite the exact command and `archive-receipt` for a configured runner-owned check, or a complete observed output line for a worker-run check. Use additional read-only checks for criteria the archive results do not cover.
 
 The wrapper requires a successful secret scan and validates every configured hosted job on the exact PR base and head. Use a manual merge commit with those two parents. Ticket closure requires the confirmed merge on the published target branch. Deployment and release procedures belong to the project.
 
@@ -47,4 +47,4 @@ Hosted omission is unavailable with the shipped signer registry. If signers are 
 
 Plan a concrete check for each acceptance ID. Identify the environment, prerequisites and observable result. Flag human-only observations whose evidence has no supported method under the proposed tier.
 
-Verification cites the exact successful command and a complete nonblank line from its latest output, preserving spacing and excluding the line ending. Root `npm test` must appear as its own mapped check when required. UI Only must map both approved commands. The wrapper binds the entire command output digest into local and signed evidence and checks the current base and head. Keep isolated failure probes separate from restored successful runs. A skipped check cannot substitute for required local evidence. Keep hosted results pending until observed. Review actual results and current hosted evidence before merge and after PR edits.
+Verification cites the exact successful command and its runner receipt or a complete nonblank line from its latest worker-run output, preserving spacing and excluding the line ending. Root `npm test` must appear as its own mapped check when required. UI Only must map both approved commands. The wrapper binds the entire command output digest into local and signed evidence and checks the current base and head. Keep isolated failure probes separate from restored successful runs. A skipped check cannot substitute for required local evidence. Keep hosted results pending until observed. Review actual results and current hosted evidence before merge and after PR edits.

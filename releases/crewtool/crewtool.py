@@ -14,6 +14,7 @@ PACKAGE = Path(__file__).resolve().parent
 LEGACY_ORIGIN = "616dbcd768c878b2dd88369db9671d246386e70aba2b7cb4460686b19b72f041"
 LEGACY_PROFILE = "a4b8feb250b19f71287376ac304e2ff9712d7894dd0bbcd6ea118fec50e5436c"
 LEGACY_TEAM = "e43306c5ca7bcaf8a37315ac8a4507f89d3cd559857aa38a18af208f9ff1bc39"
+COMPATIBLE_INSTALLS = {"bf9f7401533efa038d446cd75e44cfc416faabb74ec80af1c1336df19ffb1245"}
 PROFILES = ("legacy", "guarded-npm", "configured")
 GITHUB = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
                     r"([\w.-]+/[\w.-]+?)(?:\.git)?", re.IGNORECASE)
@@ -98,6 +99,9 @@ def main(argv=None):
     enable.add_argument("--target", help="Published target branch for the configured profile (default: main)")
     commands.add_parser("disable", help="Remove this checkout from the personal allowlist")
     commands.add_parser("info", help="Show this checkout's local enrollment")
+    transition = commands.add_parser("transition-package", help="Pin a reviewed compatible package")
+    transition.add_argument("previous")
+    transition.add_argument("candidate")
     roster = commands.add_parser("generate-roster", allow_abbrev=False,
                                  help="Sync a Linear project's execution roster")
     roster.add_argument("--project", metavar="IDENTIFIER", action="append")
@@ -145,6 +149,10 @@ def main(argv=None):
             record["target"] = target
         elif args.target is not None:
             raise ValueError("--target requires the configured profile")
+        if path.is_file():
+            existing = json.loads(path.read_text(encoding="utf8"))
+            if existing["install"] != record["install"]:
+                raise ValueError("Existing package pin differs. Run info for compatible transition status.")
         save(path, record)
         print(f"Enabled {remote} locally with {args.profile}")
         if args.profile == "configured":
@@ -162,12 +170,28 @@ def main(argv=None):
     if (record["origin"] != remote or profile not in PROFILES
             or (profile == "legacy") != (hashlib.sha256(remote.encode()).hexdigest() == LEGACY_ORIGIN)):
         raise ValueError("Enrollment no longer matches this checkout")
-    if record["install"] != install_digest():
-        raise ValueError("Crewtool files changed. Review the update and run enable to pin it.")
+    if profile == "configured":
+        git(repo, "check-ref-format", "refs/heads/" + record["target"])
+    current = install_digest()
+    previous = record["install"]
     if args.command == "info":
         target = f" targeting {record['target']}" if profile == "configured" else ""
         print(f"{remote} is enabled locally with {profile}{target}")
+        print(f"Pinned package {previous}\nCandidate package {current}")
+        if previous != current:
+            if previous in COMPATIBLE_INSTALLS:
+                print(f"After reviewing the candidate, run transition-package {previous} {current}")
+            else:
+                print("Incompatible package pin. Use the original pinned package for this checkout.")
         return 0
+    if args.command == "transition-package":
+        if args.previous != previous or args.candidate != current or previous not in COMPATIBLE_INSTALLS:
+            raise ValueError("Package transition refused. Run info to inspect the exact pinned and candidate packages.")
+        save(path, dict(record, install=current))
+        print(f"Updated the local package pin to {current}")
+        return 0
+    if previous != current:
+        raise ValueError("Crewtool package differs from the local pin. Run info for the recovery action.")
     if args.command == "generate-roster":
         from workflow.roster import generate
         if args.project and len(args.project) != 1:

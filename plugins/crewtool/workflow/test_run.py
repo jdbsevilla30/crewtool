@@ -197,7 +197,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                                            result="verified probe" if baseline else "")])
                 if scenario == "rework-limit" or (scenario != "normal" and phases.count(phase) == 1):
                     result.update(ok=False, report="Review finding")
-                    result["context"].update(blocker="application", resolution="Correct fixture")
+                    result["context"].update(blocker="code-defect", resolution="Correct the reproduced fixture failure")
                 if additional:
                     checks = job["pendingArchiveChecks"]
                     self.assertEqual([entry["name"] for entry in checks], ["standalone", "comparison"])
@@ -242,7 +242,9 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 invoke("approve", state["version"], "guided")
             linear.assert_not_called()
             self.assertEqual(phases, ["planning"])
-            expected_phases = ["planning", "implementation", "verification", "delivery"]
+            expected_phases = ["planning", "implementation", "verification"]
+            if baseline:
+                expected_phases.append("delivery")
             if replan:
                 original_version = state["version"]
                 with self.assertRaisesRegex(RuntimeError, "lacks the prerequisite"):
@@ -430,7 +432,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Stale verification"):
                 invoke("resume")
             self.assertEqual(scheduler.read(folder)["prEvidence"], creating["prEvidence"])
-            self.assertEqual(phases, ["planning", "implementation", "verification", "delivery"])
+            self.assertEqual(phases, ["planning", "implementation", "verification"])
             self.assertEqual(archive_calls, ["units", "units"])
             self.assertEqual(attempts, ["push", "create"])
 
@@ -1994,7 +1996,7 @@ class Workflow(unittest.TestCase):
     def test_legacy_revision_finalizes_cached_planning_without_new_session(self):
         self.invoke()
         state = self.state()
-        brief_path = self.folder / "brief.md"
+        brief_path = w.brief_path(self.folder, state)
         brief = brief_path.read_text(encoding="utf8")
         result = state["stages"]["planning-review"]["result"]
         del state["plan"], state["recommendation"]
@@ -2245,7 +2247,7 @@ class Workflow(unittest.TestCase):
         self.plan_update = " with a changed criterion"
         self.invoke("revise", "clarify the criterion")
         self.assertRaises(RuntimeError, self.invoke, "approve", old, tier="guarded")
-        (self.folder / "brief.md").write_text("different")
+        w.brief_path(self.folder, self.state()).write_text("different")
         self.assertRaises(RuntimeError, self.approve)
         self.invoke("reject")
         self.assertRaises(RuntimeError, self.invoke, "resume")
@@ -2341,7 +2343,8 @@ class Workflow(unittest.TestCase):
             w.git("--git-dir", str(self.remote), "fetch", str(self.primary),
                   "feature/EX-1:main")
             self.ci = "FAILURE"
-            self.assertRaisesRegex(RuntimeError, "CI failed", scheduler.worker, root, job)
+            scheduler.worker(root, job)
+            self.assertIn("CI failed", scheduler.read(root / job.key)["dependencyRecovery"][0])
             self.assertEqual(self.state()["phase"], "publish")
             self.assertEqual(scheduler.read(root / job.key)["waiting"], ["EX-1", "EX-3"])
             self.ci = "SUCCESS"
@@ -2516,7 +2519,7 @@ class Workflow(unittest.TestCase):
         s = self.state()
         s.pop("plan")
         s.pop("recommendation")
-        brief = (self.folder / "brief.md").read_text(encoding="utf8")
+        brief = w.brief_path(self.folder, s).read_text(encoding="utf8")
         token = w.digest(json.dumps([s["key"], s["auto"], s["revision"], brief, s["criteria"]]))
         s.update(approval=token, version=token, phase="publish")
         w.save(self.folder, s)
@@ -2610,7 +2613,7 @@ class Workflow(unittest.TestCase):
         self.assertRaises(RuntimeError, self.approve)
         s = self.state()
         token = s["approval"]
-        brief = self.folder / "brief.md"
+        brief = w.brief_path(self.folder, s)
         original = brief.read_text()
         brief.write_text("stale copy")
         w.save(self.folder, dict(s, version="outdated", criteria=["wrong"]))
@@ -2634,10 +2637,10 @@ class Workflow(unittest.TestCase):
         self.assertRaises(RuntimeError, self.approve)
         s = self.state()
         (self.folder / ("approved-" + s["approval"] + ".json")).unlink()
-        (self.folder / "brief.md").unlink()
+        w.brief_path(self.folder, s).unlink()
         w.save(self.folder, dict(s, approval="f" * 64))
         self.assertRaisesRegex(RuntimeError, "exact approved", self.invoke, "resume")
-        self.assertFalse((self.folder / "brief.md").exists())
+        self.assertFalse(w.brief_path(self.folder, s).exists())
         w.save(self.folder, s)
         self.failed_phase = ""
         self.invoke("resume", retry_stage="verification-review")
@@ -2943,7 +2946,8 @@ if __name__ == "__main__":
         for key in ("EX-1", "EX-2"):
             self.assertEqual(state(key)["phase"], "review", result.stderr)
             self.assertEqual(state(key)["branch"], "feature/" + key)
-            self.assertEqual((self.folder.parent / key / "brief.md").read_text(), "AC1 " + key)
+            folder = self.folder.parent / key
+            self.assertEqual(w.brief_path(folder, scheduler.read(folder)).read_text(), "AC1 " + key)
         self.assertEqual(state("EX-4")["waiting"], ["EX-1"])
         self.assertEqual(state("EX-5")["waiting"], ["EX-3"])
         self.assertNotIn("worktree", state("EX-4"))

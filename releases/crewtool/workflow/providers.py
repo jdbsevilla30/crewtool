@@ -1,5 +1,7 @@
 """Native worker CLI boundaries. The runner owns all workflow transitions."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import json
 import os
@@ -9,10 +11,10 @@ import shutil
 import subprocess
 
 if __package__:
-    from .stages import StageFailed
+    from .stages import StageFailed, tool_identity
     from .telemetry import TOKEN_FIELDS
 else:
-    from stages import StageFailed
+    from stages import StageFailed, tool_identity
     from telemetry import TOKEN_FIELDS
 
 
@@ -69,6 +71,35 @@ def probe(args, env, tree):
                               capture_output=True, encoding="utf8", errors="replace", timeout=25)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise StageFailed("Worker CLI preflight could not run.", category="configuration") from error
+
+
+STABLE_PROBES = ContextVar("stable_provider_probes", default=None)
+
+
+@contextmanager
+def probe_scope():
+    token = STABLE_PROBES.set({})
+    try:
+        yield
+    finally:
+        STABLE_PROBES.reset(token)
+
+
+def executable_probe(args, env, tree):
+    cache = STABLE_PROBES.get()
+    if cache is None:
+        return probe(args, env, tree)
+    try:
+        identity = tool_identity(shutil.which(args[0], path=env.get("PATH")) or args[0])
+    except OSError:
+        return probe(args, env, tree)
+    key = (tuple(identity), tuple(args[1:]), tuple(sorted(env.items())), tree)
+    if key not in cache:
+        result = probe(args, env, tree)
+        if result.returncode:
+            return result
+        cache[key] = result
+    return cache[key]
 
 
 class Codex:
@@ -133,7 +164,7 @@ class Codex:
                                   category="provider", recommendation="Check codex login status")
 
     def preflight(self, executable, env, tree, route, probe_worktree=True):
-        help_result = probe([executable, "exec", "--help"], env, tree)
+        help_result = executable_probe([executable, "exec", "--help"], env, tree)
         flags = ("--json", "--ephemeral", "--ignore-user-config", "--sandbox", "--no-subagents",
                  "--output-schema", "--config", "--disable", "--model", "--cd")
         if route.provider != "chatgpt":
@@ -212,12 +243,12 @@ class Claude:
                 "--json-schema", schema.read_text(encoding="utf8")]
 
     def preflight(self, executable, env, tree, route, probe_worktree=True):
-        version = probe([executable, "--version"], env, tree)
+        version = executable_probe([executable, "--version"], env, tree)
         match = re.match(r"^(\d+)\.(\d+)\.(\d+)\b", version.stdout)
         if version.returncode or not match or tuple(map(int, match.groups())) < self.minimum_version:
             raise StageFailed("Claude Code 2.1.314 or newer is required for worktree file restrictions.",
                               category="capability")
-        require_flags(probe([executable, "--help"], env, tree), self.flags, self.name)
+        require_flags(executable_probe([executable, "--help"], env, tree), self.flags, self.name)
 
     def authenticate(self, executable, env, tree, route):
         result = probe([executable, "auth", "status", "--json"], env, tree)

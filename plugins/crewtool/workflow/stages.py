@@ -172,7 +172,7 @@ class Recovery:
             self.retried = True
         self.save(self.folder, self.state)
 
-    def run(self, name, inputs, execute, *, accept_cached=None):
+    def run(self, name, inputs, execute, *, accept_cached=None, recover=None):
         completed = self.completed(name, inputs)
         if completed and (accept_cached is None or accept_cached(completed["result"])):
             return completed["result"]
@@ -185,7 +185,11 @@ class Recovery:
         progress = self.progress_key(name, inputs)
         previous = self.pending(name, fingerprint, progress)
         attempt = 1
-        if previous:
+        native = bool(previous and previous["status"] == "running" and previous["input"] == fingerprint
+                      and recover and recover())
+        if native:
+            attempt = previous["attempts"]
+        elif previous:
             same_input = previous["input"] == fingerprint
             category = previous.get("category")
             if previous["attempts"] >= MAX_ATTEMPTS:
@@ -198,6 +202,8 @@ class Recovery:
 
         record = dict(input=fingerprint, status="running", attempts=attempt,
                       checkpoint=checkpoint_identity(self.state))
+        if native:
+            record["recoverNative"] = True
         self.state["currentStage"] = name
         self.state.setdefault("stages", {})[name] = record
         self.state.setdefault("stageFailures", {}).setdefault(name, {})[progress] = record
