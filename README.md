@@ -16,6 +16,8 @@ From each checkout where you want the Claude Code skills, install with local sco
 
 Verify that Git ignores `.claude/settings.local.json`. Codex installs into your user configuration. Both clients use the wrapper's local opt-in to decide where it can run. Restart open client sessions after installation.
 
+The Codex marketplace installs the compatible release in `releases/crewtool`. Version 0.2.13 carries forward the local 0.2.12 workflow and the rejected-draft recovery fix. The Claude marketplace and development launcher remain under `plugins/crewtool`.
+
 ## Choose a repository
 
 These commands work from any directory. Use the installed plugin's `crewtool.py` path in the skills, or run the same script from your local clone.

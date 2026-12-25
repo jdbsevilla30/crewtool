@@ -1,0 +1,3 @@
+interface:
+  display_name: "Report Issue"
+  short_description: "Investigate defects and draft Linear tickets for approval"

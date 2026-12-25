@@ -27,3 +27,6 @@ jobs:
         run: python -B -m unittest discover -s workflow -p test_stages.py
       - name: Run launcher tests
         run: python -B -m unittest discover -s tests
+      - name: Test the Codex marketplace package
+        working-directory: releases/crewtool
+        run: python -B -m unittest discover -s workflow
