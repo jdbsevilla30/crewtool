@@ -2556,6 +2556,53 @@ class Workflow(unittest.TestCase):
         self.assertEqual(w.git("-C", state["worktree"], "show", "HEAD:edit.txt"), self.edit)
         self.assertEqual(state["prStatus"], "OPEN")
 
+    def test_revise_rejected_draft_requires_fresh_approval_and_verification(self):
+        self.invoke()
+        self.failed_phase = "implementation"
+        with self.assertRaisesRegex(RuntimeError, "AC1 report implementation"):
+            self.approve()
+        original = self.state()
+        path = Path(original["worktree"], "edit.txt")
+        self.assertTrue(original["pendingDraft"])
+        self.failed_phase = ""
+        self.plan_update = "\nCorrect the rejected draft and test the reported failure."
+        self.invoke("revise", "Correct the rejected draft and test the reported failure.")
+        review = self.state()
+        self.assertEqual(review["phase"], "review")
+        self.assertIsNone(review["approval"])
+        self.assertNotEqual(review["version"], original["version"])
+        self.assertEqual(review["head"], original["head"])
+        self.assertEqual(path.read_text(), "approved")
+        with self.assertRaisesRegex(RuntimeError, "Wrong version"):
+            self.invoke("approve", original["version"], tier="guarded")
+        path.write_text("changed after revision")
+        with self.assertRaisesRegex(RuntimeError, "Saved draft changed"):
+            self.approve()
+        path.write_text("approved")
+        self.edit = "corrected under the revised approval"
+        self.approve()
+        final = self.state()
+        self.assertEqual(final["approval"], review["version"])
+        self.assertEqual(final["verified"], final["head"])
+        self.assertEqual(w.git("-C", final["worktree"], "show", "HEAD:edit.txt"), self.edit)
+        self.assertEqual(self.events, ["planning", "implementation", "planning", "implementation",
+                                       "verification", "delivery"])
+
+    def test_unchanged_revision_restores_rejected_draft_seal(self):
+        self.invoke()
+        self.failed_phase = "implementation"
+        with self.assertRaisesRegex(RuntimeError, "AC1 report implementation"):
+            self.approve()
+        original = self.state()
+        self.failed_phase = ""
+        self.invoke("revise", "Review whether the existing criteria already cover the failure.")
+        restored = self.state()
+        self.assertEqual(restored["approval"], original["approval"])
+        self.assertEqual(restored["pendingDraft"], original["pendingDraft"])
+        self.assertEqual(restored["phase"], "implementation")
+        self.assertNotIn("revisionDraft", restored)
+        self.assertEqual(self.events, ["planning", "implementation", "planning"])
+
     def test_repeat_plan_and_exact_approval_retry_after_block(self):
         self.invoke()
         self.invoke()

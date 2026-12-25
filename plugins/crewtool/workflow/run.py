@@ -177,7 +177,8 @@ def validate_history(s):
 
 def check(s, *, external_done=False, historical_replay=False, draft=None):
     validate_history(s)
-    check_checkout(s, dirty=bool(s.get("pendingTree") or s.get("pendingDraft") or draft is not None))
+    check_checkout(s, dirty=bool(s.get("pendingTree") or s.get("pendingDraft")
+                                 or s.get("revisionDraft") or draft is not None))
     if s.get("pendingTree"):
         require(s["phase"] == "implementation" and not draft
                 and git("write-tree") == s["pendingTree"] and not git("diff", "--name-only")
@@ -187,6 +188,10 @@ def check(s, *, external_done=False, historical_replay=False, draft=None):
         current = draft_files(s)
         require(s["phase"] == "implementation" and (draft is None or draft == current)
                 and draft_seal(s, current) == s["pendingDraft"], "Draft changed since checkpoint")
+    elif s.get("revisionDraft"):
+        require(s["phase"] in ("planning", "review")
+                and unstaged_draft_files(reported=s["revisionDraft"]["files"]) == s["revisionDraft"]["files"],
+                "Saved draft changed during revision")
     elif draft is not None:
         require(review_files(s) == draft, "Draft changed during review")
     t = ticket(s["key"])
@@ -261,13 +266,20 @@ def approve_review(folder, s, version, tier, *, rework=False):
                      phase="verification" if "implementation" in s else "implementation")
     approved(folder, candidate)
     candidate.pop("priorTier", None)
-    if rework:
+    if candidate.get("revisionDraft"):
+        files = draft_files(candidate)
+        require(files == candidate["revisionDraft"]["files"], "Saved draft changed during revision")
+        candidate.update(phase="implementation", pendingDraft=draft_seal(candidate, files), repairDraft=True)
+        reserve_rework(candidate)
+        del candidate["revisionDraft"]
+    elif rework:
         prepare_rework(folder, candidate, version, clean_only=True)
     snapshot = folder / ("approved-" + version + ".json")
     snapshot.write_text(json.dumps(dict(ok=True, report=brief, criteria=s["criteria"])), encoding="utf8")
     save(folder, candidate)
     s.update(candidate)
     s.pop("priorTier", None)
+    s.pop("revisionDraft", None)
 
 
 def reassess(folder, s, *, verify_evidence=True):
@@ -1313,7 +1325,7 @@ def configured_session(folder, s, t, brief, draft, *, choice=None):
     result, commands, _ = (reviewed_with_focus(folder, s, config, paths, run_review)
                            if phase == "verification" else run_review())
     require(result["report"].strip(), "Empty checkpoint")
-    check_checkout(s, dirty=phase == "implementation")
+    check_checkout(s, dirty=phase == "implementation" or bool(s.get("revisionDraft")))
     if phase in ("implementation", "verification"):
         implementation.save_context(s, result, draft=draft)
         save(folder, s)
@@ -2839,15 +2851,18 @@ def unstaged_changes():
     return {item[3:]: item[:2] for item in raw.decode().split("\0")[:-1]}
 
 
-def draft_files(s, reported=None):
+def unstaged_draft_files(*, reported=None, plan=None, tier=None):
     changes = unstaged_changes()
-    paths = set(changes)
-    require((reported is None or paths == set(reported))
+    require((reported is None or set(changes) == set(reported))
+            and (plan is None or allowed_paths(sorted(changes), plan, tier))
             and all(status in (" M", "??", " T") for status in changes.values())
-            and allowed_paths(sorted(paths), s["plan"]["paths"], selection(s))
-            and all(Path(p).resolve() == Path(p).absolute() and Path(p).is_file() for p in paths),
+            and all(Path(p).resolve() == Path(p).absolute() and Path(p).is_file() for p in changes),
             "Unexpected draft paths")
-    return {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sorted(paths)}
+    return {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sorted(changes)}
+
+
+def draft_files(s, reported=None):
+    return unstaged_draft_files(reported=reported, plan=s["plan"]["paths"], tier=selection(s))
 
 
 def draft_digest(s, reported=None):
@@ -3382,8 +3397,11 @@ def workflow(folder, a):
             check_launcher_bytes(s)
             validate_launcher_tree(s, s["pendingTree"], exact=True)
     repair_requested = a.action == "rework" and s["phase"] == "implementation" and bool(s.get("pendingDraft"))
+    draft_revision = (a.action == "revise" and s["phase"] == "implementation" and s.get("pendingDraft")
+                      and s.get("blocked") and not s.get("reviewedDraft") and not s.get("launcherRepair")
+                      and not s.get("pendingTree") and "number" not in s)
     if s.get("pendingTree") or s.get("pendingDraft"):
-        require((a.action == "resume" or repair_requested) and s["phase"] == "implementation",
+        require((a.action == "resume" or repair_requested or draft_revision) and s["phase"] == "implementation",
                 "Resume pending work first")
         if s.get("pendingTree") and head() != s["head"]:
             recover_commit(folder, s, recovery)
@@ -3490,6 +3508,12 @@ def workflow(folder, a):
             else:
                 previous["tier"] = dict(decision=s["decision"], seal=digest(policy.canonical(s["decision"])))
         check(dict(s, inputs=inputs))
+        if draft_revision:
+            approved(folder, s)
+            files = draft_files(s)
+            require(draft_seal(s, files) == s["pendingDraft"], "Draft changed since checkpoint")
+            flags = {name: s.pop(name) for name in ("pendingDraft", "repairDraft", "reworkDraft") if name in s}
+            s["revisionDraft"] = dict(files=files, flags=flags)
         s.update(phase="planning", feedback=feedback, revisionFrom=previous, inputs=inputs)
         save(folder, s)
     t = check(s, draft=draft)
@@ -3499,6 +3523,7 @@ def workflow(folder, a):
         return
     if a.action == "approve":
         approve_review(folder, s, a.value, getattr(a, "tier", None), rework=getattr(a, "rework", False))
+        repair = bool(s.get("repairDraft"))
     if a.action == "resume" and s["phase"] in ("delivery", "publish"):
         restore_verification(folder, s)
     if s["phase"] == "review":
@@ -3574,6 +3599,9 @@ def workflow(folder, a):
                                                  or not git("status", "--porcelain")):
                         s["blocked"] = checkpoint["report"]
                         category = (checkpoint.get("context") or {}).get("blocker") or phase
+                        if phase == "implementation" and (draft or repair) and category in (
+                                "implementation", "application", "evidence", "scope") and rework_limit_reached(s):
+                            raise rework_limit(s, s["blocked"])
                         if configured_review and "number" not in s and category in ("application", "verification"):
                             if rework_limit_reached(s):
                                 raise rework_limit(s, s["blocked"])
@@ -3595,7 +3623,10 @@ def workflow(folder, a):
             plan = planning_result(result, project_contract(s))
             recovery.require_retry_reached()
         report = result["report"].replace("\r\n", "\n")
-        check_checkout(s, dirty=phase == "implementation")
+        check_checkout(s, dirty=phase == "implementation" or bool(s.get("revisionDraft")))
+        if s.get("revisionDraft"):
+            files = s["revisionDraft"]["files"]
+            require(unstaged_draft_files(reported=files) == files, "Saved draft changed during revision")
         if phase == "planning":
             previous = s.pop("revisionFrom", None)
             if previous:
@@ -3610,6 +3641,8 @@ def workflow(folder, a):
                     s["unchangedRevisions"] = dict(context=context,
                                                    feedback=[*attempts, s["feedback"].casefold()])
                     s["phase"] = previous["phase"]
+                    if previous["phase"] == "implementation" and s.get("revisionDraft"):
+                        s.update(s.pop("revisionDraft")["flags"])
                     save(folder, s)
                     print(key, "Brief unchanged. Preserved the saved checkpoint and approval.")
                     if s["phase"] == "review":
