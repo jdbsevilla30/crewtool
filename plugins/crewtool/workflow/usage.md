@@ -4,7 +4,7 @@ Publish the approved workflow and skills on origin/main before use. Sessions rea
 
 Install Python 3.10+, Git, Codex CLI with a native executable (set CODEX_BIN if needed), GitHub CLI and Gitleaks with the git subcommand. Authenticate Codex and gh. Use a trusted GitHub origin, standard HTTPS or SSH, and supply LINEAR_API_KEY from a secret manager in the wrapper environment. It needs issue read access and permission to update issue status. The wrapper uses Linear GraphQL directly. Keep credentials out of prompts, files and command arguments.
 
-Configure Git `user.name` and `user.email` for the target checkout before implementation. Use the noreply address from your own GitHub email settings for privacy. If the commit stops for missing identity, configure Git and follow the saved retry command. The staged files stay in place.
+Set Git `user.name` and `user.email` for commits in the target checkout. Use the noreply address from your own GitHub email settings for privacy. If the commit stops for missing identity, configure Git and follow the saved retry command. The staged files stay in place.
 
 ## Execution rosters
 

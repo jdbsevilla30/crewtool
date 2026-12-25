@@ -112,7 +112,7 @@ def context_schema():
         for name, count in HANDOFF_COUNTS.items()}
     limit = f"At most {HANDOFF_NOTE_CHARS} characters."
     fields.update(expansion=dict(type="string", description=limit), blocker=dict(type="string",
-                  enum=["", "application", "environment", "dependencies", "scope", "evidence",
+                  enum=["", "application", "code-defect", "environment", "dependencies", "scope", "evidence",
                         "provider", "timeout", "workflow"]),
                   resolution=dict(type="string", description=limit))
     return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)

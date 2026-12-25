@@ -197,7 +197,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                                            result="verified probe" if baseline else "")])
                 if scenario == "rework-limit" or (scenario != "normal" and phases.count(phase) == 1):
                     result.update(ok=False, report="Review finding")
-                    result["context"].update(blocker="application", resolution="Correct fixture")
+                    result["context"].update(blocker="code-defect", resolution="Correct the reproduced fixture failure")
                 if additional:
                     checks = job["pendingArchiveChecks"]
                     self.assertEqual([entry["name"] for entry in checks], ["standalone", "comparison"])

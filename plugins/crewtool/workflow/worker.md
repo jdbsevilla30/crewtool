@@ -34,6 +34,8 @@ When ready to commit, include one standalone `Commit: <subject>` line. Include t
 
 ## Verification
 
+Use the `code-defect` blocker when the report identifies the changed behavior, the violated requirement and concrete evidence tying the two together. Keep ambiguous archive failures and unresolved checks in verification.
+
 When supplied, use `affectedChange` to check the earlier finding and its correction first. Cover the full approved scope and revisit any checks whose inputs changed.
 
 Independently inspect the complete base-to-head diff, including the changelog. Report one standalone `Changelog: updated` or `Changelog: skip - reason` and justify any omission.

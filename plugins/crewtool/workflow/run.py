@@ -976,7 +976,7 @@ def archive_units(revision, script="test", *, repair=None, config=None, check=No
                 if category == "verification" and re.search(
                         r"Failed:\s*[1-9]\d*\s*,\s*Passed:|^# fail [1-9]\d*\s*$"
                         r"|^FAILED \(failures=[1-9]\d*[,)]", output, re.M):
-                    category = "application"
+                    category = "test-failure" if configured else "application"
                 raise stages.StageFailed(f"Archive {operation} failed ({p.returncode}) at {revision}\n{details}",
                                          persistent=bool(permissions), category=category)
             return p.stdout
@@ -1817,9 +1817,22 @@ def run_host_checks(s, recovery, paths):
             result = recovery.run(name, inputs, execute, accept_cached=acceptable)
             return dict(result, inputDigest=stages.checksum(inputs))
 
-        units = run_check()
-        supplements = [dict(run_check(check), check=archive_check_description(check))
-                       for check in selected_archive_checks(s, config)]
+        units = None
+        supplements = []
+        failures = []
+        for check in (None, *selected_archive_checks(s, config)):
+            name = check.stage if check else "archive-units"
+            try:
+                result = run_check(check)
+            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                failures.append((name, error))
+                continue
+            if check:
+                supplements.append(dict(result, check=archive_check_description(check)))
+            else:
+                units = result
+        if failures:
+            raise next((error for name, error in failures if name == recovery.retry), failures[0][1])
         return units, supplements
     supplements = []
     archive_input = [s["head"], archive_environment(), ARCHIVE_RUNNER]
@@ -2908,7 +2921,7 @@ def refresh(folder, s):
         if current != s["head"] and crewtool_profile() == project.PROFILE and "number" not in s:
             review = s.get("stages", {}).get("verification-review", {})
             if (review.get("status") == "failed" and review.get("category") in
-                    ("application", "verification", "rework-limit") and (
+                    ("code-defect", "rework-limit") and (
                         not review.get("checkpoint") or review["checkpoint"][2] == s["head"])):
                 approved(folder, s)
                 reserve_rework(s)
@@ -3053,7 +3066,8 @@ def prepare_rework(folder, s, version, *, clean_only=False):
     failures = [record for name, record in s.get("stages", {}).items()
                 if stages.stage_allowed(s["phase"], name)]
     archive_failure = next((record["error"] for record in failures
-                            if record.get("status") == "failed" and record.get("category") == "application"), None)
+                            if record.get("status") == "failed"
+                            and record.get("category") in ("application", "test-failure", "code-defect")), None)
     if archive_failure:
         s["blocked"] = archive_failure
     reserve_rework(s, clean_only=not draft)
@@ -3840,7 +3854,7 @@ def workflow(folder, a):
                         if phase == "implementation" and (draft or repair) and category in (
                                 "implementation", "application", "evidence", "scope") and rework_limit_reached(s):
                             raise rework_limit(s, s["blocked"])
-                        if configured_review and "number" not in s and category in ("application", "verification"):
+                        if configured_review and "number" not in s and category == "code-defect":
                             if rework_limit_reached(s):
                                 raise rework_limit(s, s["blocked"])
                             raise stages.StageFailed(s["blocked"], category=category, persistent=True,
