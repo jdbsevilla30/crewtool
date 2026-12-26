@@ -3,6 +3,8 @@ name: project-implement
 description: Implement, verify or prepare PR delivery of an explicitly approved Linear ticket brief through the project workflow.
 ---
 
+Use the shared [operator interaction contract](../../../skills/interaction.md) for unresolved material decisions. For a pending review present the exact brief and version and eligible tiers, recommending a valid tier first with a short reason. The human's explicit selection of an eligible tier for that exact displayed brief authorizes this entrypoint to record the decision through the existing runner, including a selection handed off from project-plan. A recommendation, highlight, stale reply or ambiguous answer does not authorize it. Reuse matching saved approval on resume.
+
 Use the published wrapper checkout even when the primary checkout is stale. For untiered approvals follow the legacy recovery section in workflow/usage.md. Only an explicit human attestation of prior Guarded approval for the exact version permits attest-guarded. Never infer it from a recommendation or test results. Resume requires fresh Guarded verification.
 
 When a published contract adds archive checks for an unpublished ticket in verification, follow the [archive check replan](../../../workflow/usage.md#replanning-after-archive-checks-are-published). Present the new review for exact-version approval before verification.

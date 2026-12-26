@@ -1,0 +1,7 @@
+# Operator interaction contract
+
+Resolve deterministic inputs from the request, saved state and available evidence first. Ask only when an invalid, ambiguous, incomplete or low-confidence input leaves a material decision unresolved. Do not guess. Offer valid alternatives supported by evidence; put the recommended valid option first and explain briefly why. Batch independent questions, allow custom input, and validate the answer before proceeding. Do not invent options or expose private evidence.
+
+Prefer the active client's native interactive question tool when available and permitted by the host and current mode. Respect its restrictions and the existing collaboration mode; never switch modes to ask. If native input is unavailable or prohibited, ask in the conversation with numbered options and allow a numbered reply or custom input. If an answer is required, stop at the existing checkpoint until it arrives. Do not ask during unattended automation; return the blocker and resumption action instead. Preserve terminal outcomes and do not restart completed work.
+
+A recommendation is not approval. Bind a human decision to the exact displayed content and destination or version, as applicable. Reuse a matching saved approval and matching evidence across retries and handoffs; material changes require a fresh decision. Use the existing host pending step and workflow or connector recovery path. Never create a parallel decision store, filing journal, approval authority, connector, export path or invented receipt.

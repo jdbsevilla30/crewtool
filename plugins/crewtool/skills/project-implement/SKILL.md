@@ -5,6 +5,8 @@ description: Resume or explicitly approve an existing Crewtool ticket checkpoint
 
 Find crewtool.py two directories above this SKILL.md in the installed Crewtool plugin. Use the absolute script path and the target checkout root.
 
+Use the [operator interaction contract](../interaction.md) for unresolved material decisions. For a pending review, present the exact brief and version and eligible tiers; recommend a valid tier first with a short reason. The human's explicit selection of an eligible tier for that exact displayed brief authorizes this entrypoint to record the decision through the existing runner, including a selection handed off from project-plan. A recommendation, highlight, stale reply or ambiguous answer does not authorize it. Reuse a matching saved decision on resume.
+
 Before starting or resuming implementation, verify that the target checkout resolves explicit Git `user.name` and `user.email` settings. If either is missing, configure the user's intended commit identity for that checkout before invoking the implementation workflow. Follow the [Git identity setup guide](../../workflow/usage.md#ticket-workflow).
 
 Use a separate worktree for each implementation. For a Crewtool ticket, make edits in the worktree assigned by the runner and reuse it when resuming. For an authorized fix based on a report without a ticket, create a dedicated worktree before editing. Follow the [implementation worktree guide](../../workflow/usage.md#implementation-worktrees).

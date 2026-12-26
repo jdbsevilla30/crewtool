@@ -5,6 +5,7 @@ import hashlib
 import json
 import io
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -37,6 +38,92 @@ def load_tests(loader, tests, pattern):
         for module in (test_project, test_roster):
             tests.addTests(loader.loadTestsFromModule(module))
     return tests
+
+
+class PackagedInteractionContractTests(unittest.TestCase):
+    """Check shipped instructions; these do not simulate a live client or connector."""
+
+    plugin = Path(__file__).resolve().parents[1]
+
+    def read(self, path):
+        return (self.plugin / path).read_text(encoding="utf-8")
+
+    def test_all_decision_entrypoints_reference_the_packaged_contract(self):
+        for path in ("skills/generate-roster/SKILL.md", "skills/project-plan/SKILL.md",
+                     "skills/project-implement/SKILL.md", "skills/project-refine/SKILL.md",
+                     "skills/report-issue/SKILL.md", ".agents/skills/project-plan/SKILL.md",
+                     ".agents/skills/project-implement/SKILL.md"):
+            with self.subTest(path=path):
+                links = re.findall(r"\]\(([^)]*interaction\.md)\)", self.read(path))
+                self.assertEqual(len(links), 1)
+                self.assertEqual((self.plugin / path).parent.joinpath(links[0]).resolve(),
+                                 (self.plugin / "skills/interaction.md").resolve())
+                self.assertTrue((self.plugin / path).parent.joinpath(links[0]).is_file())
+        guide = self.read("skills/interaction.md")
+        for requirement in ("Resolve deterministic inputs", "invalid, ambiguous, incomplete or low-confidence",
+                            "recommended valid option first and explain briefly why", "Batch independent questions", "custom input",
+                            "native interactive question tool", "host and current mode", "never switch modes",
+                            "numbered options", "unattended automation", "terminal outcomes"):
+            self.assertIn(requirement, guide)
+
+    def test_roster_and_planning_instructions_keep_existing_boundaries(self):
+        roster = self.read("skills/generate-roster/SKILL.md")
+        for text in ("configured default", "before dispatch", "valid alternatives", "existing resolution boundary",
+                     "Do not infer a project from a title"):
+            self.assertIn(text, roster)
+        for path in ("skills/project-plan/SKILL.md", ".agents/skills/project-plan/SKILL.md"):
+            with self.subTest(path=path):
+                plan = self.read(path)
+                for text in ("clarify only material planning gaps, batching independent questions",
+                             "exact", "eligible tier", "Guarded", "explicit selection", "project-implement",
+                             "authorizes", "stale reply", "ambiguous answer", "saved decision"):
+                    self.assertIn(text, plan)
+        for path in ("skills/project-implement/SKILL.md", ".agents/skills/project-implement/SKILL.md"):
+            instructions = self.read(path)
+            for text in ("explicit selection", "eligible tier", "exact displayed brief", "existing runner",
+                         "stale reply", "ambiguous answer", "project-plan"):
+                self.assertIn(text, instructions)
+
+    def test_roster_boundary_clarifies_unresolved_inputs_before_mutation(self):
+        import roster
+        from test_roster import Linear, PID
+
+        api = Linear()
+        guide = self.read("skills/interaction.md")
+        instructions = self.read("skills/generate-roster/SKILL.md")
+        self.assertIn("clarify only the unresolved material input", instructions)
+        self.assertIn("valid alternatives", instructions)
+        self.assertIn("native interactive question tool", guide)
+        with patch.object(roster.run, "linear", side_effect=api):
+            self.assertEqual(roster.resolve(PID)["id"], PID)
+            for projects in ([], api.projects * 2):
+                api.projects = projects
+                with self.assertRaisesRegex(ValueError, "Missing or ambiguous Linear project") as error:
+                    roster.generate(None, PID, None)
+                self.assertNotIn("private transport detail", str(error.exception))
+                self.assertEqual(api.writes, [])
+            api.fail.add(roster.PROJECTS)
+            with self.assertRaises(ValueError) as error:
+                roster.generate(None, PID, None)
+            self.assertNotIn("private transport detail", str(error.exception))
+            self.assertEqual(api.writes, [])
+
+    def test_reporting_instructions_bind_and_resume_without_inventing_receipts(self):
+        report = self.read("skills/report-issue/SKILL.md")
+        for text in ("reuse matching investigation evidence", "batching independent questions",
+                     "complete displayed draft and destination", "existing host pending step",
+                     "connector/reconciliation flow", "changed draft or destination needs fresh approval",
+                     "Never create a parallel filing journal or fabricate a receipt", "reconcile by searching Linear",
+                     "without creating another"):
+            self.assertIn(text, report)
+        ordered = ("reuse matching investigation evidence", "clarify only material unresolved",
+                   "Bind explicit approval to the complete displayed draft and destination",
+                   "resume the existing host pending step", "After approval, use Linear save_issue",
+                   "On uncertain submission, reconcile by searching Linear",
+                   "For a confirmed creation, save the approved specification",
+                   "If export fails, resume from the confirmed ticket without creating another")
+        positions = [report.index(text) for text in ordered]
+        self.assertEqual(positions, sorted(positions))
 
 
 class RepositoryRootTests(unittest.TestCase):
@@ -1962,6 +2049,17 @@ class Workflow(unittest.TestCase):
         self.assertRaises(RuntimeError, self.invoke, "approve", version, tier="guarded")
         self.invoke("resume")
         self.assertEqual(self.state()["decision"], state["decision"])
+
+    def test_matching_decision_survives_resume_and_stale_version_is_rejected(self):
+        self.invoke()
+        version = self.state()["version"]
+        self.assertRaises(RuntimeError, self.invoke, "approve", "0" * 64, tier="guarded")
+        self.assertIsNone(self.state()["approval"])
+        self.invoke("approve", version, tier="guarded")
+        decision = self.state()["decision"]
+        self.invoke("resume")
+        self.assertEqual(self.state()["approval"], version)
+        self.assertEqual(self.state()["decision"], decision)
 
     def test_cli_accepts_one_versioned_tier_decision(self):
         with patch.object(w.sys, "argv", ["run.py", "approve", "EX-1", "version", "guided"]), \
