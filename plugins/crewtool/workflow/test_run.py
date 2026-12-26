@@ -59,6 +59,9 @@ class ConfiguredRuntimeTests(unittest.TestCase):
     def test_configured_runner_uses_guarded_routes_and_archived_evidence(self):
         self.run_configured_ticket()
 
+    def test_delivery_summary_override_does_not_start_another_worker(self):
+        self.run_configured_ticket(summary_route=True)
+
     def test_localized_finding_precedes_the_only_full_suite(self):
         self.run_configured_ticket(scenario="localized")
 
@@ -78,7 +81,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
         self.run_configured_ticket(interrupted_push=True)
 
     def run_configured_ticket(self, *, replan=False, scenario="normal", baseline=False, additional=False,
-                              interrupted_push=False):
+                              interrupted_push=False, summary_route=False):
         implementation_blocked = replan
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -127,7 +130,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
         w.git("clone", "--bare", ".", str(remote))
         w.git("remote", "add", "origin", str(remote))
         route = root / "routes.json"
-        route.write_text("{}")
+        route.write_text(json.dumps({"tasks": {"delivery-summary": {}}} if summary_route else {}))
         key = "EX-7"
         states = [dict(name=name, type=kind, id=kind)
                   for name, kind in zip(config["linearStates"], ("unstarted", "started", "completed"))]
@@ -190,6 +193,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 if baseline:
                     self.assertIn("verified probe", job["archiveUnits"]["lines"])
                 else:
+                    self.assertIn("risk, rollback, and evidence limitations", prompt)
                     self.assertNotIn("archiveUnits", job)
                     self.assertEqual(job["pendingArchive"]["command"], "python -B probe.py")
                 result.update(report="Changelog: skip - no project changelog",
@@ -365,6 +369,10 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 target = base
             state = scheduler.read(folder)
             self.assertEqual(phases, expected_phases)
+            if summary_route:
+                self.assertEqual([entry["phase"] for entry in state["sessions"]], phases)
+                self.assertNotIn("deliveryWarning", state)
+                self.assertEqual(w.evidence(folder, state, "delivery"), w.delivery_report(folder, state)["report"])
             self.assertEqual(state["phase"], "publish")
             self.assertEqual(state["status"], "Building")
             self.assertEqual(state["verified"], state["local"]["checks"][0]["archiveHead"])
@@ -1525,6 +1533,10 @@ class Transcript(unittest.TestCase):
 
     def test_preflight_and_phase_sandbox(self):
         tree = Path.cwd()
+        with patch.object(w, "preflight") as probe:
+            self.assertRaisesRegex(RuntimeError, "worker phase", w.session,
+                                   self.root, dict(phase="delivery"), {}, "")
+            probe.assert_not_called()
         with patch.object(w, "codex", return_value="native"):
             for phase in ("implementation", "planning", "verification", "delivery"):
                 args = w.child_args(tree, phase)
@@ -1819,13 +1831,16 @@ class Workflow(unittest.TestCase):
                 return real(args, **kw)
             self.assertIn("--ephemeral", args)
             self.assertNotIn("LINEAR_API_KEY", kw["env"])
-            job = json.loads(kw["stdin"].read().decode().splitlines()[-1])
+            prompt = kw["stdin"].read().decode()
+            job = json.loads(prompt.splitlines()[-1])
             if job["phase"] != "planning":
                 self.assertNotIn("comments", job["ticket"])
                 self.assertEqual(job["ticket"]["state"]["name"], "In Progress")
             self.modes.append(job["autoMerge"])
             phase = job["phase"]
             if phase == "verification":
+                self.assertIn("publication assessment", prompt)
+                self.assertIn("risks, rollback, results and limitations", prompt)
                 self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
                 if self.ui:
                     self.assertNotIn("archiveUnits", job)
@@ -1933,6 +1948,25 @@ class Workflow(unittest.TestCase):
     def approve_through_dispatch(self):
         self.dispatch("approve", self.state()["version"], False, "guarded")
 
+    def assert_publication(self, *, verification_attempts=1):
+        # Count fake executable starts independently of the durable session and stage records.
+        expected = ["planning", "implementation"] + ["verification"] * verification_attempts
+        state = self.state()
+        self.assertEqual(self.events, expected)
+        self.assertEqual([record["phase"] for record in state["sessions"]], expected)
+        self.assertEqual([record["ids"] for record in state["sessions"]],
+                         [[str(n)] for n in range(1, len(expected) + 1)])
+        delivery = state["stages"]["delivery-review"]
+        self.assertEqual(delivery["status"], "completed")
+        self.assertEqual(delivery["attempts"], 1)
+        report = w.evidence(self.folder, state, "delivery")
+        self.assertEqual(delivery["result"]["report"], report)
+        for value in (state["verified"], state["base"], "guarded", "edit.txt", "AC1", "Hosted results are pending"):
+            self.assertIn(value, report)
+        self.assertIn("## Summary\n\n" + report, self.body)
+        self.assertIn("## Verification\n\n" + w.evidence(self.folder, state, "verification"), self.body)
+        self.assertEqual(state["prStatus"], "OPEN")
+
     def test_gate(self):
         with patch.object(w, "ticket", side_effect=OSError):
             self.assertRaises(OSError, self.invoke)
@@ -1960,7 +1994,7 @@ class Workflow(unittest.TestCase):
         state = self.state()
         self.assertEqual(state["decision"]["tier"], "guided")
         self.assertEqual(state["approval"], version)
-        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
+        self.assertEqual(self.events, ["planning", "implementation", "verification"])
         self.assertRaises(RuntimeError, self.invoke, "approve", version, tier="guarded")
         self.invoke("resume")
         self.assertEqual(self.state()["decision"], state["decision"])
@@ -2099,7 +2133,7 @@ class Workflow(unittest.TestCase):
         self.invoke("rework", state["approval"])
         self.assertEqual(self.state()["phase"], "publish")
         self.assertEqual(self.state()["approval"], state["approval"])
-        self.assertEqual(self.events, ["planning", "implementation", "implementation", "verification", "delivery"])
+        self.assertEqual(self.events, ["planning", "implementation", "implementation", "verification"])
 
     def test_repeated_application_failure_needs_a_new_correction_after_clean_rework(self):
         self.target = Path("src/Reporting/fixture.cs")
@@ -2276,13 +2310,7 @@ class Workflow(unittest.TestCase):
         self.assertRaises(RuntimeError, self.approve)
         self.issue["assignee"] = dict(id="a")
         self.approve()
-        self.assertEqual(
-            self.events, ["planning", "implementation", "verification", "delivery"]
-        )
-        self.assertEqual(
-            [x["ids"] for x in self.state()["sessions"]],
-            [[str(n)] for n in range(1, 5)],
-        )
+        self.assert_publication()
         self.assertEqual(len(self.commands), 2)
         self.assertEqual(self.state()["prStatus"], "OPEN")
         self.merged = True
@@ -2378,7 +2406,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("mergeMethod:MERGE", args[3])
         self.assertEqual(args[-1], "oid=" + self.state()["head"])
         self.assertTrue(self.state()["armed"])
-        self.assertEqual(self.modes, [True] * 4)
+        self.assertEqual(self.modes, [True] * 3)
         self.invoke("resume")
         self.assertEqual(len(self.commands), 3)
         self.ci = "FAILURE"
@@ -2396,7 +2424,7 @@ class Workflow(unittest.TestCase):
         self.invoke()
         self.assertRaises(RuntimeError, self.invoke, "resume", auto=True)
         self.approve()
-        self.assertEqual(self.modes, [False] * 4)
+        self.assertEqual(self.modes, [False] * 3)
         self.assertEqual(len(self.commands), 2)
 
     def test_denied_and_changed_head(self):
@@ -2429,7 +2457,7 @@ class Workflow(unittest.TestCase):
         self.failed_phase = ""
         self.edit = "revised"
         self.invoke("rework", current["version"])
-        self.assertEqual(self.events[-3:], ["implementation", "verification", "delivery"])
+        self.assertEqual(self.events[-2:], ["implementation", "verification"])
         self.assertEqual(self.state()["verified"], self.state()["head"])
 
     def test_approve_rework_starts_with_implementation_and_verifies_the_new_head(self):
@@ -2463,7 +2491,7 @@ class Workflow(unittest.TestCase):
         offset = len(self.events)
         self.invoke("approve", version, rework=True)
         current = self.state()
-        self.assertEqual(self.events[offset:], ["implementation", "verification", "delivery"])
+        self.assertEqual(self.events[offset:], ["implementation", "verification"])
         self.assertEqual(self.archive_calls, 1)
         self.assertEqual(current["approval"], version)
         self.assertEqual(current["reworkHistory"][-1]["cleanApproval"], version)
@@ -2471,7 +2499,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(current["verified"], current["head"])
 
         self.invoke("approve", version, rework=True)
-        self.assertEqual(self.events[offset:], ["implementation", "verification", "delivery"])
+        self.assertEqual(self.events[offset:], ["implementation", "verification"])
         self.assertEqual(self.state()["reworkHistory"], current["reworkHistory"])
 
     def test_rework_review_and_reverification(self):
@@ -2496,7 +2524,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(new["reworkHistory"][0]["head"], old["head"])
         self.assertEqual(new["approvedDecision"], old["approvedDecision"])
         self.assertEqual(edit.read_text(), "correction")
-        self.assertEqual(self.events[-3:], ["implementation", "verification", "delivery"])
+        self.assertEqual(self.events[-2:], ["implementation", "verification"])
         self.assertRaisesRegex(RuntimeError, "unpublished", self.invoke, "rework", old["version"])
 
     def test_rework_rejects_changed_draft_and_scope(self):
@@ -2589,7 +2617,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(final["verified"], final["head"])
         self.assertEqual(w.git("-C", final["worktree"], "show", "HEAD:edit.txt"), self.edit)
         self.assertEqual(self.events, ["planning", "implementation", "planning", "implementation",
-                                       "verification", "delivery"])
+                                       "verification"])
 
     def test_unchanged_revision_restores_rejected_draft_seal(self):
         self.invoke()
@@ -2629,7 +2657,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.state()["phase"], "publish")
         self.invoke()
         self.assertEqual(self.events, ["planning", "implementation", "implementation",
-                                       "verification", "delivery"])
+                                       "verification"])
 
     def test_recover_old_plan_only_with_matching_human_approval(self):
         self.invoke()
@@ -2644,8 +2672,7 @@ class Workflow(unittest.TestCase):
         w.save(self.folder, s)
         self.failed_phase = ""
         self.invoke("resume", retry_stage="verification-review")
-        self.assertEqual(self.events, ["planning", "implementation", "verification",
-                                       "verification", "delivery"])
+        self.assert_publication(verification_attempts=2)
 
     def test_resume_after_commit_before_checkpoint(self):
         self.invoke()
@@ -2658,7 +2685,7 @@ class Workflow(unittest.TestCase):
         with patch.object(w, "ticket_commit", interrupt):
             self.assertRaisesRegex(RuntimeError, "interrupted after commit", self.approve)
         self.invoke("resume")
-        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
+        self.assertEqual(self.events, ["planning", "implementation", "verification"])
         self.assertEqual(self.state()["phase"], "publish")
         self.assertEqual(self.state()["stages"]["commit"]["status"], "completed")
 
@@ -2695,7 +2722,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("pendingDraft", saved)
         self.assertEqual(saved["stages"]["implementation-review"]["status"], "completed")
         self.invoke("resume")
-        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
+        self.assertEqual(self.events, ["planning", "implementation", "verification"])
         self.assertEqual(self.state()["phase"], "publish")
 
     def test_ticket_commit_requires_configured_git_identity(self):
@@ -2764,6 +2791,53 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("verified", self.state())
         self.assertEqual(self.state()["phase"], "verification")
 
+    def test_delivery_retry_requires_intact_reports_without_restarting_workers(self):
+        self.invoke()
+        with patch.object(w, "delivery_report", side_effect=TimeoutError("render interrupted")):
+            self.assertRaisesRegex(TimeoutError, "render interrupted", self.approve)
+        state = self.state()
+        self.assertEqual(state["phase"], "delivery")
+        self.assertFalse(self.commands)
+        for name in ("implementation", "verification"):
+            path = self.folder / (name + ".md")
+            original = path.read_bytes()
+            path.write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "Checkpoint altered"):
+                w.delivery_report(self.folder, state)
+            path.write_bytes(original)
+        self.assertRaisesRegex(RuntimeError, "--retry-stage delivery-review", self.invoke, "resume")
+        self.invoke("resume", retry_stage="delivery-review")
+        self.assertEqual(self.events, ["planning", "implementation", "verification"])
+        self.assertEqual(self.state()["stages"]["delivery-review"]["attempts"], 2)
+        self.assertEqual(self.state()["prStatus"], "OPEN")
+
+    def test_old_pending_delivery_rechecks_publication_judgment(self):
+        self.invoke()
+        save = w.save
+
+        def stop_after_verification(folder, state):
+            save(folder, state)
+            if state["phase"] == "delivery":
+                raise KeyboardInterrupt
+
+        with patch.object(w, "save", side_effect=stop_after_verification):
+            with self.assertRaises(KeyboardInterrupt):
+                self.approve()
+        old = self.state()
+        del old["local"]["publicationAssessment"]
+        old["localDigest"] = w.digest(w.policy.canonical(old["local"]))
+        old["stages"]["verification-review"]["input"] = "old runner"
+        updating = dict(old, number=1, revalidatingPR=True, prEvidence="existing body digest")
+        with patch.object(w, "save"):
+            w.restore_verification(self.folder, updating)
+        self.assertEqual(updating["phase"], "verification")
+        self.assertEqual(updating["prEvidence"], "existing body digest")
+        w.save(self.folder, old)
+        self.invoke("resume")
+        self.assertEqual(self.events, ["planning", "implementation", "verification", "verification"])
+        self.assertEqual(self.state()["approval"], old["approval"])
+        self.assertEqual(self.state()["prStatus"], "OPEN")
+
     def test_publication_reconciles_lost_push_and_pr_responses_without_repeating_stages(self):
         self.invoke()
         self.lose_push_reply = True
@@ -2774,7 +2848,7 @@ class Workflow(unittest.TestCase):
             self.invoke("resume")
             self.assertEqual(scan.call_count, 2)  # Verification and publication each ran once.
         self.assertEqual(self.archive_calls, 0)
-        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
+        self.assert_publication()
         self.assertEqual(sum(args[:2] == ("git", "push") for args in self.commands), 1)
         self.assertEqual(sum(args[:3] == ("gh", "pr", "create") for args in self.commands), 1)
         state = self.state()
@@ -2790,7 +2864,7 @@ class Workflow(unittest.TestCase):
         self.assertRaisesRegex(RuntimeError, "--retry-stage pr-create", self.invoke, "resume")
         self.invoke("resume", retry_stage="pr-create")
         self.assertEqual(self.archive_calls, 0)
-        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
+        self.assert_publication()
         self.assertEqual(sum(args[:2] == ("git", "push") for args in self.commands), 1)
         self.assertEqual(sum(args[:3] == ("gh", "pr", "create") for args in self.commands), 2)
 
@@ -2825,7 +2899,7 @@ class Workflow(unittest.TestCase):
             self.invoke("resume", retry_stage="auto-merge")
         self.assertEqual(sum(args[:2] == ("api", "graphql") for args in self.commands), 2)
         self.assertIn("Fix the underlying condition", self.state()["mergeBlocker"])
-        self.assertEqual(self.events, ["planning", "implementation", "verification", "delivery"])
+        self.assertEqual(self.events, ["planning", "implementation", "verification"])
 
     def test_transition_recovery(self):
         self.invoke()
@@ -3023,12 +3097,11 @@ if __name__ == "__main__":
         other = self.folder.parent / "EX-2"
         other.mkdir()
         w.save(other, dict(phase="publish", paths=["edit.txt"], head=w.head()))
-        self.failed_phase = "delivery"
-        self.assertRaises(RuntimeError, self.approve)
+        with patch.object(w, "delivery_report", side_effect=RuntimeError("render interrupted")):
+            self.assertRaisesRegex(RuntimeError, "render interrupted", self.approve)
         self.assertEqual(self.state()["conflicts"], ["EX-2"])
         w.git("-C", ".", "push", str(self.remote), "main")
         w.save(other, dict(phase="done"))
-        self.failed_phase = ""
         self.assertRaisesRegex(RuntimeError, "resolve conflicts", self.invoke, "resume")
         self.assertNotIn("verified", self.state())
         self.assertFalse(self.commands)
@@ -3066,11 +3139,10 @@ if __name__ == "__main__":
 
     def test_revalidate(self):
         self.invoke()
-        self.failed_phase = "delivery"
-        self.assertRaises(RuntimeError, self.approve)
+        with patch.object(w, "delivery_report", side_effect=RuntimeError("render interrupted")):
+            self.assertRaisesRegex(RuntimeError, "render interrupted", self.approve)
         tree = self.state()["worktree"]
         w.git("-C", tree, "commit", "--allow-empty", "-m", "test(workflow): resolve (EX-1)")
-        self.failed_phase = ""
         self.invoke("resume")
         self.assertEqual(self.events.count("verification"), 2)
         self.assertEqual(self.state()["verified"], w.git("-C", tree, "rev-parse", "HEAD"))

@@ -106,7 +106,7 @@ python workflow/run.py reject EX-1
 python workflow/run.py resume EX-1
 ```
 
-Approval launches implementation, verification and delivery in separate sessions. The wrapper keeps Ready for AI through review. After approval it rechecks the brief, assignment, status and blocking issues, then confirms In Progress before starting implementation. It records Done only after confirming a matching GitHub merge. Configure these exact Linear state names. A pending transition is saved before each update so resume can reconcile a lost response. It refuses external status changes except for verified completion described above. Run resume after CI updates or merge. There is no background watcher. Manual review is the default.
+Approval launches implementation and verification in separate sessions. The runner renders delivery from the verified evidence. The wrapper keeps Ready for AI through review. After approval it rechecks the brief, assignment, status and blocking issues, then confirms In Progress before starting implementation. It records Done only after confirming a matching GitHub merge. Configure these exact Linear state names. A pending transition is saved before each update so resume can reconcile a lost response. It refuses external status changes except for verified completion described above. Run resume after CI updates or merge. There is no background watcher. Manual review is the default.
 
 The version covers the ticket, merge mode, revision number, brief text and acceptance IDs. Verification must supply an actual result and a successful recorded command for each ID. Review the report against the transcript for test relevance and completeness. Read-only verification stops if required tests cannot run under sandbox restrictions.
 
@@ -271,7 +271,45 @@ Inspect `state.json` for `auto`, `url`, `prStatus`, `ci`, `armed`, any `mergeBlo
 
 ## Delivery evidence
 
-Follow [the contribution rules](../CONTRIBUTING.md). The implementation report supplies one Commit line. Verification records one Changelog line and validates the entire range. Delivery rechecks both and publishes the reviewed summary, ticket, approved brief, command results, scan and changelog decision. Keep the generated body intact. Put discussion in comments. A changed body or invalid title blocks resume. The wrapper cannot revoke an armed request automatically.
+The implementation report supplies one Commit line. Verification reviews the full range and records one Changelog line. Include the change summary, risks, rollback, results and limitations in that review. The runner rechecks both reports, the approved scope, current revision and local evidence. It renders the base, verified commit, tier, changed paths and acceptance IDs in the PR summary. The body also includes the ticket link, approved brief, verification report, scan and changelog decision. Keep the generated body intact. Put discussion in comments. A changed body or invalid title blocks resume. The wrapper cannot revoke an armed request automatically.
+
+### Who runs each step
+
+| Step | Model judgment | Runner responsibilities |
+| --- | --- | --- |
+| Intake and planning | `planning-review` interprets requirements and revisions, proposes scope, criteria, checks and tier. | Check Linear eligibility and dependencies, lock the ticket, fetch the target, create or validate the isolated worktree, version the brief and enforce the human's exact approval and tier. |
+| Implementation and correction | `implementation-review` makes approved changes. `draft-repair` corrects a rejected draft. `draft-review` evaluates saved edits read-only. | Confirm the Linear transition, restrict write access, seal draft bytes, enforce path and subject rules, stage and commit the reviewed tree. |
+| Verification | `verification-review` independently assesses the diff, maps evidence to criteria, diagnoses failures and writes the publication assessment. | Run applicable host tests, validate recorded commands and outcomes, check commits and changelog, scan for secrets and bind evidence to the approval, base and head. Configured projects run the final archive after review. |
+| Delivery and publication | No model start. Existing `tasks.delivery-summary` settings remain parseable and no longer request a paragraph. | Record the deterministic `delivery-review` checkpoint, validate the reports again, scan before publication, push, create or update the PR and reconcile lost replies. |
+| Observation and closure | No model start. | Check PR identity, body, hosted evidence and merge ancestry, then reconcile the Linear completion and record the merge. Configured projects require manual merge. |
+
+The stage name `delivery-review` remains valid for recovery. An older npm checkpoint still awaiting a delivery worker returns to verification on resume so the reviewer can cover publication. Completed PR bodies retain their recorded evidence. Reuse requires matching inputs and intact digests. A changed revision requires fresh verification.
+
+### Model starts through publication
+
+The following disposable `Workflow` cases use the npm path, Guarded approval, manual merge and an unchanged target. Each entry counts starts of the fake model executable from planning through an open PR. The fixture records the requested phase at the process boundary and compares it with saved session IDs. A replayed stage, a sandbox probe and a host check each add zero starts. No live model or service was used.
+
+| Scenario and test method | Before CREW-9 | After | What repeats |
+| --- | ---: | ---: | --- |
+| Normal publication, `test_manual` | 4 | 3 | Nothing. The assignment gate runs before implementation. |
+| Verification retry, `test_recover_old_plan_only_with_matching_human_approval` | 5 | 4 | One failed verification, then a second verification after restoring the exact approval. |
+| Lost push and PR replies, `test_publication_reconciles_lost_push_and_pr_responses_without_repeating_stages` | 4 | 3 | Remote observations reconcile one push and one creation. |
+| PR creation retry, `test_retry_pr_creation_skips_the_completed_push_and_verification` | 4 | 3 | Two creation attempts share one push and one verification. |
+
+The three ordinary starts are planning, implementation and verification. The baseline also started delivery. Corrections, revisions and provider fallback can add starts. For the configured profile, the normal fixture reaches the publication boundary with **3 → 3** starts by default and **4 → 3** with an explicit summary route. It counts calls to the mocked `execute_session` launch boundary and stubs publication. These counts measure dispatches, without measuring provider requests, tokens or latency.
+
+To reproduce, use separate source snapshots of `60ee0742962ce49dd8452df0b79f4ba79fb8d66e` and the candidate. From `plugins/crewtool/workflow` in each, run the following with Python and Git available. The phase lists in the four tests expose the counts through their assertions.
+
+```text
+python -B -m unittest test_run.Workflow.test_manual test_run.Workflow.test_recover_old_plan_only_with_matching_human_approval test_run.Workflow.test_publication_reconciles_lost_push_and_pr_responses_without_repeating_stages test_run.Workflow.test_retry_pr_creation_skips_the_completed_push_and_verification
+python -B -m unittest test_run.ConfiguredRuntimeTests.test_configured_runner_uses_guarded_routes_and_archived_evidence
+```
+
+On the candidate also run `python -B -m unittest test_run.ConfiguredRuntimeTests.test_delivery_summary_override_does_not_start_another_worker`. To reproduce that variant on the baseline, in a disposable test copy set the fixture's `routes.json` to `{"tasks":{"delivery-summary":{}}}`, append `delivery` to the normal expected phases and rerun the configured test. Leave the benchmark's `baseline` flag off. It selects an older archive contract. The local Windows observations used a fixed fixture remote and mocked archive results because the restricted process could not launch Git's transport shell or write protected archive storage. The published tests retain their ordinary disposable Git and archive behavior.
+
+### Safeguard coverage
+
+From `plugins/crewtool`, the published `test_run.py` suite exercises stale approval rejection, isolated worktrees, worker permissions, revision-bound evidence, session logs, delivery digests, publication recovery and verified merge closure. See `ConfiguredRuntimeTests`, `Transcript`, `GuardedVerification`, `Workflow` and `MergeEvidence`. The mandatory `stages` suite checks interrupted attempts, retry limits, stale inputs and altered cached results. The mandatory `launcher` suite runs from the archive root and checks enrollment, target binding and checkout isolation. The hosted **Crewtool tests** job runs all three suites on the PR head. Local fixtures cannot attest hosted results or a live merge.
 
 ## CI configuration
 
