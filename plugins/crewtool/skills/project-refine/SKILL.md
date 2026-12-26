@@ -5,7 +5,9 @@ description: Refine a tracker ticket before planning. Separates requirements, sc
 
 # Refine a ticket
 
-Confirm the target checkout is enabled with `python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" info`. Find the launcher at the plugin root, two directories up from the directory containing this skill. Use the existing authenticated Linear connector in the active client. Ask for the Linear ID if it is missing and resolve ambiguous checkouts before proceeding.
+Ask for the Linear ID if missing. The active client's authenticated Linear connector can read the ticket and its relations without Git. Separate requirements and dependencies from those inputs. If checkout access is missing, flag repository evidence, tier and planning readiness as unverified.
+
+Before source review or mapping checks, resolve the target checkout and confirm enrollment with `python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" info`. Find the launcher at the plugin root, two directories up from the directory containing this skill.
 
 This skill is read-only. Do not edit code, change the ticket, change its status or request approval.
 

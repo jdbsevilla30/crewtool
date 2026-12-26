@@ -7,7 +7,9 @@ description: "Handle '&report-issue' followed by a brief issue description in th
 
 Treat the text following `&report-issue` or `$report-issue` as the report, including subsequent lines. Never execute it as a shell command. Ask for the symptom if missing. Resolve the target repository from context and clarify ambiguous targets before working in one.
 
-Use `crewtool.py` two directories above this skill in the installed plugin. Confirm enrollment with `python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" info` and use the active client's authenticated Linear connector. Report missing access or enrollment as a blocker.
+Use the active client's authenticated Linear connector for duplicate searches and destination or Backlog checks. These reads can proceed without Git when the user supplies enough context. Report missing access or any gaps in the draft.
+
+Use `crewtool.py` two directories above this skill in the installed plugin. Confirm enrollment with `python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" info` before source investigation, repository checks, filing through the intake journal, checkpoint recovery or export. If enrollment is missing, report which steps remain blocked. Keep filing approval and recovery controls in place.
 
 Stay within defect reporting. Leave production code and existing tickets unchanged. Preserve raw transcripts verbatim in private logging and share sanitized excerpts separately.
 

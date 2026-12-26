@@ -5,6 +5,8 @@ description: Prepare a Crewtool plan for an explicitly named Linear ticket in an
 
 Use `crewtool.py` two directories above this skill in the installed plugin.
 
+An authenticated Linear connector can check ticket access, status and declared relations without Git. Keep those observations separate from workflow evidence. Planning, preflight and checkpoint recovery require the enabled target checkout and its pinned launcher. Planning and preflight also need the published target.
+
     python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" workflow /project-plan KEY
 
 To diagnose setup for a named ticket, use `workflow preflight KEY` with the same launcher and checkout. If the ready status is missing, prompt the operator to add an unstarted workflow status in Linear or select an existing one through the configured profile's `linearStates` setting. If enrollment is missing, explain that it is a local opt-in for the target checkout and show the launcher’s `info` and `enable --profile` commands.

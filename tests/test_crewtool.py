@@ -19,6 +19,28 @@ sys.path.insert(0, str(PLUGIN))
 from workflow import run
 
 
+class RosterDispatchTests(unittest.TestCase):
+    def test_only_explicit_roster_can_skip_checkout(self):
+        project = "760329b7-c2dc-4871-aea6-8bc665fb03f9"
+        args = ["generate-roster", "--project", project]
+        with patch.object(crewtool, "checkout") as checkout, patch("workflow.roster.generate") as generate, \
+                patch("sys.stderr"), patch("builtins.print"):
+            for command in (["info"], ["enable", "--profile", "configured"], ["disable"],
+                            ["transition-package", "old", "new"], ["workflow", "status", "EX-1"],
+                            ["generate-roster"], ["generate-roster", "--ready-state", "Todo"],
+                            [*args, "--project", "OTHER"], [*args, "--next", "--diff"],
+                            [*args, "--ready-state", "Todo", "--ready-state", "Later"]):
+                with self.subTest(command=command), self.assertRaises(SystemExit) as error:
+                    crewtool.main(command)
+                self.assertEqual(error.exception.code, 2)
+            generate.assert_not_called()
+            for mode in (None, "dry-run", "next", "diff"):
+                flags = ["--" + mode] if mode else []
+                self.assertEqual(crewtool.main([*args, "--ready-state", "Todo", *flags]), 0)
+                generate.assert_called_with(None, project, mode, ready="Todo")
+            checkout.assert_not_called()
+
+
 class CrewtoolTests(unittest.TestCase):
     def test_schema_is_pinned_and_enrollment_is_isolated(self):
         self.enable()
@@ -73,7 +95,7 @@ class CrewtoolTests(unittest.TestCase):
             generate.assert_called_once_with("trunk", None, None)
             for mode in ("dry-run", "next", "diff"):
                 self.command("generate-roster", "--project", "ABC", "--" + mode)
-                generate.assert_called_with("trunk", "ABC", mode)
+                generate.assert_called_with(None, "ABC", mode, ready=None)
             for flags in (("--next", "--diff"), ("--project", "A", "--project", "B"), ("--dry",)):
                 with self.assertRaises(SystemExit), patch("sys.stderr"):
                     self.command("generate-roster", *flags)
