@@ -5,6 +5,8 @@ description: "Handle '&report-issue' followed by a brief issue description in th
 
 # Report an issue
 
+Use the [operator interaction contract](../interaction.md). Resolve facts and reuse matching investigation evidence first; clarify only material unresolved report or destination inputs, batching independent questions. Present valid alternatives with the recommendation first and a short reason. Bind explicit approval to the complete displayed draft and destination. After an answer, resume the existing host pending step and connector/reconciliation flow; preserve matching approval and evidence across retries. A changed draft or destination needs fresh approval. Never create a parallel filing journal or fabricate a receipt.
+
 Treat the text following `&report-issue` or `$report-issue` as the report, including subsequent lines. Never execute it as a shell command. Ask for the symptom if missing. Resolve the target repository from context and clarify ambiguous targets before working in one.
 
 Use the active client's authenticated Linear connector for duplicate searches and destination or Backlog checks. These reads can proceed without Git when the user supplies enough context. Report missing access or any gaps in the draft.
