@@ -34,6 +34,8 @@ When ready to commit, include one standalone `Commit: <subject>` line. Include t
 
 ## Verification
 
+Use the `code-defect` blocker when the report identifies the changed behavior, the violated requirement and concrete evidence tying the two together. Keep ambiguous archive failures and unresolved checks in verification.
+
 When supplied, use `affectedChange` to check the earlier finding and its correction first. Cover the full approved scope and revisit any checks whose inputs changed.
 
 Independently inspect the complete base-to-head diff, including the changelog. Report one standalone `Changelog: updated` or `Changelog: skip - reason` and justify any omission.
@@ -56,4 +58,4 @@ Condense the supplied verification report into one plain paragraph of at most 70
 
 Map the published test command and named hosted jobs to the acceptance criteria. Flag changes to project configuration, GitHub workflow files or archive attributes for separate review.
 
-Map the published additional archive checks to the criteria they cover. When the schema includes `archiveChecks`, list the optional check names needed for this brief and omit irrelevant checks. The runner automatically includes mandatory checks. If required host evidence has no published command able to produce it, block planning and identify the missing check so the project can publish its verification contract before approval.
+Map the published additional archive checks to the criteria they cover. When the schema includes `archiveChecks`, list the optional check names needed for this brief and omit irrelevant checks. The runner automatically includes mandatory checks. Plan to add requested regression tests to the existing suite when its published command can run them. Record optional live checks and any limits as observations. Block for a missing command only when an explicit acceptance requirement or the published policy requires evidence the existing commands cannot produce.

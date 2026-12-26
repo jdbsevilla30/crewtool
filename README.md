@@ -14,7 +14,9 @@ From each checkout where you want the Claude Code skills, install with local sco
 
     claude plugin install crewtool@crewtool-private --scope local
 
-Verify that Git ignores `.claude/settings.local.json`. Codex installs into your user configuration. Both clients use the wrapper's local opt-in to decide where it can run. Restart open client sessions after installation.
+Verify that Git ignores `.claude/settings.local.json`. Codex installs into your user configuration. Both clients use the wrapper's local opt-in for checkout operations. Restart open client sessions after installation.
+
+The Codex marketplace installs the compatible release in `releases/crewtool`. The Claude marketplace and development launcher remain under `plugins/crewtool`.
 
 ## Choose a repository
 
@@ -25,7 +27,7 @@ These commands work from any directory. Use the installed plugin's `crewtool.py`
     python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project workflow preflight
     python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project workflow status TEAM-123
 
-Use `disable` to revoke opt-in. The allowlist lives in `~/.crewtool/repositories`, keyed to the local Git common directory. Enabling a worktree opts in its sibling worktrees too. Each entry pins the plugin files and the GitHub origin. Changing the plugin or remote requires explicit enrollment again. The runner reuses ticket state under the target Git common directory.
+Use `disable` to revoke opt-in. The allowlist lives in `~/.crewtool/repositories`, keyed to the local Git common directory. Enabling a worktree opts in its sibling worktrees too. Each entry pins the plugin files and the GitHub origin. For a Crewtool package update, use `info` to inspect the package digests and follow the [local package transition](releases/crewtool/workflow/usage.md#local-package-transition) when offered. The runner reuses ticket state under the target Git common directory.
 
 ## Profiles
 
@@ -35,13 +37,17 @@ Use `disable` to revoke opt-in. The allowlist lives in `~/.crewtool/repositories
 
 ## Generate an execution roster
 
-Use `$generate-roster` in Codex or `/crewtool:generate-roster` in Claude Code. In an enabled checkout, preview the dependency waves with
+Use `$generate-roster` in Codex or `/crewtool:generate-roster` in Claude Code. With Python 3.10+ and `LINEAR_API_KEY` in the host environment, preview dependency waves from any directory. An explicit project UUID, slug ID or custom identifier needs no Git checkout, enrollment or published revision.
 
-    python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project generate-roster --project IDENTIFIER --dry-run
+    python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py generate-roster --project IDENTIFIER --dry-run
 
-Omit `--dry-run` to synchronize the dedicated Linear issue. Use `--next` for ready Wave 1 tickets or `--diff` for changes since the last sync. Configured projects can publish a default `linearProject`. See [roster setup and limitations](plugins/crewtool/workflow/usage.md#execution-rosters).
+Choose a single-team project. If the team has several unstarted states, supply the exact name with `--ready-state "Todo"`. Omit `--dry-run` to synchronize the dedicated Linear issue. Use `--next` for ready Wave 1 tickets or `--diff` for changes since the last sync.
+
+To use a published default, run `crewtool.py --repo /path/to/project generate-roster` in the installed package. This requires an enabled configured checkout with `linearProject` and the published target available locally. See [roster setup and limitations](plugins/crewtool/workflow/usage.md#execution-rosters).
 
 ## Run a ticket
+
+The authenticated Linear connector can look up tickets, dependencies, duplicates and team statuses without Git. Source investigation, repository export, checkpoint recovery and ticket workflows require an enabled checkout.
 
 - `report-issue` investigates a defect, checks for duplicates and requests approval of an exact Backlog draft before filing and exporting it.
 - `project-refine` reviews an existing Linear ticket read-only and maps proposed acceptance criteria to evidence before planning.

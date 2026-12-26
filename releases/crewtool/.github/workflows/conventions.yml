@@ -1,0 +1,79 @@
+name: Contribution checks
+run-name: PR ${{ github.event.number }} at ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  conventions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Validate PR title and every introduced commit
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python -B workflow/conventions.py --pr
+
+  automated-tests:
+    name: Automated tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - id: policy
+        name: Validate exception against trusted base
+        run: |
+          if [[ -f workflow/tier_policy.py ]]; then
+            python -I -B workflow/tier_policy.py
+          else
+            echo 'No trusted verifier yet. Running full suite.'
+          fi
+      - uses: actions/checkout@v4
+        if: steps.policy.outputs.tier == ''
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        if: steps.policy.outputs.tier == ''
+        with:
+          dotnet-version: '10.x'
+      - uses: actions/setup-node@v4
+        if: steps.policy.outputs.tier == ''
+        with:
+          node-version: '22.x'
+      - name: Run NUnit then Python
+        id: units
+        if: steps.policy.outputs.tier == ''
+        run: npm test
+      - name: Report execution and hold disputed exceptions
+        if: always()
+        env:
+          TIER: ${{ steps.policy.outputs.tier }}
+          DISPUTED: ${{ steps.policy.outputs.disputed }}
+          OUTCOME: ${{ steps.units.outcome }}
+        run: |
+          if [[ -n "$TIER" ]]; then
+            echo "Authorized skip ($TIER). Signed local evidence permits omitting hosted NUnit and Python." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Hosted npm test (NUnit then Python) outcome is $OUTCOME. No validated exception." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$DISPUTED" == true ]]; then
+            echo "Reconcile invalid exception before merge." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

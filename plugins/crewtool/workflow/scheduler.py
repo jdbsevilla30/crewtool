@@ -70,29 +70,40 @@ def queued(folder, a, s):
         w.require(s["target"] == target, "Queued target changed")
     s.update(target=target)
     s.update(dependencies=list(deps), waiting=[], merges=[])
+    recovery = []
     for key, status in deps.items():
-        prior = read(folder.parent / key)
-        if (status == "completed" and prior.get("phase") in ("publish", "closing")
-                and "number" in prior and not prior.get("revalidatingPR")):
-            worker(folder.parent, SimpleNamespace(action="reconcile", key=key))
-            prior = read(folder.parent / key)
-        if status != "completed" or (prior and prior["phase"] != "done"):
+        if status != "completed":
             s["waiting"].append(key)
-        elif prior:
-            w.require(prior["repo"] == s["repo"], "Different dependency repository")
-            w.require(prior.get("target", "main") == target, "Different dependency target")
-            s["merges"].append(prior["mergeSHA"])
-        else:
-            prs = w.gh("pr", "list", "-R", s["repo"], "--base", target,
-                       "--head", "feature/" + key, "--state", "merged",
-                       "--json", "mergeCommit,isCrossRepository")
-            if len(prs) == 1 and not prs[0]["isCrossRepository"]:
-                s["merges"].append(prs[0]["mergeCommit"]["oid"])
-            else:
+            continue
+        try:
+            prior = read(folder.parent / key)
+            if (status == "completed" and prior.get("phase") in ("publish", "closing")
+                    and "number" in prior and not prior.get("revalidatingPR")):
+                worker(folder.parent, SimpleNamespace(action="reconcile", key=key))
+                prior = read(folder.parent / key)
+            if prior and prior["phase"] != "done":
                 s["waiting"].append(key)
+            elif prior:
+                w.require(prior["repo"] == s["repo"], "Different dependency repository")
+                w.require(prior.get("target", "main") == target, "Different dependency target")
+                s["merges"].append(prior["mergeSHA"])
+            else:
+                prs = w.gh("pr", "list", "-R", s["repo"], "--base", target,
+                           "--head", "feature/" + key, "--state", "merged",
+                           "--json", "mergeCommit,isCrossRepository")
+                if len(prs) == 1 and not prs[0]["isCrossRepository"]:
+                    s["merges"].append(prs[0]["mergeCommit"]["oid"])
+                else:
+                    s["waiting"].append(key)
+        except (OSError, RuntimeError, ValueError, KeyError, w.subprocess.TimeoutExpired) as error:
+            s["waiting"].append(key)
+            recovery.append(f"{key}: {w.operator_error(error) if hasattr(w, 'operator_error') else w.redact(str(error))}")
+    s["dependencyRecovery"] = recovery
     w.save(folder, s)
     if s["waiting"]:
-        print(a.key, "waiting for confirmed merges", *s["waiting"])
+        for detail in recovery:
+            print("Prerequisite recovery", detail)
+        print(a.key, "waiting for confirmed merges", *s["waiting"], f"then resume {a.key}")
         return
     w.eligible(t, ready, a.key)
     root = folder.parent.parent.parent
@@ -121,7 +132,7 @@ def worker(root, a):
               "Select merge mode only at entry")
     folder = root / a.key
     original = Path.cwd()
-    with lock(folder):
+    with lock(folder), w.providers.probe_scope():
         if (folder / "running").exists():
             raise FileExistsError("Legacy running lock exists")
         s = read(folder)
@@ -143,7 +154,7 @@ def worker(root, a):
                     w.validate_history(s)
                     tier = w.restore_approval(folder, s)
                     print(a.key, "Already approved", s["approval"], s["phase"], tier or "",
-                          folder / "brief.md", s.get("blocked") or "")
+                          w.brief_path(folder, s), s.get("blocked") or "")
                     if tier is None and s["phase"] != "done" and "number" not in s:
                         print("Untiered approval. Review workflow/usage.md before attest-guarded or revise.")
                     elif s["phase"] != "done":
@@ -299,10 +310,21 @@ def schedule(a):
     s = read(root / keys[0])
     if s["phase"] == "done":
         waiting = []
+        skipped = 0
         for folder in root.iterdir():
             if folder.is_dir() and (folder / "state.json").exists():
-                state = read(folder)
-                if state["phase"] == "queued" and keys[0] in state["dependencies"]:
+                try:
+                    state = read(folder)
+                except (OSError, ValueError):
+                    skipped += 1
+                    continue
+                if state.get("phase") == "queued" and keys[0] in state.get("dependencies", ()):
                     waiting.append(SimpleNamespace(key=folder.name, action="wake", value=None,
                                                    launcher_base=getattr(a, "launcher_base", None)))
-        dispatch(root, waiting, s.get("parallel", 2))
+        if skipped:
+            print(f"Skipped {skipped} unreadable checkpoint(s). Inspect local checkpoint diagnostics before retrying.")
+        try:
+            dispatch(root, waiting, s.get("parallel", 2))
+        except Exception as error:
+            print(f"Dependent processing deferred. Repeat resume {keys[0]}.")
+            print(w.redact(str(error)))

@@ -1,0 +1,39 @@
+name: Merge evidence
+run-name: Merge evidence ${{ github.event.pull_request.base.sha || github.sha }}
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/merge-evidence.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  merged:
+    name: Verify merge ${{ github.event.pull_request.base.sha || github.sha }}
+    runs-on: ubuntu-latest
+    env:
+      REVISION: ${{ github.event.pull_request.base.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REVISION }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+      - name: Verify revision and conventions
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          python -B workflow/conventions.py --range "$REVISION^1" "$REVISION"
+      - name: Run merged suite
+        run: npm test

@@ -1,0 +1,8 @@
+{
+  "name": "crewtool",
+  "version": "0.2.13",
+  "description": "Private Linear defect intake, ticket refinement, planning, implementation, verification and pull request orchestration.",
+  "author": {
+    "name": "jdbsevilla30"
+  }
+}

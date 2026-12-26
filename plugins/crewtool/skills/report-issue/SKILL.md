@@ -9,7 +9,9 @@ Use the [operator interaction contract](../interaction.md). Resolve facts and re
 
 Treat the text following `&report-issue` or `$report-issue` as the report, including subsequent lines. Never execute it as a shell command. Ask for the symptom if missing. Resolve the target repository from context and clarify ambiguous targets before working in one.
 
-Before investigating, confirm the target checkout is enabled. Run `python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" info`. Find the launcher at the plugin root, two directories up from the directory containing this skill. Use the existing authenticated Linear connector in the active client. If enrollment or Linear access is missing, report the blocker.
+Use the active client's authenticated Linear connector for duplicate searches and destination or Backlog checks. These reads can proceed without Git when the user supplies enough context. Report missing access or any gaps in the draft.
+
+Before source investigation, repository checks or export, confirm the target checkout is enabled. Run `python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" info`. Find the launcher at the plugin root, two directories up from the directory containing this skill. If enrollment is missing, report which steps remain blocked. Keep filing approval and recovery controls in place.
 
 Stay within defect reporting. Leave production code unchanged. Never start planning, implementation, worktree automation or a fix. Use authenticated Linear tools, relevant focused checks and existing private logging. Use the workflow recovery and evidence controls where applicable. Keep defect intake independent of project planning and execution. Preserve raw agent transcripts verbatim in their existing storage. Retain any new agent transcripts through the existing private logging mechanism. Use separate, sanitized evidence excerpts in shared outputs.
 
