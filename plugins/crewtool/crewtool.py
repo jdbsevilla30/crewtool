@@ -1,4 +1,4 @@
-"""Run the private Crewtool package against an explicitly enabled Git checkout."""
+"""Run Crewtool for a Linear project or an explicitly enabled Git checkout."""
 import argparse
 import hashlib
 import json
@@ -91,7 +91,7 @@ def save(path, record):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--repo", type=Path, required=True, help="Path within the target checkout")
+    parser.add_argument("--repo", type=Path, help="Target checkout (unused for generate-roster --project)")
     commands = parser.add_subparsers(dest="command", required=True)
     enable = commands.add_parser("enable", help="Opt in this checkout and pin this installed wrapper")
     enable.add_argument("--profile", type=profile_name, choices=PROFILES, required=True)
@@ -103,13 +103,32 @@ def main(argv=None):
     transition.add_argument("candidate")
     roster = commands.add_parser("generate-roster", allow_abbrev=False,
                                  help="Sync a Linear project's execution roster")
-    roster.add_argument("--project", metavar="IDENTIFIER", action="append")
+    roster.add_argument("--project", metavar="IDENTIFIER", action="append",
+                        help="Linear project UUID, slug ID or custom identifier. Skips checkout lookup.")
+    roster.add_argument("--ready-state", metavar="NAME", action="append",
+                        help="Exact unstarted team state for an explicit project")
     previews = roster.add_mutually_exclusive_group()
     for mode in ("dry-run", "next", "diff"):
         previews.add_argument("--" + mode, dest="preview", action="store_const", const=mode)
     workflow = commands.add_parser("workflow", help="Run a wrapped workflow command")
     workflow.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.command == "generate-roster":
+        if args.project:
+            if len(args.project) != 1:
+                roster.error("Specify only one --project")
+            if args.ready_state and len(args.ready_state) != 1:
+                roster.error("Specify only one --ready-state")
+            from workflow.roster import generate
+            ready = args.ready_state[0] if args.ready_state else None
+            print(generate(None, args.project[0], args.preview, ready=ready))
+            return 0
+        if args.ready_state:
+            roster.error("--ready-state requires --project")
+        if args.repo is None:
+            roster.error("Pass --project IDENTIFIER or use --repo CHECKOUT with a configured linearProject")
+    if args.repo is None:
+        parser.error("--repo is required for this command")
     repo, common, remote = checkout(args.repo)
     for directory in (PACKAGE, Path.home() / ".crewtool"):
         if directory.resolve().is_relative_to(repo):
@@ -170,13 +189,11 @@ def main(argv=None):
         raise ValueError("Crewtool package differs from the local pin. Run info for the recovery action.")
     if args.command == "generate-roster":
         from workflow.roster import generate
-        if args.project and len(args.project) != 1:
-            roster.error("Specify only one --project")
         original = Path.cwd()
         try:
             os.chdir(repo)
             target = record["target"] if profile == "configured" else None
-            print(generate(target, args.project[0] if args.project else None, args.preview))
+            print(generate(target, None, args.preview))
         finally:
             os.chdir(original)
         return 0

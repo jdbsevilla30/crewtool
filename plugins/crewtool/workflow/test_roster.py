@@ -3,10 +3,15 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import os
+from pathlib import Path
+import sys
+import tempfile
 from threading import Barrier, Lock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from uuid import UUID
 
 import roster as r
@@ -24,7 +29,8 @@ def page(nodes, cursor=None):
 def issue(key, kind="unstarted", name=None):
     return dict(id=key, identifier=key, url="https://linear.app/i/" + key, title="Title " + key,
                 state=dict(type=kind, name=name or (READY if kind == "unstarted" else kind)),
-                updatedAt="today", project=dict(id=PID), relations=page([]), inverseRelations=page([]))
+                updatedAt="today", project=dict(id=PID), team=dict(id="team"),
+                relations=page([]), inverseRelations=page([]))
 
 
 def edge(a, b, kind="blocks"):
@@ -73,6 +79,7 @@ class Scheduling(unittest.TestCase):
 class Linear:
     def __init__(self):
         self.projects = [dict(id=PID, name="Demo", teams=page([dict(id="team")]))]
+        self.states = {None: page([dict(name=READY, type="unstarted"), dict(name="Doing", type="started")])}
         self.items = [issue("A"), issue("B")]
         self.other = {}
         self.more = {}
@@ -91,6 +98,9 @@ class Linear:
             raise TimeoutError("private transport detail")
         if query == r.PROJECTS:
             return dict(projects=page(self.projects))
+        if query == r.STATES:
+            assert args["id"] == "team"
+            return dict(team=dict(id="team", states=self.states[args["after"]]))
         if query == r.TRACKER:
             assert args["id"] == TRACKER
             return dict(issues=page([deepcopy(self.tracker)] if self.tracker else []))
@@ -122,12 +132,50 @@ class Linear:
                 assert args["id"] == TRACKER and self.tracker
                 assert set(payload) == {"title", "description"}
                 action = "issueUpdate"
-            self.tracker = dict(id=TRACKER, title=payload["title"], project=dict(id=PID),
+            self.tracker = dict(id=TRACKER, title=payload["title"], project=dict(id=PID), team=dict(id="team"),
                                 description=payload["description"])
             self.commits += 1
             if self.lost:
                 raise TimeoutError("lost response")
             return {action: dict(success=True, issue=deepcopy(self.tracker))}
+
+
+class RosterLauncher(unittest.TestCase):
+    def test_explicit_project_from_non_git_directory(self):
+        package = Path(__file__).resolve().parents[1]
+        api = Linear()
+        api.items.append(issue("C"))
+        api.items[0]["relations"] = page([edge("A", "B")])
+        api.items[1]["inverseRelations"] = page([edge("A", "B")])
+        folder = tempfile.gettempdir()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(folder)
+        with patch.object(sys, "path", [str(package), *sys.path]), \
+                patch("subprocess.Popen", side_effect=AssertionError("unexpected subprocess")) as process:
+            import crewtool
+            from workflow import run
+            self.assertEqual(crewtool.PACKAGE, package)
+            with patch.object(run, "linear", side_effect=api), patch("builtins.print") as output, \
+                    patch.object(run, "published_branch", return_value=None) as branch, \
+                    patch.object(crewtool, "enrollment", side_effect=AssertionError("unexpected enrollment")):
+                args = ["generate-roster", "--project", PID]
+                for prefix in ([], ["--repo", folder]):
+                    for flag, expected in (("--dry-run", "Waves: 2"), ("--next", "[C]"),
+                                           ("--diff", "Dependencies added (1)")):
+                        self.assertEqual(crewtool.main(prefix + args + [flag]), 0)
+                        self.assertIn(expected, output.call_args.args[0])
+                        if flag == "--next":
+                            self.assertEqual(output.call_args.args[0], ", ".join(map(r.link, api.items[::2])))
+                        self.assertEqual(api.writes, [])
+                self.assertEqual(crewtool.main(args), 0)
+                api.items[0]["state"] = dict(name="Done", type="completed")
+                self.assertEqual(crewtool.main(["--repo", folder, *args, "--ready-state", READY]), 0)
+                self.assertIn("Waves: 1", api.tracker["description"])
+                self.assertEqual(api.tracker["id"], TRACKER)
+                self.assertEqual((api.calls[r.CREATE], api.calls[r.UPDATE]), (1, 1))
+                self.assertEqual(Path.cwd(), Path(folder).resolve())
+                branch.assert_not_called()
+                process.assert_not_called()
 
 
 class Synchronization(unittest.TestCase):
@@ -143,14 +191,22 @@ class Synchronization(unittest.TestCase):
     def test_default_override_and_ambiguity(self):
         config = SimpleNamespace(linear_project="DEFAULT", states=("Todo", "Doing", "Done"))
         self.api.items[0]["state"]["name"] = "Todo"
+        self.api.states[None]["nodes"].append(dict(name="Todo", type="unstarted"))
         with patch.object(r.run, "published_branch", return_value="base") as branch, patch.object(
                 r.run, "project_config", return_value=config):
             self.assertEqual(r.generate("trunk", None, "next"), r.link(self.api.items[0]))
             branch.assert_called_once_with("refs/heads/trunk")
             self.assertIn("DEFAULT", str(self.transport.call_args_list[0]))
             self.transport.reset_mock()
-            r.generate("trunk", PID, "diff")
+            r.generate("trunk", PID, "diff", ready=READY)
+            branch.assert_called_once()
             self.assertEqual(self.transport.call_args_list[0].kwargs["filter"], {"id": {"eq": PID}})
+            config.states = ("Doing", "Todo", "Done")
+            with self.assertRaisesRegex(ValueError, "linearStates"):
+                r.generate("trunk", None, None)
+        with patch.object(r.run, "published_branch", return_value=None) as branch:
+            with self.assertRaisesRegex(ValueError, "fetch.*--project"):
+                r.generate("trunk", None, None)
         with self.assertRaisesRegex(ValueError, "--project"):
             r.generate(None, None, None)
         self.api.projects *= 2
@@ -158,6 +214,85 @@ class Synchronization(unittest.TestCase):
             self.generate()
         self.api.projects = []
         with self.assertRaisesRegex(ValueError, "Missing"):
+            self.generate()
+        self.assertEqual(self.api.writes, [])
+
+    def test_explicit_selector_ignores_unavailable_target_in_every_mode(self):
+        with patch.object(r.run, "published_branch", return_value=None) as branch, \
+                patch.object(r.run, "project_config") as config, patch.object(r.run, "git") as git:
+            for mode in ("next", "diff", "dry-run", None):
+                with self.subTest(mode=mode):
+                    self.assertTrue(r.generate("trunk", PID, mode))
+            branch.assert_not_called()
+            config.assert_not_called()
+            git.assert_not_called()
+        self.assertEqual(len(self.api.writes), 1)
+
+    def test_unique_and_explicit_team_state_across_pages(self):
+        self.api.items[0]["state"]["name"] = "Todo"
+        self.api.states = {None: page([dict(name="Todo", type="unstarted")], "more"),
+                           "more": page([dict(name="Doing", type="started")])}
+        self.assertEqual(self.generate("next"), r.link(self.api.items[0]))
+        self.api.states["more"]["nodes"].append(dict(name=READY, type="unstarted"))
+        for mode in (None, "dry-run", "next", "diff"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "Multiple.*--ready-state"):
+                self.generate(mode)
+        for invalid in ("", "Doing", "Missing", "todo"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "exactly one.*--ready-state"):
+                r.generate(None, PID, None, ready=invalid)
+        self.assertEqual(self.api.writes, [])
+        self.assertEqual(r.generate(None, PID, "next", ready=READY), r.link(self.api.items[1]))
+        self.assertIn("Ready: 1", r.generate(None, PID, None, ready="Todo"))
+        self.assertEqual(r.stored(self.api.tracker, PID, TRACKER)["ready"], "Todo")
+
+    def test_missing_duplicate_or_inconsistent_team_data_stops_updates(self):
+        self.generate()
+        original = deepcopy(self.api.tracker)
+        self.api.items.pop()
+        for teams in (page([]), page([dict(id="team")], "more"), page([dict(id="team"), dict(id="two")])):
+            with patch.dict(self.api.projects[0], teams=teams), self.assertRaisesRegex(ValueError, "single-team"):
+                r.generate(None, PID, None, ready=READY)
+        for states in ([], [dict(name=READY, type="backlog")], [dict(name=READY, type="unstarted")] * 2,
+                       [dict(name=READY, type=kind) for kind in ("unstarted", "started")]):
+            with patch.dict(self.api.states, {None: page(states)}), self.assertRaisesRegex(ValueError, "unstarted"):
+                r.generate(None, PID, None, ready=READY)
+        for item in (self.api.items[0], self.api.tracker):
+            with patch.dict(item, team=dict(id="other")), self.assertRaisesRegex(ValueError, "team"):
+                self.generate()
+        self.assertEqual(self.api.calls[r.UPDATE], 0)
+        self.assertEqual(self.api.tracker, original)
+
+    def test_incomplete_team_or_state_pagination_never_authorizes_sync(self):
+        for connection in (self.api.projects[0]["teams"], self.api.states[None]):
+            with patch.dict(connection["pageInfo"], hasNextPage=None), self.assertRaisesRegex(ValueError, "pagination"):
+                self.generate()
+        self.assertEqual(self.api.writes, [])
+
+    def test_state_lookup_must_return_the_project_team(self):
+        def wrong_team(query, **args):
+            response = self.api(query, **args)
+            if query == r.STATES:
+                response["team"]["id"] = "other"
+            return response
+
+        self.transport.side_effect = wrong_team
+        with self.assertRaisesRegex(ValueError, "team states.*access"):
+            r.generate(None, "demo-slug", None, ready=READY)
+        self.assertEqual(self.api.writes, [])
+
+    def test_authentication_and_access_errors_are_actionable_and_sanitized(self):
+        for error, correction in ((KeyError("LINEAR_API_KEY"), "LINEAR_API_KEY"),
+                                  (r.run.stages.StageFailed("private", category="configuration"), "LINEAR_API_KEY"),
+                                  (HTTPError("private", 401, "private", {}, None), "LINEAR_API_KEY"),
+                                  (HTTPError("private", 403, "private", {}, None), "read access")):
+            self.transport.side_effect = error
+            with self.subTest(error=type(error)):
+                with self.assertRaisesRegex(ValueError, "project lookup.*" + correction) as failure:
+                    self.generate()
+                self.assertNotIn("private", str(failure.exception))
+        self.transport.side_effect = self.api
+        self.api.fail = {r.STATES}
+        with self.assertRaisesRegex(ValueError, "team states.*read access"):
             self.generate()
         self.assertEqual(self.api.writes, [])
 
@@ -292,7 +427,7 @@ class Synchronization(unittest.TestCase):
 
         self.transport.side_effect = incomplete
         for fields in (dict(description=None), dict(project=None), dict(project=dict(id=None)),
-                       dict(id=None), dict(title=None)):
+                       dict(id=None), dict(title=None), dict(description="damaged"), dict(id="wrong")):
             with self.subTest(fields=fields):
                 self.api = Linear()
                 self.generate()
