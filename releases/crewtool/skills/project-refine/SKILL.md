@@ -5,6 +5,8 @@ description: Refine a tracker ticket before planning. Separates requirements, sc
 
 # Refine a ticket
 
+Use the [operator interaction contract](../interaction.md) to clarify only material unresolved inputs and batch independent questions. A tier recommendation is not approval.
+
 Ask for the Linear ID if missing. The active client's authenticated Linear connector can read the ticket and its relations without Git. Separate requirements and dependencies from those inputs. If checkout access is missing, flag repository evidence, tier and planning readiness as unverified.
 
 Use `crewtool.py` two directories above this skill in the installed plugin. Resolve the target checkout and confirm its enrollment and profile with `python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" info` before source review, check mapping or recovery checkpoint access.

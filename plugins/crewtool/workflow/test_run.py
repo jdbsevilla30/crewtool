@@ -43,87 +43,134 @@ def load_tests(loader, tests, pattern):
 class PackagedInteractionContractTests(unittest.TestCase):
     """Check shipped instructions; these do not simulate a live client or connector."""
 
-    plugin = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
+    development = root / "plugins/crewtool"
+    release = root / "releases/crewtool"
+    packages = (development, release)
 
-    def read(self, path):
-        return (self.plugin / path).read_text(encoding="utf-8")
+    def instructions(self, path):
+        # Ignore Markdown code spans, wrapping and capitalization in prose.
+        return " ".join(path.read_text(encoding="utf-8").replace("`", "").lower().split())
+
+    def assert_terms(self, body, *terms):
+        for term in terms:
+            self.assertIn(term, body)
+
+    def assert_sequence(self, body, *steps):
+        for step in steps:
+            _, match, body = body.partition(step)
+            self.assertTrue(match, f"Missing or out-of-order step: {step}")
 
     def test_all_decision_entrypoints_reference_the_packaged_contract(self):
-        for path in ("skills/generate-roster/SKILL.md", "skills/project-plan/SKILL.md",
-                     "skills/project-implement/SKILL.md", "skills/project-refine/SKILL.md",
-                     "skills/report-issue/SKILL.md", ".agents/skills/project-plan/SKILL.md",
-                     ".agents/skills/project-implement/SKILL.md"):
-            with self.subTest(path=path):
-                links = re.findall(r"\]\(([^)]*interaction\.md)\)", self.read(path))
-                self.assertEqual(len(links), 1)
-                self.assertEqual((self.plugin / path).parent.joinpath(links[0]).resolve(),
-                                 (self.plugin / "skills/interaction.md").resolve())
-                self.assertTrue((self.plugin / path).parent.joinpath(links[0]).is_file())
-        guide = self.read("skills/interaction.md")
-        for requirement in ("Resolve deterministic inputs", "invalid, ambiguous, incomplete or low-confidence",
-                            "recommended valid option first and explain briefly why", "Batch independent questions", "custom input",
-                            "native interactive question tool", "host and current mode", "never switch modes",
-                            "numbered options", "unattended automation", "terminal outcomes"):
-            self.assertIn(requirement, guide)
+        for package in self.packages:
+            guide = package / "skills/interaction.md"
+            for path in ("skills/generate-roster/SKILL.md", "skills/project-plan/SKILL.md",
+                         "skills/project-implement/SKILL.md", "skills/project-refine/SKILL.md",
+                         "skills/report-issue/SKILL.md", ".agents/skills/project-plan/SKILL.md",
+                         ".agents/skills/project-implement/SKILL.md"):
+                with self.subTest(package=package, path=path):
+                    skill = package / path
+                    links = re.findall(r"\]\(([^)]*interaction\.md)(?:#[^)]*)?\)",
+                                       skill.read_text(encoding="utf-8"))
+                    self.assertEqual(len(links), 1)
+                    self.assertFalse(Path(links[0]).is_absolute())
+                    self.assertEqual((skill.parent / links[0]).resolve(strict=True), guide.resolve(strict=True))
 
-    def test_roster_and_planning_instructions_keep_existing_boundaries(self):
-        roster = self.read("skills/generate-roster/SKILL.md")
-        for text in ("configured default", "before dispatch", "valid alternatives", "existing resolution boundary",
-                     "Do not infer a project from a title"):
-            self.assertIn(text, roster)
-        for path in ("skills/project-plan/SKILL.md", ".agents/skills/project-plan/SKILL.md"):
-            with self.subTest(path=path):
-                plan = self.read(path)
-                for text in ("clarify only material planning gaps, batching independent questions",
-                             "exact", "eligible tier", "Guarded", "explicit selection", "project-implement",
-                             "authorizes", "stale reply", "ambiguous answer", "saved decision"):
-                    self.assertIn(text, plan)
-        for path in ("skills/project-implement/SKILL.md", ".agents/skills/project-implement/SKILL.md"):
-            instructions = self.read(path)
-            for text in ("explicit selection", "eligible tier", "exact displayed brief", "existing runner",
-                         "stale reply", "ambiguous answer", "project-plan"):
-                self.assertIn(text, instructions)
+    def test_shared_guide_and_host_boundaries(self):
+        guide = "skills/interaction.md"
+        self.assertEqual((self.development / guide).read_text(encoding="utf-8"),
+                         (self.release / guide).read_text(encoding="utf-8"))
+        body = self.instructions(self.development / guide)
+        self.assert_terms(body, "resolve deterministic inputs", "ask only", "invalid", "ambiguous",
+                          "incomplete", "low-confidence", "material decision", "valid alternatives",
+                          "recommended valid option first", "explain briefly why", "batch independent questions",
+                          "validate the answer", "never switch modes", "stop at the existing checkpoint",
+                          "do not ask during unattended automation", "blocker and resumption action",
+                          "preserve terminal outcomes", "do not restart completed work",
+                          "recommendation is not approval", "matching saved approval", "fresh decision")
+        self.assert_sequence(body, "prefer", "native interactive question tool", "host and current mode",
+                             "unavailable or prohibited", "numbered options", "numbered reply", "custom input")
+
+    def test_roster_and_refinement_clarify_only_material_gaps(self):
+        for package in self.packages:
+            with self.subTest(package=package):
+                roster = self.instructions(package / "skills/generate-roster/SKILL.md")
+                self.assert_terms(roster, "configured default", "deterministically before dispatch",
+                                  "clarify only the unresolved material input", "evidence-backed valid alternatives",
+                                  "do not infer a project from a title", "--ready-state", "unresolved selector",
+                                  "clarify before a new invocation", "sanitized error", "without a worker")
+                refine = self.instructions(package / "skills/project-refine/SKILL.md")
+                self.assert_terms(refine, "clarify only material", "batch independent questions",
+                                  "tier recommendation is not approval", "do not edit code")
+
+    def test_planning_and_implementation_decisions(self):
+        for package in self.packages:
+            for entry in ("skills", ".agents/skills"):
+                with self.subTest(package=package, entry=entry):
+                    plan = self.instructions(package / entry / "project-plan/SKILL.md")
+                    implement = self.instructions(package / entry / "project-implement/SKILL.md")
+                    for body in (plan, implement):
+                        self.assert_sequence(body, "eligible tiers", "recommend", "short reason",
+                                             "explicit selection", "eligible tier", "exact displayed brief",
+                                             "authorizes", "existing runner")
+                        self.assert_terms(body, "recommendation", "highlight", "stale reply",
+                                          "ambiguous answer", "does not authorize")
+                        self.assertRegex(body, r"reuse (?:a )?matching saved (?:decision|approval)")
+                    self.assert_terms(plan, "clarify only material planning gaps", "batching independent questions",
+                                      "full version", "guarded is the only eligible tier", "project-implement",
+                                      "changed brief", "fresh", "saved decision")
+                    self.assert_terms(implement, "unresolved material decisions", "pending review",
+                                      "exact brief and version", "handed off from project-plan", "resume")
+                    if package == self.release:
+                        self.assert_terms(plan, "never approve from planning", "recorded tier")
+                        self.assert_terms(implement, "revised brief", "fresh approval", "saved approval",
+                                          "saved tier changes or becomes ineligible")
 
     def test_roster_boundary_clarifies_unresolved_inputs_before_mutation(self):
         import roster
         from test_roster import Linear, PID
 
         api = Linear()
-        guide = self.read("skills/interaction.md")
-        instructions = self.read("skills/generate-roster/SKILL.md")
-        self.assertIn("clarify only the unresolved material input", instructions)
-        self.assertIn("valid alternatives", instructions)
-        self.assertIn("native interactive question tool", guide)
-        with patch.object(roster.run, "linear", side_effect=api):
+        with patch.object(roster.run, "linear", side_effect=api) as transport:
             self.assertEqual(roster.resolve(PID)["id"], PID)
+            self.assertEqual(transport.call_args.kwargs["filter"], {"id": {"eq": PID}})
+            self.assertEqual(api.writes, [])
+            with self.assertRaisesRegex(ValueError, "--ready-state"):
+                roster.generate(None, PID, None, ready="Doing")
+            self.assertEqual(api.writes, [])
             for projects in ([], api.projects * 2):
                 api.projects = projects
-                with self.assertRaisesRegex(ValueError, "Missing or ambiguous Linear project") as error:
+                with self.assertRaisesRegex(ValueError, "Missing or ambiguous Linear project.*--project"):
                     roster.generate(None, PID, None)
-                self.assertNotIn("private transport detail", str(error.exception))
                 self.assertEqual(api.writes, [])
             api.fail.add(roster.PROJECTS)
-            with self.assertRaises(ValueError) as error:
+            with self.assertRaisesRegex(ValueError, "project lookup.*retry") as error:
                 roster.generate(None, PID, None)
             self.assertNotIn("private transport detail", str(error.exception))
             self.assertEqual(api.writes, [])
 
     def test_reporting_instructions_bind_and_resume_without_inventing_receipts(self):
-        report = self.read("skills/report-issue/SKILL.md")
-        for text in ("reuse matching investigation evidence", "batching independent questions",
-                     "complete displayed draft and destination", "existing host pending step",
-                     "connector/reconciliation flow", "changed draft or destination needs fresh approval",
-                     "Never create a parallel filing journal or fabricate a receipt", "reconcile by searching Linear",
-                     "without creating another"):
-            self.assertIn(text, report)
-        ordered = ("reuse matching investigation evidence", "clarify only material unresolved",
-                   "Bind explicit approval to the complete displayed draft and destination",
-                   "resume the existing host pending step", "After approval, use Linear save_issue",
-                   "On uncertain submission, reconcile by searching Linear",
-                   "For a confirmed creation, save the approved specification",
-                   "If export fails, resume from the confirmed ticket without creating another")
-        positions = [report.index(text) for text in ordered]
-        self.assertEqual(positions, sorted(positions))
+        for package in self.packages:
+            with self.subTest(package=package):
+                report = self.instructions(package / "skills/report-issue/SKILL.md")
+                self.assert_terms(report, "reuse matching investigation evidence", "clarify only material",
+                                  "batching independent questions", "explicit human approval",
+                                  "complete displayed draft and destination", "resume the existing host pending step",
+                                  "changed draft or destination", "fresh approval", "across retries and handoffs",
+                                  "never create a parallel filing journal", "fabricate a receipt")
+                if package == self.release:
+                    self.assert_sequence(report, "confirm enrollment", "explicit human approval",
+                                         "intake claim draft_file", "only create-once", "single connector call",
+                                         "intake list", "intake status intent", "on reconcile",
+                                         "does not authorize a new create", "intake receipt intent key url backlog",
+                                         "specs/features/", "intake exported intent", "if export fails",
+                                         "resume from the confirmed receipt", "done checkpoint")
+                else:
+                    self.assert_terms(report, "connector/reconciliation flow")
+                    self.assert_sequence(report, "after approval", "linear save_issue", "create mode once",
+                                         "uncertain submission", "reconcile by searching linear",
+                                         "confirmed creation", "specs/features/", "if export fails",
+                                         "resume from the confirmed ticket", "without creating another")
 
 
 class RepositoryRootTests(unittest.TestCase):

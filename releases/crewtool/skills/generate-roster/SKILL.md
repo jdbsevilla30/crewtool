@@ -7,6 +7,8 @@ Find crewtool.py two directories above this SKILL.md in the installed plugin. In
 
     python -B "<installed-plugin>/crewtool.py" generate-roster --project IDENTIFIER [--ready-state NAME] [--dry-run | --next | --diff]
 
+Use the [operator interaction contract](../interaction.md). Resolve the requested project or configured default and options deterministically before dispatch. For invalid, ambiguous, incomplete or low-confidence input, clarify only the unresolved material input and offer evidence-backed valid alternatives. Do not infer a project from a title. Leave resolution to the existing command. If it reports an unresolved selector, preserve its sanitized error and clarify before a new invocation.
+
 Use the host's LINEAR_API_KEY. Require one project team. Use its unique unstarted state or pass the user's exact choice with `--ready-state`. If ambiguous, request the identifier or state choice. Never guess from a display title, issue sample or checkout.
 
 Without an identifier, use the enabled configured checkout's published `linearProject` and ready state. This needs Git and the target revision locally. If unavailable, request an explicit identifier.

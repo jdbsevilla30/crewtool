@@ -5,12 +5,13 @@ description: Resume or explicitly approve an existing Crewtool ticket checkpoint
 
 Use `crewtool.py` two directories above this skill in the installed plugin.
 
+Use the [operator interaction contract](../interaction.md) for unresolved material decisions. For a pending review, show the exact brief and version with eligible tiers. Recommend a valid tier first with a short reason. The human's explicit selection of an eligible tier for that exact displayed brief authorizes this entrypoint to record the decision through the existing runner, including a selection handed off from `project-plan`. A recommendation, highlight, stale reply or ambiguous answer does not authorize it.
 
 Use a separate worktree for each implementation. For a Crewtool ticket, make edits in the worktree assigned by the runner and reuse it when resuming. For an authorized fix based on a report without a ticket, create a dedicated worktree before editing. Follow the [implementation worktree guide](../../workflow/usage.md#implementation-worktrees).
 
     python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" workflow resume KEY
 
-Use `workflow status KEY` to inspect a checkpoint. For an unapproved review, obtain human approval of the exact brief version. A tier the human already selected covers the checks and actions within its documented boundaries. Pass that tier on the initial approval, or omit the tier argument when the wrapper offers a recorded eligible tier for a revised brief. Ask for a new decision only when the scope, permissions or risk materially changes. Retain any separately required authorization.
+Use `workflow status KEY` to inspect a checkpoint. Reuse matching saved approval on resume. For an unapproved review, obtain human approval of the exact brief version. A tier the human already selected covers the checks and actions within its documented boundaries. Pass the human's explicit tier selection on initial approval or when the saved tier changes or becomes ineligible. Omit the tier argument when the wrapper offers a recorded eligible tier for a revised brief. The revised version still needs fresh approval. Retain any separately required authorization.
 
 For a revised brief that requires changes to an unpublished implementation, append `--rework` to the exact-version approval to start the correction before verification. Resume with the saved approval after a session or provider switch. Let the wrapper handle implementation, verification and publication in the assigned worktree. For a new blocker, report its classification, evidence, work that can proceed independently, recommended correction and exact recovery command. Apply authorized corrections and use the named retry. For an unchanged blocker, refer to the saved recovery action and wait for the required change. See [operator and recovery controls](../../workflow/usage.md) for rework, historical approvals and delivery. Checkout enrollment is a separate operator command.
 
