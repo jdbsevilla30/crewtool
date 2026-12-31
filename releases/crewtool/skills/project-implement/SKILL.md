@@ -3,25 +3,20 @@ name: project-implement
 description: Resume or explicitly approve an existing Crewtool ticket checkpoint in an enabled checkout.
 ---
 
-Use `crewtool.py` two directories above this skill in the installed plugin.
-
-
-Use a separate worktree for each implementation. For a Crewtool ticket, make edits in the worktree assigned by the runner and reuse it when resuming. For an authorized fix based on a report without a ticket, create a dedicated worktree before editing. Follow the [implementation worktree guide](../../workflow/usage.md#implementation-worktrees).
+Use the installed launcher two directories above this skill directory. Specify the absolute launcher path and enabled target checkout. Enrollment is a separate operator action.
 
     python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" workflow resume KEY
 
-Use `workflow status KEY` to inspect a checkpoint. For an unapproved review, obtain human approval of the exact brief version. A tier the human already selected covers the checks and actions within its documented boundaries. Pass that tier on the initial approval, or omit the tier argument when the wrapper offers a recorded eligible tier for a revised brief. Ask for a new decision only when the scope, permissions or risk materially changes. Retain any separately required authorization.
+Use `workflow status KEY` for read-only inspection. Resume the saved checkpoint in the worktree assigned by the runner. Keep a separate worktree for each implementation and preserve existing edits. See [implementation worktrees](../../workflow/usage.md#implementation-worktrees) for independent fixes.
 
-For a revised brief that requires changes to an unpublished implementation, append `--rework` to the exact-version approval to start the correction before verification. Resume with the saved approval after a session or provider switch. Let the wrapper handle implementation, verification and publication in the assigned worktree. For a new blocker, report its classification, evidence, work that can proceed independently, recommended correction and exact recovery command. Apply authorized corrections and use the named retry. For an unchanged blocker, refer to the saved recovery action and wait for the required change. See [operator and recovery controls](../../workflow/usage.md) for rework, historical approvals and delivery. Checkout enrollment is a separate operator command.
+Obtain human approval of the exact brief version. Use `workflow approve KEY FULL_VERSION TIER` with the explicitly selected eligible tier. On revision, omit the tier only when the wrapper offers the recorded eligible selection. Obtain a new tier decision for changed permissions, risk or scope outside that selection. Preserve separate authorization requirements. Append `--rework` for an approved revision requiring changes to an unpublished implementation.
 
-Use the wrapper's selected checks and matching evidence when resuming. Classify any ambiguous failure before starting rework. Use a focused retry after correcting its cause and report the observed status of checks that failed or never ran. Follow the [verification reference](../../workflow/verification.md) for full-suite requirements.
+Leave implementation, verification and publication to the wrapper. Monitor background commands, collect the exit result and check status after exit or loss of ownership. Report the head, stage, new evidence and recovery action. Classify ambiguous failures before rework. For a new blocker give sanitized evidence, safe independent work and the recommended correction. Retry only the named stage after correcting the cause. For an unchanged blocker use the saved action. Resume interrupted corrections. At the configured one-attempt limit, revise with the finding and obtain approval of the new exact version.
+
+Report failed and unexecuted checks accurately. See [verification](../../workflow/verification.md) for suite requirements and revision-bound delivery gates and [human controls](../../workflow/usage.md#human-controls) for approval recovery.
 
 Use `workflow routing-check` to verify a configured model route when diagnosing a model blocker. Follow the stage recovery in `workflow status KEY` and the [routing reference](../../workflow/model-routing.md).
 
 After a GitHub merge notification for a configured ticket, run `workflow reconcile-merge KEY` through the enrolled launcher. Report the resulting checkpoint, merge SHA, blocker and any deferred dependents. See [reconciling a merge](../../workflow/usage.md#reconciling-a-merge).
 
 When a configured ticket is already complete externally and a confirmed history rewrite blocks resume, consult [rewritten merge recovery](../../workflow/usage.md#rewritten-merge-recovery). Use the explicit recovery command only for the requested ticket and a PR whose GitHub timeline documents the rewrite. Report the original PR merge, the verified replacement head and the confirmed target merge separately.
-
-Keep ownership of background workflow commands where the client can monitor them. Collect the process exit result and run `workflow status KEY` after exit or loss of ownership. Report the current head, stage, and the single recovery action shown by status. A configured correction uses one attempt under its exact approved brief. Resume an interrupted correction from its checkpoint. If the limit is reached, use the saved finding to revise the brief and obtain approval for the new exact version.
-
-Use the named ticket and saved checkpoint for handoffs. Return its phase, next action and new evidence. Load the relevant reference section for the current blocker or authorization.

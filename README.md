@@ -57,6 +57,21 @@ In Claude Code use the `/crewtool:` prefix for each skill. In Codex select the s
 
 The workflow still requires a human to approve the precise brief version and tier. Publication writes the normal PR and Linear evidence visible to collaborators. Plugin code, credentials and private registration stay out of the target Git history. Any launcher copies already committed to target history remain available there.
 
+## Instruction ownership audit
+
+[AGENTS.md](AGENTS.md) governs work in this repository. An enrolled checkout supplies its own rules and conventions. Its published configured contract selects the command, directory, jobs and changelog. A project can use `NEWS.md` or omit a changelog even though Crewtool tracks `CHANGELOG.md`. The runner still enforces the approved paths, ticket key, tier and delivery checks.
+
+| Owner | Decision |
+| --- | --- |
+| Operator skills | Keep read-only refinement, named-ticket planning, exact-version human approval and recovery actions at the entry points. A revised brief can reuse a recorded eligible tier when offered. Removed worker evidence formatting from the implementation skill. |
+| Phase instructions | Keep shared constraints and selected sections in each package's `workflow/worker.md`. Development renders delivery directly, so its unused delivery prompt was removed. The Codex release retains the optional summary and separates configured archive receipts from npm and rewritten-history evidence. |
+| Runner and policy | Validate version, tier, scope, evidence for every acceptance ID and the reviewed revision. Configured delivery requires Guarded verification, a successful scan, required hosted jobs and confirmed manual merge. Worker reports cannot waive those gates. |
+| References and compatibility | Keep procedures in `workflow/usage.md` and linked guides. Packaged npm workers now use phase sections instead of loading operator procedures. Native launchers use pinned files, including the release fallback for a missing worker file. Hosted authorization procedures stay outside the tier excerpt. |
+
+Both launchers pin skills, worker text and references. Even a guide edit can require a reviewed `transition-package`. Within an unchanged ticket and project contract, review reuse depends on the active guidance and matching stage inputs. An unrelated reference edit can retain a completed review. A changed evidence rule requires fresh review for that phase. Existing compatible receipts still require matching fingerprints and intact results.
+
+The published `plugins/crewtool` archive runs `workflow/test_run.py`, including boundary, gate and checkpoint tests and isolated discovery of `releases/crewtool/workflow/test_worker_instructions.py`. The stage and launcher checks cover recovery and package transitions. The `Crewtool Codex package tests` job exercises the full release. These checks use mocks and disposable repositories. They cannot establish live model behavior or a real enrolled checkout transition. Consult the reviewed revision's archive and hosted results for verification status.
+
 ## Development
 
     cd plugins/crewtool

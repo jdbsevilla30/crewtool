@@ -1,6 +1,6 @@
 # Ticket workflow
 
-Publish the approved workflow and skills on origin/main before use. Sessions read skills from the pinned Git baseline. Start from the repository root, even with unrelated local changes. The runner fetches main, creates a sibling checkout at `<repo>-worktrees/KEY-123` on `feature/KEY-123` and runs every phase there. It never switches the primary checkout or removes a worktree. Existing paths and branches without an owning checkpoint require inspection. Locks cover all worktrees sharing a Git common directory. Separate clones need external coordination.
+Use `python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" workflow` followed by the action and arguments. The target owns checkout rules, source and CI. Packaged workers read the active sections of the installed `workflow/worker.md`. Embedded launchers also read the skill and tier section from the published Git baseline. See [implementation worktrees](#implementation-worktrees) for checkout isolation.
 
 Install Python 3.10+, Git, Codex CLI with a native executable (set CODEX_BIN if needed), GitHub CLI and Gitleaks with the git subcommand. Authenticate Codex and gh. Use a trusted GitHub origin, standard HTTPS or SSH, and supply LINEAR_API_KEY from a secret manager in the wrapper environment. It needs issue read access and permission to update issue status. The wrapper uses Linear GraphQL directly. Keep credentials out of prompts, files and command arguments.
 
@@ -40,7 +40,7 @@ Failed operations have at most two retries. After a failed or uncertain write th
 
 ## Implementation worktrees
 
-Give each ticket or independent fix its own worktree. For a Crewtool ticket, invoke the runner from the target checkout and let it create or reopen the assigned ticket worktree. Make implementation edits there and return to it when resuming. If an approved fix comes from a report without a ticket, create a sibling worktree on a dedicated branch from the intended base before editing. Reuse that worktree for the same fix.
+Give each ticket or independent fix its own worktree. The runner uses `<repo>-worktrees/KEY-123` on `feature/KEY-123`. Inspect existing paths and branches without an owning checkpoint. Locks cover sibling worktrees sharing a Git common directory. Coordinate separate clones externally. For a Crewtool ticket, invoke the runner from the target checkout and let it create or reopen the assigned ticket worktree. Make implementation edits there and return to it when resuming. If an approved fix comes from a report without a ticket, create a sibling worktree on a dedicated branch from the intended base before editing. Reuse that worktree for the same fix.
 
 Keep the primary checkout available for coordination and preserve any existing edits there. If the intended work already has local edits, inspect and preserve them before starting in the dedicated worktree. Leave other worktrees and their branches in place.
 
@@ -92,9 +92,7 @@ Configured projects use host model routes from `~/.crewtool/routing.json` or an 
 
 ## Human controls
 
-The slash command belongs to this wrapper. From Bash, use `./linear-plan.sh /project-plan EX-1 EX-2` or run the Python entry point directly. Native Codex skills are $project-plan and $project-implement. Run from the worktree root. Choose one entry command.
-
-Run `python -B workflow/run.py preflight` from the published launcher checkout to check it without reading or changing ticket checkpoints. Every ticket command except local `status` runs this check before dispatch. It fetches `origin/main` and compares the committed and working copies of the workflow, launcher, repository instructions, workflow jobs and ticket skills. Unrelated files may differ. If the check fails, use a clean launcher checkout at the reported published commit and repeat the same command. Older copies of the wrapper cannot enforce this check, so use the published checkout as the entry point even when another worktree has ticket state.
+For an installed plugin, pass the actions below through the enrolled launcher. Use `preflight` to check the published baseline without changing ticket checkpoints. For a native launcher use a clean published checkout of its workflow, launcher, rules, workflow jobs and ticket skills. Use `./linear-plan.sh` only where that script is present. The examples show the native entry point.
 
 ```text
 python workflow/run.py /project-plan EX-1
@@ -102,11 +100,11 @@ python workflow/run.py /project-plan EX-1 EX-2 EX-3 --parallel 2
 python workflow/run.py /project-plan EX-4 EX-5 --auto-merge
 ```
 
-Use `/project-plan <TICKET> [<TICKET> ...] [--parallel N] [--auto-merge]`. The limit defaults to two workers per invocation. Repeated IDs run once. Repeating the command refreshes queued tickets with their original merge mode. Repeated planning displays the existing review or approval without starting another session. Each assigned Ready for AI ticket is evaluated separately. Failures return a nonzero batch exit after other workers finish.
+Use `/project-plan <TICKET> [<TICKET> ...] [--parallel N] [--auto-merge]`. The limit defaults to two workers per invocation. Repeated IDs run once. Repeating the command refreshes queued tickets with their original merge mode. Repeated planning displays the existing review or approval without starting another session. Each assigned ticket in the profile's ready state is evaluated separately. Failures return a nonzero batch exit after other workers finish.
 
-Every new or queued planning request reads Linear and fetches origin/main, including requests that remain blocked. If Linear already shows Done while a local run is awaiting merge confirmation, planning a dependent or resuming the parent checks the original approval, ticket inputs, worktree, PR evidence, verified head, branch, main target and merge ancestry. A match updates the local checkpoint without writing to Linear or GitHub. Conflicting evidence stops reconciliation.
+Every new or queued planning request reads Linear and fetches the published target, including requests that remain blocked. If Linear already shows completion while a local run is awaiting merge confirmation, planning a dependent or resuming the parent checks the original approval, ticket inputs, worktree, PR evidence, verified head, branch, published target and merge ancestry. A match updates the local checkpoint without writing to Linear or GitHub. Conflicting evidence stops reconciliation.
 
-Incoming Linear blocks relations queue a ticket without creating its checkout. Each prerequisite needs completed Linear status and a confirmed merge into main. For prerequisites outside this checkout's records, the runner looks for one merged same-repository PR from feature/KEY. Missing evidence, failed prerequisites and cycles leave tickets waiting. Correct the upstream issue and resume. Confirming a merge through the wrapper automatically rechecks queued dependents, fetches main and verifies merge ancestry before creating their worktrees. Resume a waiting ticket after an external merge.
+Incoming Linear blocks relations queue a ticket without creating its checkout. Each prerequisite needs completed Linear status and a confirmed merge into the published target. For prerequisites outside this checkout's records, the runner looks for one merged same-repository PR from feature/KEY. Missing evidence, failed prerequisites and cycles leave tickets waiting. Correct the upstream issue and resume. Confirming a merge through the wrapper automatically rechecks queued dependents, fetches the target and verifies merge ancestry before creating their worktrees. Resume a waiting ticket after an external merge.
 
 Review the printed brief, cited specifications, additional dependencies and blockers. The human selects a tier for the full printed version. The selection approves operations within that tier and starts execution. Use revision for changed requirements, scope, criteria, or material evidence. Rejection ends the run.
 
@@ -117,9 +115,9 @@ python workflow/run.py reject EX-1
 python workflow/run.py resume EX-1
 ```
 
-Approval launches implementation and verification in separate sessions. The runner renders delivery from the verified evidence. The wrapper keeps Ready for AI through review. After approval it rechecks the brief, assignment, status and blocking issues, then confirms In Progress before starting implementation. It records Done only after confirming a matching GitHub merge. Configure these exact Linear state names. A pending transition is saved before each update so resume can reconcile a lost response. It refuses external status changes except for verified completion described above. Run resume after CI updates or merge. There is no background watcher. Manual review is the default.
+Approval launches implementation and verification in separate sessions. The runner renders delivery from the verified evidence. The wrapper keeps the project's ready state through review. After approval it rechecks the brief, assignment, status and blocking issues, then confirms the started state before implementation. It records completion only after confirming a matching GitHub merge. Configured projects use the published Linear states. The npm defaults are Ready for AI, In Progress and Done. A pending transition is saved before each update so resume can reconcile a lost response. It refuses external status changes except for verified completion described above. Run resume after CI updates or merge. There is no background watcher. Manual review is the default.
 
-The version covers the ticket, merge mode, revision number, brief text and acceptance IDs. Verification must supply an actual result and a successful recorded command for each ID. Review the report against the transcript for test relevance and completeness. Read-only verification stops if required tests cannot run under sandbox restrictions.
+Review the versioned brief, acceptance IDs, planned scope and evidence for each criterion. For configured projects follow [configured Guarded verification](#configured-guarded-verification). The tier comparison below describes the legacy npm profile.
 
 ## Verification tiers
 

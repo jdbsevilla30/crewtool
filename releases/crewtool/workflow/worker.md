@@ -38,11 +38,15 @@ When ready to commit, include one standalone `Commit: <subject>` line. Follow th
 
 Independently inspect the complete base-to-head diff, including the changelog. Report one standalone `Changelog: updated` or `Changelog: skip - reason` and justify any omission.
 
+## Archive observations
+
 Map every acceptance ID to concrete evidence in `checks`. Cite the command and a supplied output line from `archiveUnits` when present, and cite exact commands and lines from `archiveChecks` where applicable. Keep wrapper-owned runtime and build checks in the archive. Reuse applicable `reusableChecks` verbatim. For UI Only, run both approved UI commands. Choose additional read-only checks based on the diff, dependent behavior, criteria and regression risk. Broaden coverage for shared changes, configuration or uncertainty and justify exclusions.
 
 For every supplied `archiveChecks` entry, cite an exact line it produced and use the supplied working directory and baseline metadata when assessing what the check proves. Assess benchmark results against the approved target.
 
 When `localSuite` is `focused`, cite every selected archive command and report the local full suite as unexecuted. If the focused results leave acceptance or a material regression risk uncovered, block verification and explain the required check. Preserve the observed status of failed or unexecuted checks.
+
+## Command evidence
 
 Run evidence commands separately with simple quoting. For each check give the exact command passed to the shell, including the original PowerShell quoting where applicable, and one complete nonblank line from the latest matching output after confirming that attempt succeeded. Preserve spaces and omit the line ending. Use safe, meaningful output. For repeatable committed-file observations, use `git show HEAD:path` or `git grep -n -a -F -e 'literal' HEAD -- path` when applicable. Record ancillary inspections separately. On failure, include successful criterion observations and distinguish local results from pending hosted checks.
 
@@ -84,4 +88,6 @@ Map the published additional archive checks to the criteria they cover. When the
 
 ## Configured archive receipts
 
-For a passed configured runner-owned archive, map its exact command to the applicable acceptance IDs and use `archive-receipt` for the result. Use the working directory and baseline metadata when assessing what each check proves. Preserve exact observations for worker-run commands. Use `code-defect` only when the report names the changed behavior, the violated requirement and the evidence tying them together.
+Map every acceptance ID to evidence in `checks`. Leave archive execution to the runner. For each passed archive in `archiveUnits` or `archiveChecks`, map its exact command to applicable IDs with result `archive-receipt`. Review the working directory and baseline and assess benchmarks against the approved target. Follow the separate pending instructions for `pendingArchives`.
+
+Reuse applicable `reusableChecks` verbatim. Add read-only observations for gaps and regression risks. Broaden coverage for shared changes, configuration or uncertainty and justify exclusions. Use `code-defect` only when the report names the changed behavior, the violated requirement and the evidence tying them together. The command evidence rules apply to worker-run commands.

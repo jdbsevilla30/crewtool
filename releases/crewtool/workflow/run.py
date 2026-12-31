@@ -872,8 +872,14 @@ def phase_instructions(base, profile, phase, *, draft=False, revision=False, rew
         selected.append("Commit report")
     if phase == "planning" and revision:
         selected.append("Revision")
-    if phase == "verification" and rewrite:
-        selected.append("Rewritten history")
+    if phase == "verification":
+        # Older pinned workers keep all evidence rules in Verification.
+        if profile or legacy or "Command evidence" in sections or "Archive observations" in sections:
+            selected.append("Configured archive receipts" if profile == project.PROFILE and not rewrite
+                            else "Archive observations")
+            selected.append("Command evidence")
+        if rewrite:
+            selected.append("Rewritten history")
     require(len(sections) == len(blocks) and all(sections.get(name, "").strip() for name in selected),
             "Worker instructions have a missing, empty or repeated section")
     guidance = [sections[name].strip() for name in selected]
@@ -1526,11 +1532,6 @@ def session(folder, s, t, brief, *, draft=None, units=None, supplements=(), task
                                             supplements=supplements, defer_archives=defer_archives)
     if defer_archives:
         instructions += "\n\n" + deferred_review_guidance()
-    if phase == "verification" and crewtool_profile() == project.PROFILE and not s.get("rewrite"):
-        guidance = re.search(r"^## Configured archive receipts\n([\s\S]*?)(?=^## |\Z)",
-                             packaged_worker_text(), re.M)
-        require(guidance, "Missing configured archive receipt instructions")
-        instructions += "\n\n" + guidance[1].strip()
     if s.get("rewrite"):
         require(phase == "verification" and recovery_evidence, "Missing evidence for recovery review")
         job["rewrite"].update(recovery_evidence)
