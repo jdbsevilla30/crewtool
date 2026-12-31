@@ -34,7 +34,8 @@ def load_tests(loader, tests, pattern):
     if pattern == "test_run.py":
         import test_project
         import test_roster
-        for module in (test_project, test_roster):
+        import test_routing
+        for module in (test_project, test_roster, test_routing):
             tests.addTests(loader.loadTestsFromModule(module))
     return tests
 
@@ -253,7 +254,7 @@ class InstructionOwnership(unittest.TestCase):
 
 class ConfiguredRuntimeTests(unittest.TestCase):
     def test_configured_runner_uses_guarded_routes_and_archived_evidence(self):
-        self.run_configured_ticket()
+        self.run_configured_ticket(advanced_review=True)
 
     def test_delivery_summary_override_does_not_start_another_worker(self):
         self.run_configured_ticket(summary_route=True)
@@ -277,7 +278,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
         self.run_configured_ticket(interrupted_push=True)
 
     def run_configured_ticket(self, *, replan=False, scenario="normal", baseline=False, additional=False,
-                              interrupted_push=False, summary_route=False):
+                              interrupted_push=False, summary_route=False, advanced_review=False):
         implementation_blocked = replan
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -326,7 +327,10 @@ class ConfiguredRuntimeTests(unittest.TestCase):
         w.git("clone", "--bare", ".", str(remote))
         w.git("remote", "add", "origin", str(remote))
         route = root / "routes.json"
-        route.write_text(json.dumps({"tasks": {"delivery-summary": {}}} if summary_route else {}))
+        tasks = {"delivery-summary": {}} if summary_route else {}
+        if advanced_review:
+            tasks["verification-review"] = {"minimum": "advanced"}
+        route.write_text(json.dumps({"tasks": tasks}))
         key = "EX-7"
         states = [dict(name=name, type=kind, id=kind)
                   for name, kind in zip(config["linearStates"], ("unstarted", "started", "completed"))]
@@ -565,6 +569,11 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 target = base
             state = scheduler.read(folder)
             self.assertEqual(phases, expected_phases)
+            if advanced_review:
+                self.assertEqual([entry["routingTier"] for entry in state["sessions"]],
+                                 ["standard", "standard", "advanced"])
+                self.assertEqual(w.selection(state), "guarded")
+                self.assertFalse(state["auto"])
             if summary_route:
                 self.assertEqual([entry["phase"] for entry in state["sessions"]], phases)
                 self.assertNotIn("deliveryWarning", state)

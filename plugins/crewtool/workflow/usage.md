@@ -88,7 +88,7 @@ python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" workflow prefligh
 
 Omitting `--target` selects `main`. The launcher reads the published target and pins its verification contract in the ticket. Changes to the selected target, manifest, guidance or workflow stop an active run. Keep those files and archive attributes under separate review.
 
-Configured projects use host model routes from `~/.crewtool/routing.json` or an absolute `CREWTOOL_ROUTING_FILE` outside the worktree. With no file, the runner selects the packaged Codex defaults. Check the route and provider login if a launch fails. Model launch budgets apply alongside the existing stage limits. Correct the reported cause before using the named retry. The npm checks and optional auto-merge instructions below apply only to profiles that support them.
+Configured projects use host model routes from `~/.crewtool/routing.json` or an absolute `CREWTOOL_ROUTING_FILE` outside the worktree. Reviews start at Standard unless risk signals or a task minimum require Advanced. See [Model routing](model-routing.md) for a working configuration example, provider login checks, launch budgets and recovery. Delivery runs without a model. Configured projects retain Guarded verification and manual merge. The npm checks and optional auto-merge instructions below apply only to profiles that support them.
 
 ## Human controls
 
@@ -254,7 +254,7 @@ Run `python -B workflow/profile_workflow.py --repeat 2` from the plugin director
 
 ### Windows verification
 
-Before each model session the wrapper runs a read-only sandbox probe for a tracked skill, Git access and the assigned repository root. The Windows child uses the unelevated sandbox explicitly. Only an implementation session creating edits receives workspace write access. If the probe fails, check the native Codex executable, Git and the reported checkout path. Resume after restoring access.
+For configured projects, Codex checks the assigned repository root with a read-only Git probe and uses the unelevated Windows sandbox. Claude Code checks its version and required flags and uses restricted file tools. The legacy Codex preflight also checks a tracked skill. Only implementation sessions creating or repairing edits receive write access. If a probe fails, check the selected native executable, its capabilities and the reported checkout path. Resume after restoring access.
 
 Windows workspace-write uses a restricted token. The app deliberately creates protected directories with an ACL granting access only to the current user. The restricted process can create and inspect the directory but cannot write a child file through that ACL. Keep the ACL intact and run private-storage tests in the wrapper's credential-filtered host archive. The archive uses the normal runner account, an isolated temporary directory and fixed commands on the exact reviewed commit. No model session gets host access.
 
