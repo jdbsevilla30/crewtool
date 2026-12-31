@@ -182,7 +182,9 @@ class InstructionOwnership(unittest.TestCase):
             self.assertNotIn("resume KEY", prompt)
 
     def test_packaged_npm_planning_reuses_previous_receipt_only_for_matching_instructions(self):
-        for profile, previous in (("guarded-npm", w.PREVIOUS_NPM_PLAN), ("legacy", w.PREVIOUS_LEGACY_PLAN)):
+        # Legacy skill and usage digest before the routing documentation changed (3452a35).
+        legacy = "10ede705f1655e029d8784b83792260ec401a781838e5d93f6918f7251a8ac2d"
+        for profile, previous in (("guarded-npm", w.PREVIOUS_NPM_PLAN), ("legacy", legacy)):
             state = dict(self.state, phase="planning")
             producer = ["planning-review", w.PLANNING_REVIEW_CONTRACT]
             ledger = w.stages.Recovery(None, state, lambda *_: None, str)
@@ -196,6 +198,34 @@ class InstructionOwnership(unittest.TestCase):
                         "Recommend an eligible tier", "Different planning instructions")):
                     self.assertNotEqual(w.stage_input(state, "host", None, producer=producer), old)
                 self.clear_cache()
+
+    def test_legacy_reviews_from_integrated_base(self):
+        # Frozen stage_input checksums from 5599148b for self.state and the extras below.
+        # Archive tests have no Git history and must not derive receipts from the new runner.
+        cases = (
+            ("planning", (None,), "434351b3c49d0a68c71d20c71129748695f28033f1f5e59444e9ee9444329035"),
+            ("planning", ("feedback",), "2042610c5d04289eb9e588996309c4d0459c8662ec49e0d605d7911cd8c7bbaf"),
+            ("implementation", (None, []), "da586a1602e9e5e1597eace532e37a912f6be38c111043e874314698da8566da"),
+            ("implementation", ("draft", []), "ece737258720943b6bfa1e6f667d1c08855049ccba95a1012df12459fe4aefc2"),
+            ("verification", (None, ["units"]), "b2948a6348e1337078f1e156fb7591bcb5e3db4553affe803ab376d040c49078"),
+        )
+        for phase, extra, fingerprint in cases:
+            with self.subTest(phase=phase, extra=extra), patch.object(w, "crewtool_profile", return_value="legacy"):
+                draft = extra[0] == "draft"
+                name = "draft-review" if draft else phase + "-review"
+                producer = ["planning-review", w.PLANNING_REVIEW_CONTRACT] if phase == "planning" else None
+                record = dict(input=fingerprint, status="completed", result="saved",
+                              resultDigest=w.stages.checksum("saved"))
+                state = dict(self.state, phase=phase, stages={name: record})
+                if extra[0] == "feedback":
+                    state["revisionFrom"] = {"phase": "review"}
+                ledger = w.stages.Recovery(None, state, lambda *_: None, str)
+                inputs = w.stage_input(state, "host", *extra, producer=producer, draft=draft)
+                self.assertEqual(ledger.run(name, inputs, self.fail), "saved")
+                with patch.object(w, "packaged_worker_text", return_value=self.worker.replace(
+                        "## Common", "## Common\nChanged rule")):
+                    changed = w.stage_input(state, "host", *extra, producer=producer, draft=draft)
+                    self.assertIsNone(ledger.completed(name, changed))
 
     def test_only_active_guidance_invalidates_saved_review(self):
         state = self.state

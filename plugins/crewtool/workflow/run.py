@@ -3080,27 +3080,35 @@ def reviewed_draft(s):
 # only for the matching active text and the original producer, never for new runs.
 PREVIOUS_RUNNER = "c77ae1d54fd1eea16c1ad30de91c19174f515f28725e6725a2fe26ceb57aa0bb"
 PREVIOUS_WORKER = "56566f6374be6e1b573c4c0a882d8a2bd449252c6c7ef88bdf87041b0f36d86e"
-PREVIOUS_LEGACY_PLAN = "10ede705f1655e029d8784b83792260ec401a781838e5d93f6918f7251a8ac2d"
-PREVIOUS_LEGACY_EDIT = "2f8cc0fbe1b0b8a7bac8d3ee1259f6e98ca3ca487e18dc180645596d714566aa"
+# The legacy usage guide changed between 3452a35 and 5599148b. Both used
+# the same runner and skills, but each receipt included the entire guide.
+PREVIOUS_LEGACY_PLAN = (
+    "10ede705f1655e029d8784b83792260ec401a781838e5d93f6918f7251a8ac2d",
+    "1b0f76136af14cacb742b91a97f1b5df600a0b4600ab15a2566f14d2d13f349c",
+)
+PREVIOUS_LEGACY_EDIT = (
+    "2f8cc0fbe1b0b8a7bac8d3ee1259f6e98ca3ca487e18dc180645596d714566aa",
+    "3729373333d4b0d2e9eec7ccfa9af31752911102a5954432a929c0351149100e",
+)
 PREVIOUS_NPM_PLAN = "66c8d06497bb2b180d8da0a69b01cd2003d445325131cc0ec3c9e778b9d46a6b"
 PREVIOUS_NPM_EDIT = "88dd8c9c76a1e7b51e8567f22a9d771601939f3f145b1308eaa1bb4dc6187a75"
 PREVIOUS_GUIDANCE = {
-    "a360980d2579afa508423b1da8b9dd0ef4e209c40374b317068071c92afe978c": PREVIOUS_WORKER,  # plan
-    "947874f6d98ed96666f99bd0a7a5ccb8f4fcfe7350423b2c6f59e923232f2516": PREVIOUS_WORKER,  # revision
-    "69deeba277378975fe4f5c09cc76db5b85d514c45ed4a125f3ca5a12b8360450": PREVIOUS_WORKER,  # edit
-    "82a520d12c781e2be776199fcb3b49ccf181e9cee0f72f2c7b2f0163d568ae6c": PREVIOUS_WORKER,  # draft
-    "bf94946b24ecf9c97bb870f984c16dce6c0b2ac10b0c9d0a591c1083fd40b9ec": PREVIOUS_WORKER,  # verify
+    "a360980d2579afa508423b1da8b9dd0ef4e209c40374b317068071c92afe978c": (PREVIOUS_WORKER,),  # plan
+    "947874f6d98ed96666f99bd0a7a5ccb8f4fcfe7350423b2c6f59e923232f2516": (PREVIOUS_WORKER,),  # revision
+    "69deeba277378975fe4f5c09cc76db5b85d514c45ed4a125f3ca5a12b8360450": (PREVIOUS_WORKER,),  # edit
+    "82a520d12c781e2be776199fcb3b49ccf181e9cee0f72f2c7b2f0163d568ae6c": (PREVIOUS_WORKER,),  # draft
+    "bf94946b24ecf9c97bb870f984c16dce6c0b2ac10b0c9d0a591c1083fd40b9ec": (PREVIOUS_WORKER,),  # verify
     # Active npm text -> original packaged skill and usage file.
     "87028beea971bffb43e87542d73cac08e24d2cc32b0b572c75659385091851be": PREVIOUS_LEGACY_PLAN,
     "097270817c18dd846957cf83b9a9c1fbdedf6467b9455ea5f4bf46caa89cfd0a": PREVIOUS_LEGACY_PLAN,
     "07546813627954fbecc30eceb719771699542958514683b8d452316b5bd84f70": PREVIOUS_LEGACY_EDIT,
     "d565f36554158af201b3b5814d027cf90c9a7822f862f687b2df2260ef97e843": PREVIOUS_LEGACY_EDIT,
     "318286e8135a387f22da76dc557aefae6f71a202f624694aa1f545d6ae11a179": PREVIOUS_LEGACY_EDIT,
-    "deaed4ba801c7085d40869ec5d5d5621eb610ceb184b1b8c3afd862005f7ab08": PREVIOUS_NPM_PLAN,
-    "a5e09c6feb788d2e72d95c4df0abddecbfe1e67c82fd274f477878bab10f987b": PREVIOUS_NPM_PLAN,
-    "8ab22c68235ac2ca5bdea769ddd9ea67409cff365783680d1a103d228f4ef682": PREVIOUS_NPM_EDIT,
-    "63530da3133f4c055f4ea7093302e44d9fb9dc2f1a5ebd266a18bb3b7d5a93f9": PREVIOUS_NPM_EDIT,
-    "13e2c26fb5c1ceddccad16035d4120175d3515523776872f906a11aa5f1f270e": PREVIOUS_NPM_EDIT,
+    "deaed4ba801c7085d40869ec5d5d5621eb610ceb184b1b8c3afd862005f7ab08": (PREVIOUS_NPM_PLAN,),
+    "a5e09c6feb788d2e72d95c4df0abddecbfe1e67c82fd274f477878bab10f987b": (PREVIOUS_NPM_PLAN,),
+    "8ab22c68235ac2ca5bdea769ddd9ea67409cff365783680d1a103d228f4ef682": (PREVIOUS_NPM_EDIT,),
+    "63530da3133f4c055f4ea7093302e44d9fb9dc2f1a5ebd266a18bb3b7d5a93f9": (PREVIOUS_NPM_EDIT,),
+    "13e2c26fb5c1ceddccad16035d4120175d3515523776872f906a11aa5f1f270e": (PREVIOUS_NPM_EDIT,),
 }
 
 
@@ -3127,8 +3135,7 @@ def stage_input(s, environment, *extra, producer=None, draft=False, worker=True)
         name = "draft-review" if draft else s["phase"] + "-review"
         if s["phase"] == "implementation" and s.get("repairDraft"):
             name = "draft-repair"
-        previous = PREVIOUS_GUIDANCE.get(guidance)
-        if previous:
+        for previous in PREVIOUS_GUIDANCE.get(guidance, ()):
             prior = [*common, previous_producer, environment, *extra, previous, *tail]
             if stages.completed_stage(s, name, prior):
                 return prior

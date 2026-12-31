@@ -157,7 +157,8 @@ class CrewtoolTests(unittest.TestCase):
         self.command("enable", "--profile", "configured", "--target", "trunk")
         pin = next((Path.home() / ".crewtool/repositories").glob("*.json"))
         enrolled = json.loads(pin.read_text(encoding="utf8"))
-        previous = next(iter(crewtool.COMPATIBLE_INSTALLS))
+        # Development install_digest at 5599148b, independent of the candidate's allowlist.
+        previous = "d971dde13a45a0005837ce5b5736cee0f8abde6c68a0b260e63c0f271ddae9c6"
         crewtool.save(pin, dict(enrolled, install=previous))
         self.command("info")
         with self.assertRaisesRegex(ValueError, "Existing package pin differs"):
