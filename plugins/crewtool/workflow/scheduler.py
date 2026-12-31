@@ -53,7 +53,7 @@ def queued(folder, a, s):
         w.require(not getattr(a, "auto_merge", False) and not s.get("auto"),
                   "The configured profile requires manual merge")
     else:
-        w.eligible(t, "Ready for AI", a.key, intake=True)
+        ready = w.check_intake(t, a.key, None)
     deps = dependencies(t)
     for key in deps:
         valid(key)
@@ -64,8 +64,9 @@ def queued(folder, a, s):
     base = w.fetch_main(folder)
     if getattr(a, "launcher_base", None) and base != a.launcher_base:
         w.require_published_launcher(base)
-    config = w.project_config(base) if configured else None
-    ready = w.check_intake(t, a.key, config) if config else "Ready for AI"
+    if configured:
+        config = w.project_config(base)
+        ready = w.check_intake(t, a.key, config)
     if s.get("target"):
         w.require(s["target"] == target, "Queued target changed")
     s.update(target=target)
@@ -118,7 +119,7 @@ def queued(folder, a, s):
     s.update(phase="creating", worktree=str(tree), base=base, head=base,
              target=target, branch=branch, status=ready, inputs=w.fingerprint(t),
              approval=None, revision=0, sessions=[], transitions=[])
-    if config:
+    if configured:
         s["project"] = config.digest
     w.save(folder, s)
 

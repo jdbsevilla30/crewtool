@@ -154,12 +154,20 @@ def main(argv=None):
         save(path, record)
         print(f"Enabled {remote} locally with {args.profile}")
         if args.profile == "configured":
-            print("For the first ticket, add an unstarted workflow status in Linear or choose an existing one. "
-                  "Publish its name in .crewtool/project.json under linearStates, "
-                  "then run workflow preflight KEY.")
+            print(f"Run workflow preflight to see the ready status published on origin/{target}.\n"
+                  "Reuse the first linearStates entry in .crewtool/project.json (default 'Ready for AI'). "
+                  "To set or change it, choose an existing unstarted status on the ticket's Linear team "
+                  "or add one. A label cannot satisfy this check. "
+                  "Publish the exact name as the first entry, keeping the started and completed names.\n"
+                  "Assign a ticket, move it to that status and run workflow preflight KEY.")
         return 0
     if not path.is_file():
-        raise ValueError("This checkout needs personal opt-in. Run Crewtool enable with the intended profile.")
+        command = f'python -B "{PACKAGE / "crewtool.py"}" --repo "{repo}"'
+        inspect = "" if args.command == "info" else f"Inspect enrollment with {command} info\n"
+        raise ValueError(
+            f"{remote} is not enrolled. Installing Crewtool does not enable a checkout.\n"
+            f"{inspect}For personal opt-in, replace <profile> with the intended profile and run\n"
+            f"{command} enable --profile <profile>")
     record = json.loads(path.read_text(encoding="utf8"))
     profile = profile_name(record["profile"])
     if (record["origin"] != remote or profile not in PROFILES

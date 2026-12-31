@@ -20,12 +20,19 @@ The Codex marketplace installs the compatible release in `releases/crewtool`. Th
 
 ## Choose a repository
 
-These commands work from any directory. Use the installed plugin's `crewtool.py` path in the skills, or run the same script from your local clone.
+Installing Crewtool does not enroll a target checkout. From any directory, inspect the checkout with `info` using the installed plugin's `crewtool.py` path or the script from your local clone.
 
-    python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project enable --profile legacy
     python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project info
+
+An unenrolled checkout reports that personal opt-in is required. Review the [profiles](#profiles) before running `enable --profile <profile>`. For a configured project, publish the [project settings](plugins/crewtool/workflow/usage.md#configured-projects) first. The following example uses the default target `main`. Append `--target trunk` to the enable command for a project published on `trunk`.
+
+    python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project enable --profile configured
     python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project workflow preflight
-    python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project workflow status TEAM-123
+    python -B /absolute/path/to/crewtool/plugins/crewtool/crewtool.py --repo /path/to/project workflow preflight TEAM-123
+
+For the first ticket, choose an existing **unstarted** workflow status on its Linear team or add one. A label with the same name does not count. Publish the exact name as the first `linearStates` entry in `.crewtool/project.json`. Omitting the list uses `Ready for AI`, `In Progress` and `Done`. To change readiness later, replace only the first entry on the published target. An enrolled checkout picks up the change at preflight without another enable.
+
+Bare preflight shows the published ready status. Assign the ticket, move it to that status and replace `TEAM-123` with its key to validate the team mapping and ticket before planning.
 
 Use `disable` to revoke opt-in. The allowlist lives in `~/.crewtool/repositories`, keyed to the local Git common directory. Enabling a worktree opts in its sibling worktrees too. Each entry pins the plugin files and the GitHub origin. For a Crewtool package update, use `info` to inspect the package digests and follow the [local package transition](releases/crewtool/workflow/usage.md#local-package-transition) when offered. The runner reuses ticket state under the target Git common directory.
 

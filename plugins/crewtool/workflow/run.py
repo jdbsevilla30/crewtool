@@ -72,10 +72,11 @@ def ticket(key):
       id identifier title description url state{name type} assignee{id name}
       comments(first:100){nodes{id body} pageInfo{hasNextPage}}
       inverseRelations(first:100){nodes{type issue{identifier state{type}}} pageInfo{hasNextPage}}
-      team{states{nodes{id name type} pageInfo{hasNextPage}}}
+      team{key states{nodes{id name type} pageInfo{hasNextPage}}}
     }}""",
         id=key,
     )["issue"]
+    require((issue.get("team") or {}).get("key"), "Cannot verify the Linear ticket's team. Check team access.")
     for conn in (issue["comments"], issue["inverseRelations"], issue["team"]["states"]):
         require(not conn["pageInfo"]["hasNextPage"], "Incomplete Linear snapshot")
     require(redact(issue["title"]) == issue["title"], "Remove credentials from ticket title")
@@ -99,25 +100,43 @@ def check_intake(t, key, config):
     states = config.states if config else project.LINEAR_STATES
     ready = states[0]
     team = t["team"]
-    team_key = team.get("key") or key.rsplit("-", 1)[0]
+    expected_team = key.rsplit("-", 1)[0]
+    team_key = team.get("key", expected_team)
+    action = f"preflight {key}" if config else f"/project-plan {key}"
+    if t["identifier"] != key or team_key != expected_team:
+        raise stages.StageFailed(
+            f"Expected {key} on team {expected_team} in {ready!r}, "
+            f"received {t['identifier']} on team {team_key}.",
+            category="tracker", recommendation="Check the current Linear ticket key and team", action=action)
+    current = t.get("state") or {}
+    actual = (f"{key} is in {current['name']!r} ({current.get('type', 'unknown')})"
+              if current.get("name") else f"The status of {key} is unavailable")
     required = [(ready, "unstarted")]
     if config:
         required.extend(((states[1], "started"), (states[2], "completed")))
-    action = f"preflight {key}"
     for name, kind in required:
-        matches = [state["type"] for state in team["states"]["nodes"] if state["name"] == name]
-        if matches != [kind]:
-            correction = f"Add or correct the {name!r} workflow status in Linear for team {team_key}"
-            if config:
-                correction += f", or update linearStates in {project.MANIFEST} on the published target"
-            raise stages.StageFailed(
-                f"{team_key} must have exactly one {kind} workflow status named {name!r}. "
-                f"{key} is in {t['state']['name']!r}. A label cannot satisfy the readiness check.",
-                category="tracker", recommendation=correction, action=action)
-    if t["identifier"] == key and t["state"]["name"] != ready:
-        correction = f"Move {key} to {ready!r} in Linear"
+        matches = [state.get("type") or "unknown" for state in team["states"]["nodes"] if state["name"] == name]
+        if matches == [kind]:
+            continue
+        if not matches:
+            reason = "The status is missing. A label cannot satisfy this check."
+            correction = f"Add {name!r} with type {kind} for team {team_key} in Linear"
+        elif len(matches) > 1:
+            reason = f"Found {len(matches)} duplicate statuses ({', '.join(matches)})."
+            correction = f"Rename duplicates so only one {kind} status is named {name!r}"
+        else:
+            reason = f"The status has type {matches[0]!r}."
+            correction = f"Correct the type of {name!r} to {kind} in Linear"
+        if config:
+            correction += f", or update linearStates in {project.MANIFEST} on the published target"
         raise stages.StageFailed(
-            f"{key} is in {t['state']['name']!r}. Team {team_key} requires {ready!r} to start.",
+            f"Team {team_key} must have exactly one {kind} workflow status named {name!r}. "
+            f"{reason} {actual}.", category="tracker", recommendation=correction, action=action)
+    if current.get("name") != ready or current.get("type") != "unstarted":
+        correction = (f"Move {key} to {ready!r} in Linear" if current.get("name") not in (None, ready)
+                      else f"Verify the status of {key} in Linear and retry")
+        raise stages.StageFailed(
+            f"{actual}. Team {team_key} requires the unstarted status {ready!r} to start.",
             category="tracker", recommendation=correction, action=action)
     eligible(t, ready, key, intake=True)
     return ready
@@ -4094,11 +4113,14 @@ def main():
         require(len(a.keys) <= 1 and a.parallel is None and not a.auto_merge and a.retry_stage is None,
                 "Preflight accepts one optional ticket")
         base = launcher_preflight()
+        config = project_config(base) if crewtool_profile() == project.PROFILE else None
+        if config:
+            print(redact(f"Expected ready status on origin/{target_branch()}: {config.states[0]!r} (unstarted)"))
         if a.keys:
             key = a.keys[0]
-            require(crewtool_profile() == project.PROFILE and re.fullmatch(conventions.KEY, key),
+            require(config and re.fullmatch(conventions.KEY, key),
                     "Expected one configured ticket key")
-            check_intake(ticket(key), key, project_config(base))
+            check_intake(ticket(key), key, config)
             print(f"{key} passed Linear intake checks")
         print("Target verification contract checked at" if crewtool_profile()
               else "Published launcher verified at", base)
