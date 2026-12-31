@@ -844,11 +844,15 @@ def packaged_worker_text():
 
 
 @lru_cache(maxsize=32)
-def phase_instructions(base, profile, phase, *, draft=False, revision=False, rewrite=False):
+def phase_guidance(base, profile, phase, *, draft=False, revision=False, rewrite=False):
+    """Return the prompt and the identity of any text supplied by this installation."""
     legacy = ""
+    pinned = False
+    fallback = ""
     if profile or phase == "delivery":
         text = packaged_worker_text()
     elif git("ls-tree", base, "--", WORKER_REFERENCE):
+        pinned = True
         text = git("show", f"{base}:{WORKER_REFERENCE}")
     else:
         text = packaged_worker_text()
@@ -909,9 +913,20 @@ def phase_instructions(base, profile, phase, *, draft=False, revision=False, rew
             match = re.search(r"^## Publication assessment\n([\s\S]*?)(?=^## |\Z)",
                               packaged_worker_text(), re.M)
             assessment = match[1] if match else None
+            fallback = assessment or ""
         require(assessment and assessment.strip(), "Missing publication assessment instructions")
         guidance.append(assessment.strip())
-    return "\n\n".join(guidance) + legacy
+    prompt = "\n\n".join(guidance)
+    # The base already identifies pinned sections, skills and the tier excerpt.
+    editable = fallback.strip() if pinned else prompt
+    return prompt + legacy, digest(editable) if editable else None
+
+
+def phase_instructions(base, profile, phase, *, draft=False, revision=False, rewrite=False):
+    return phase_guidance(base, profile, phase, draft=draft, revision=revision, rewrite=rewrite)[0]
+
+
+phase_instructions.cache_clear = phase_guidance.cache_clear
 
 
 def routing_config():
@@ -3473,14 +3488,20 @@ def implementation_origin(s):
                             s["approval"], s["approvedDecision"], s["inputs"]])
 
 
+def review_guidance(s, profile, draft=False):
+    phase = s["phase"]
+    return phase_guidance(
+        s["base"], profile, phase, draft=draft, revision=phase == "planning" and bool(s.get("revisionFrom")),
+        rewrite=bool(s.get("rewrite")))[1]
+
+
 def stage_input(s, environment, *extra, producer, draft=False, previous_guidance=None):
     profile = crewtool_profile()
+    guidance = previous_guidance or review_guidance(s, profile, draft)
     if profile:
-        phase = s["phase"]
-        guidance = previous_guidance or digest(phase_instructions(
-            s["base"], profile, phase, draft=draft, revision=phase == "planning" and bool(s.get("revisionFrom")),
-            rewrite=bool(s.get("rewrite"))))
         extra = (*extra, profile, guidance)
+    elif guidance:
+        extra = (*extra, guidance)
     return [s["key"], s["base"], s["head"], s.get("approval"), s.get("approvedDecision"),
             s["inputs"], s["revision"], s.get("implementation"), s.get("verification"),
             producer, environment, *extra]
@@ -3494,6 +3515,18 @@ def gate_input(s, name, environment, *extra):
 
 PLANNING_REVIEW_CONTRACT = 2
 WORKER_REVIEW_CONTRACT = 3
+# Only these active planning and revision sections can reuse older planning contracts.
+# Missing native workers use the same packaged sections as the legacy profile.
+COMPATIBLE_PLANNING_GUIDANCE = {
+    "legacy": (
+        "c75304abd9f5e0870b248232c0aa912464067021d7e92004c93ec410b2a8b709",
+        "aef680aa04615068fb3ee06cf80bd302ada4ca980afc5b0efe188d731ceaed70",
+    ),
+    "guarded-npm": (
+        "9a9044098db5a258aa87d4d2870c64aee719dac55ef3033a1e114529c793483a",
+        "2d9b6300f18c826cb7729b48f97f9936e7b8714f3b94ee38b67f2b7193157bd1",
+    ),
+}
 # Guidance fingerprints for compatible planning receipts before context projection.
 PREVIOUS_PLANNING_GUIDANCE = (
     "089a115c224e58924f90195f35535d3325c8ef31ce730d0ba181337cbbbff602",
@@ -3538,15 +3571,25 @@ def planning_review(folder, s, t, brief, recovery):
     if record.get("status") == "completed":
         # Compatibility checks compare saved fingerprints only. They never load old prompts.
         profile = crewtool_profile()
-        if profile:
-            previous = PREVIOUS_PLANNING_GUIDANCE[bool(s.get("revisionFrom"))]
+        revision = bool(s.get("revisionFrom"))
+        compatible = COMPATIBLE_PLANNING_GUIDANCE.get(profile or "legacy")
+        matches = compatible and review_guidance(s, profile) == compatible[revision]
+        if profile and matches:
+            previous = PREVIOUS_PLANNING_GUIDANCE[revision]
             candidates.append(stage_input(s, environment, s.get("feedback"),
                                           producer=["planning-review", PLANNING_REVIEW_CONTRACT],
                                           previous_guidance=previous))
-        guidance = PREVIOUS_PACKAGED_PLANNING.get(profile, ()) if profile else (None,)
+        guidance = PREVIOUS_PACKAGED_PLANNING.get(profile, ()) if matches else ()
         for producer in (["planning-review", 1], *PRIOR_PLANNING_PRODUCERS):
-            candidates.extend(stage_input(s, environment, s.get("feedback"), producer=producer,
-                                          previous_guidance=source) for source in guidance)
+            if not profile:
+                prior = stage_input(s, environment, s.get("feedback"), producer=producer)
+                candidates.append(prior)
+                if matches:
+                    # Older native producers recorded no packaged fallback fingerprint.
+                    candidates.append(prior[:-1])
+            else:
+                candidates.extend(stage_input(s, environment, s.get("feedback"), producer=producer,
+                                              previous_guidance=source) for source in guidance)
     for candidate in candidates:
         cached = recovery.completed("planning-review", candidate)
         if cached:

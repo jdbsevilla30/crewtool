@@ -161,6 +161,76 @@ class InstructionOwnership(unittest.TestCase):
             self.assertIn("Tier rule", prompt)
             self.assertNotIn("Operator steps", prompt)
 
+    def test_native_planning_recovery_requires_matching_active_sections(self):
+        result = dict(ok=True, report="AC1", criteria=["AC1"], paths=["edit.txt"],
+                      impact="logic", reason="Fixture", units=True, hosted=False, render="", interaction="")
+        for revision in (False, True):
+            for historical in (False, True):
+                state = dict(self.state, phase="planning")
+                if revision:
+                    state.update(revisionFrom={"phase": "review"}, feedback="revise", plan={})
+                ledger = w.stages.Recovery(None, state, lambda *_: None, str)
+                with (self.subTest(revision=revision, historical=historical),
+                      patch.object(w, "crewtool_profile", return_value=None),
+                      patch.object(w, "agent_environment", return_value="host") as environment,
+                      patch.object(w, "packaged_worker_text", return_value=self.worker) as source,
+                      patch.object(w, "session", return_value=result) as session):
+                    def plan():
+                        return w.planning_review(None, state, {}, "", ledger)
+
+                    if historical:
+                        # Frozen native layout before the packaged digest was added.
+                        old = ["EX-1", "base", "head", "version", None, "ticket", 1, None, None,
+                               w.PRIOR_PLANNING_PRODUCERS[0], "host", state.get("feedback")]
+                        ledger.run("planning-review", old, lambda: result)
+                    else:
+                        self.assertEqual(plan(), result)
+                        session.assert_called_once()
+                        session.reset_mock()
+                    inactive = "Implementation" if revision else "Revision"
+                    source.return_value = self.worker.replace("## " + inactive, "## " + inactive + "\nUnused")
+                    self.assertEqual(plan(), result)
+                    session.assert_not_called()
+                    record = state["stages"]["planning-review"]
+                    record["result"] = {}
+                    with self.assertRaisesRegex(w.stages.StageFailed, "stored evidence changed"):
+                        plan()
+                    record["result"] = result
+                    active = "Revision" if revision else "Npm planning"
+                    source.return_value = self.worker.replace("## " + active, "## " + active + "\nNew rule")
+                    session.return_value = dict(result, report="AC1 updated")
+                    self.assertEqual(plan()["report"], "AC1 updated")
+                    session.assert_called_once()
+                    environment.return_value = "other"
+                    plan()
+                    self.assertEqual(session.call_count, 2)
+
+    def test_native_completed_reviews_track_only_selected_worker_text(self):
+        for name, active, inactive in (
+            ("implementation-review", "Implementation", "Npm draft review"),
+            ("draft-review", "Npm draft review", "Implementation"),
+            ("draft-repair", "Implementation", "Npm draft review"),
+            ("verification-review", "Npm verification", "Publication assessment"),
+        ):
+            phase = "verification" if name == "verification-review" else "implementation"
+            state = dict(self.state, phase=phase, repairDraft=name == "draft-repair")
+            draft = name == "draft-review"
+            extra = ("seal" if name.startswith("draft") else None, [])
+            ledger = w.stages.Recovery(None, state, lambda *_: None, str)
+            with (self.subTest(stage=name), patch.object(w, "crewtool_profile", return_value=None),
+                  patch.object(w, "packaged_worker_text", return_value=self.worker) as source):
+                def inputs():
+                    return w.stage_input(state, "host", *extra, draft=draft)
+
+                gate = w.stage_input(state, "host", worker=False)
+                ledger.run(name, inputs(), lambda: "saved")
+                source.return_value = self.worker.replace("## " + inactive, "## " + inactive + "\nUnused")
+                self.assertEqual(ledger.run(name, inputs(), self.fail), "saved")
+                source.return_value = self.worker.replace("## " + active, "## " + active + "\nNew rule")
+                self.assertIsNone(ledger.completed(name, inputs()))
+                self.assertEqual(ledger.run(name, inputs(), lambda: "fresh"), "fresh")
+                self.assertEqual(w.stage_input(state, "host", worker=False), gate)
+
     def test_packaged_npm_skips_operator_skills_and_procedures(self):
         with (patch.object(w, "git", side_effect=AssertionError("unexpected native lookup")),
               patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read):
@@ -255,7 +325,7 @@ class InstructionOwnership(unittest.TestCase):
             text = original(path, *args, **kwargs)
             return text + "\nNew operator step" if path.name in ("usage.md", "SKILL.md") else text
 
-        for profile in ("configured", "legacy", "guarded-npm"):
+        for profile in (None, "configured", "legacy", "guarded-npm"):
             state = dict(self.state)
             ledger = w.stages.Recovery(None, state, lambda *_: None, str)
             with (self.subTest(profile=profile), patch.object(w, "crewtool_profile", return_value=profile),

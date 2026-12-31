@@ -3092,6 +3092,11 @@ PREVIOUS_LEGACY_EDIT = (
 )
 PREVIOUS_NPM_PLAN = "66c8d06497bb2b180d8da0a69b01cd2003d445325131cc0ec3c9e778b9d46a6b"
 PREVIOUS_NPM_EDIT = "88dd8c9c76a1e7b51e8567f22a9d771601939f3f145b1308eaa1bb4dc6187a75"
+# Native planning uses the legacy npm sections plus immutable checkout text.
+NATIVE_PLANNING_GUIDANCE = (
+    "87028beea971bffb43e87542d73cac08e24d2cc32b0b572c75659385091851be",
+    "097270817c18dd846957cf83b9a9c1fbdedf6467b9455ea5f4bf46caa89cfd0a",
+)
 PREVIOUS_GUIDANCE = {
     "a360980d2579afa508423b1da8b9dd0ef4e209c40374b317068071c92afe978c": (PREVIOUS_WORKER,),  # plan
     "947874f6d98ed96666f99bd0a7a5ccb8f4fcfe7350423b2c6f59e923232f2516": (PREVIOUS_WORKER,),  # revision
@@ -3099,8 +3104,8 @@ PREVIOUS_GUIDANCE = {
     "82a520d12c781e2be776199fcb3b49ccf181e9cee0f72f2c7b2f0163d568ae6c": (PREVIOUS_WORKER,),  # draft
     "bf94946b24ecf9c97bb870f984c16dce6c0b2ac10b0c9d0a591c1083fd40b9ec": (PREVIOUS_WORKER,),  # verify
     # Active npm text -> original packaged skill and usage file.
-    "87028beea971bffb43e87542d73cac08e24d2cc32b0b572c75659385091851be": PREVIOUS_LEGACY_PLAN,
-    "097270817c18dd846957cf83b9a9c1fbdedf6467b9455ea5f4bf46caa89cfd0a": PREVIOUS_LEGACY_PLAN,
+    NATIVE_PLANNING_GUIDANCE[0]: PREVIOUS_LEGACY_PLAN,
+    NATIVE_PLANNING_GUIDANCE[1]: PREVIOUS_LEGACY_PLAN,
     "07546813627954fbecc30eceb719771699542958514683b8d452316b5bd84f70": PREVIOUS_LEGACY_EDIT,
     "d565f36554158af201b3b5814d027cf90c9a7822f862f687b2df2260ef97e843": PREVIOUS_LEGACY_EDIT,
     "318286e8135a387f22da76dc557aefae6f71a202f624694aa1f545d6ae11a179": PREVIOUS_LEGACY_EDIT,
@@ -3129,13 +3134,20 @@ def stage_input(s, environment, *extra, producer=None, draft=False, worker=True)
                                                 for module in (implementation, project, providers, routing)]]
     elif profile:
         extra = (*extra, profile)
-    if profile and worker:
-        # The configured project digest above already covers published guidance.
+    if worker:
+        # The base pins native skills and tier text. All profiles also use packaged sections.
         guidance = digest("\n\n".join(worker_sections(profile, s["phase"], draft, bool(s.get("revisionFrom")))))
         name = "draft-review" if draft else s["phase"] + "-review"
         if s["phase"] == "implementation" and s.get("repairDraft"):
             name = "draft-repair"
-        for previous in PREVIOUS_GUIDANCE.get(guidance, ()):
+        # Accept a native receipt without a guidance field only for these historical planners.
+        if (not profile and name == "planning-review" and producer in PRIOR_PLANNING_PRODUCERS
+                and guidance == NATIVE_PLANNING_GUIDANCE[bool(s.get("revisionFrom"))]):
+            prior = [*common, producer, environment, *extra]
+            if stages.completed_stage(s, name, prior):
+                return prior
+        compatible = PREVIOUS_GUIDANCE.get(guidance, ()) if profile else ()
+        for previous in compatible:
             prior = [*common, previous_producer, environment, *extra, previous, *tail]
             if stages.completed_stage(s, name, prior):
                 return prior
