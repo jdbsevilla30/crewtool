@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -121,6 +122,8 @@ class Routing(unittest.TestCase):
             result, commands, log = self.route()
         args = self.events[0]
         self.assertEqual(args[0], "fixture-claude")
+        self.assertEqual(args[args.index("--model") + 1], "sonnet")
+        self.assertEqual(args[args.index("--effort") + 1], "medium")
         self.assertEqual(args[args.index("--tools") + 1], "Read,Glob,Grep")
         self.assertIn("--restricted", args)
         self.assertNotIn("--resume", args)
@@ -175,7 +178,7 @@ class Routing(unittest.TestCase):
         self.assertTrue(permissions["blockWritesOutsideWorkingDirectories"])
         self.assertTrue(permissions["denyInsteadOfPrompting"])
 
-    def test_claude_usage_exhaustion_falls_back_only_before_tool_activity(self):
+    def test_claude_usage_exhaustion_falls_back_only_before_worker_activity(self):
         self.claude_config(fallback=True)
         init = dict(type="system", subtype="init", session_id="native")
         exhausted = dict(type="rate_limit_event", rate_limit_info=dict(status="rejected",
@@ -186,14 +189,18 @@ class Routing(unittest.TestCase):
         self.route()
         self.assertEqual([(r["engine"], r["routingTrigger"]) for r in self.state["sessions"]],
                          [("claude", "initial"), ("codex", "provider-fallback")])
-        self.state["sessions"].clear()
         tool = dict(type="assistant", message=dict(content=[dict(type="tool_use", name="Edit")]))
-        self.sequence.append((1, [init, tool, exhausted, failure], ""))
-        with self.assertRaises(stages.StageFailed) as error:
-            self.route()
-        self.assertNotIsInstance(error.exception, providers.ProviderUnavailable)
-        self.assertEqual(error.exception.category, "provider")
-        self.assertEqual(len(self.state["sessions"]), 1)
+        reported = dict(failure, structured_output=dict(ok=False, report="Partial review", paths=[]))
+        for activity, events in (("tool", [init, tool, exhausted, failure]),
+                                 ("output", [init, exhausted, reported])):
+            with self.subTest(activity=activity):
+                self.state["sessions"].clear()
+                self.sequence.append((1, events, ""))
+                with self.assertRaises(stages.StageFailed) as error:
+                    self.route()
+                self.assertNotIsInstance(error.exception, providers.ProviderUnavailable)
+                self.assertEqual(error.exception.category, "provider")
+                self.assertEqual(len(self.state["sessions"]), 1)
 
     def fallback_config(self, budget=None):
         self.configure({"tiers": {"standard": [
@@ -201,17 +208,54 @@ class Routing(unittest.TestCase):
             {"provider": "lmstudio", "model": "fixture-local", "effort": "low"},
         ]}, "budget": budget or {}})
 
-    def test_least_capable_tier_and_higher_floor_for_complex_or_risky_work(self):
+    def test_lowest_tier_and_task_specific_risk_floors(self):
         config = routing.load()
-        for task, kwargs, tier in (
-            ("delivery-summary", {}, "lightweight"),
-            ("implementation-review", {}, "standard"),
-            ("verification-review", {"paths": ["app/auth/session.py"]}, "advanced"),
-            ("planning-review", {"requirements": "x" * 8000}, "advanced"),
-        ):
-            with self.subTest(task=task, kwargs=list(kwargs)):
-                self.assertEqual(next(iter(routing.select(task, config, **kwargs)[0])), tier)
+
+        def tiers(task, **signals):
+            return list(routing.select(task, config, **signals)[0])
+
+        planning, verification = "planning-review", "verification-review"
+        reviews = (planning, "implementation-review", "draft-review", "draft-repair", verification)
+        paths = [f"src/file{i}.py" for i in range(12)]
+        normal = ["standard", "advanced"]
+        for task in reviews:
+            with self.subTest(task=task):
+                self.assertEqual(tiers(task, paths=paths[:11], criteria=range(9), dependencies=3,
+                                       requirements="x" * 7999), normal)
+                self.assertEqual(tiers(task, paths=["app/auth/session.py"]), ["advanced"])
+                self.assertEqual(tiers(task, paths=paths), normal if task == planning else ["advanced"])
+                self.assertEqual(tiers(task, requirements="x" * 8000), ["advanced"] if task == planning else normal)
+                expected = ["advanced"] if task in (planning, verification) else normal
+                self.assertEqual(tiers(task, criteria=range(10)), expected)
+                self.assertEqual(tiers(task, dependencies=4), expected)
+        self.assertEqual(tiers("delivery-summary")[0], "lightweight")
         self.assertTrue({"commit", "pr-create", "archive-units"}.isdisjoint(routing.TASKS))
+
+    def test_legacy_model_only_supplies_omitted_tiers(self):
+        self.fallback_config()
+        with patch.dict(os.environ, CREWTOOL_CODEX_PROVIDER="ollama"):
+            with self.assertRaisesRegex(ValueError, "CREWTOOL_CODEX_MODEL"):
+                routing.load()
+            with patch.dict(os.environ, CREWTOOL_CODEX_MODEL="installed"):
+                routes, _ = routing.select("implementation-review", routing.load())
+        self.assertEqual(routes["standard"][0], routing.Route("chatgpt", "fixture-standard", "medium"))
+        self.assertEqual(routes["advanced"], (routing.Route("ollama", "installed", "high"),))
+
+    def test_guide_example_selects_local_first_and_overrides_advanced_verification(self):
+        guide = Path(__file__).with_name("model-routing.md").read_text(encoding="utf8")
+        example, = re.findall(r"```json\n(.*?)\n```", guide, re.S)
+        self.config.write_text(example, encoding="utf8")
+        routes, limits = routing.select("planning-review", routing.load())
+        self.assertEqual(routes["standard"], (routing.Route("ollama", "gpt-oss:20b", "medium"),
+                                              routing.Route("chatgpt", "gpt-6.1-terra", "medium")))
+        self.assertEqual(limits, dict(task_attempts=3, escalations=1, ticket_units=24))
+        self.claude_finish()
+        self.route()
+        self.assertEqual(self.state["sessions"][0]["routingTier"], "advanced")
+        args = self.events[0]
+        self.assertEqual(args[0], "fixture-claude")
+        self.assertEqual(args[args.index("--model") + 1], "sonnet")
+        self.assertEqual(args[args.index("--effort") + 1], "high")
 
     def test_task_override_controls_provider_model_and_effort_with_risk_floor(self):
         self.configure({"tasks": {"verification-review": {"minimum": "lightweight", "tiers": {
@@ -233,24 +277,36 @@ class Routing(unittest.TestCase):
         self.assertEqual(commands, [])
         self.assertEqual(self.state["sessions"][-1]["ids"], ["advanced"])
         self.assertEqual(log.name, self.state["sessions"][1]["log"])
-        self.state["phase"] = "delivery"
-        self.finish("summary")
-        self.route("delivery-summary")
+        self.state["phase"] = "implementation"
+        self.finish("draft")
+        self.route("draft-review", draft=["edit.py"])
         self.assertEqual([(r["routingTier"], r["routingTrigger"]) for r in self.state["sessions"]],
-                         [("standard", "initial"), ("advanced", "reasoning"), ("lightweight", "initial")])
+                         [("standard", "initial"), ("advanced", "reasoning"), ("standard", "initial")])
+        self.assertIn("read-only", self.events[-1])
 
     def test_provider_fallback_stays_in_tier_and_keeps_worker_sandbox(self):
         self.fallback_config()
         self.sequence.append((1, [{"type": "error", "message": "model_not_found"}], ""))
         self.finish("local")
-        self.route()
+        status = SimpleNamespace(returncode=0, stdout="", stderr="Logged in using ChatGPT\n")
+        with (patch.object(providers.ADAPTERS["codex"], "authenticate", REAL_LOGIN),
+              patch.object(providers, "probe", return_value=status) as probe):
+            self.route()
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args[0][:3], ["fixture-codex", "login", "status"])
+        self.assertIn('forced_login_method="chatgpt"', probe.call_args.args[0])
         records = self.state["sessions"]
         self.assertEqual([(r["provider"], r["routingUnits"], r["routingTrigger"]) for r in records],
                          [("chatgpt", 2, "initial"), ("lmstudio", 2, "provider-fallback")])
         self.assertIn('forced_login_method="chatgpt"', self.events[0])
-        self.assertIn("fixture-standard", self.events[0])
-        self.assertIn("lmstudio", self.events[1])
-        self.assertIn('model_reasoning_effort="low"', self.events[1])
+        primary, local = self.events
+        self.assertEqual(primary[primary.index("--model") + 1], "fixture-standard")
+        self.assertIn('model_reasoning_effort="medium"', primary)
+        self.assertNotIn("--oss", primary)
+        self.assertIn("--oss", local)
+        self.assertEqual(local[local.index("--local-provider") + 1], "lmstudio")
+        self.assertEqual(local[local.index("--model") + 1], "fixture-local")
+        self.assertIn('model_reasoning_effort="low"', local)
         self.assertTrue(all("read-only" in args for args in self.events))
 
     def test_reused_model_and_effort_do_not_count_as_an_upgrade(self):
@@ -291,6 +347,36 @@ class Routing(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(len(self.events), 1)
 
+    def test_writer_fallback_requires_a_clean_unchanged_checkout(self):
+        self.fallback_config()
+        self.state["phase"] = "implementation"
+        for observations, message in (([" M prior.py"], "Model route unavailable"),
+                                      (["", " M edit.py"], "Model route unavailable"),
+                                      (["", "", "other-branch"], "Git state changed")):
+            with self.subTest(observations=observations), patch.object(run, "git", side_effect=observations):
+                self.state["sessions"].clear()
+                self.sequence.append((1, [], "unexpected status 503"))
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.route("implementation-review")
+                self.assertEqual(len(self.state["sessions"]), 1)
+
+    def test_recovery_reuses_completed_output_at_the_launch_limit(self):
+        self.configure({"budget": {"task_attempts": 1, "ticket_units": 2}})
+        stage = {"input": "unchanged"}
+        self.state["stages"] = {"verification-review": stage}
+        self.finish("completed", checks=[{"id": "AC1", "result": "confirmed"}])
+        completed = self.route()
+        stage["recoverNative"] = True
+        self.assertEqual(self.route(), completed)
+        self.assertEqual(len(self.events), 1)
+        self.assertEqual(len(self.state["sessions"]), 1)
+        self.state["head"] = "new-revision"
+        with self.assertRaisesRegex(RuntimeError, "inputs changed"):
+            self.route()
+        del stage["recoverNative"]
+        with self.assertRaisesRegex(stages.StageFailed, "launch budget exhausted"):
+            self.route()
+
     def test_interrupted_reservation_and_changed_configuration_share_task_budget(self):
         self.configure({"budget": {"task_attempts": 1}})
         with patch.object(run, "execute_session", side_effect=OSError("interrupted process")), \
@@ -313,15 +399,20 @@ class Routing(unittest.TestCase):
             self.route()
         self.assertEqual(len(self.events), 2)
 
-    def test_api_login_and_unsupported_configuration_fail_closed(self):
+    def test_subscription_requires_explicit_success_even_with_a_local_fallback(self):
         self.fallback_config()
-        with patch.object(providers.ADAPTERS["codex"], "authenticate", REAL_LOGIN), patch.object(
-            providers, "probe", return_value=SimpleNamespace(
-                returncode=0, stdout="Logged in using an API key", stderr="")
-        ), self.assertRaisesRegex(stages.StageFailed, "ChatGPT subscription"):
-            self.route()
+        for code, message in ((0, "Logged in using an API key"), (0, ""),
+                              (0, "Not Logged in using ChatGPT"), (1, "Logged in using ChatGPT")):
+            status = SimpleNamespace(returncode=code, stdout=message, stderr="")
+            with (self.subTest(code=code, message=message),
+                  patch.object(providers.ADAPTERS["codex"], "authenticate", REAL_LOGIN),
+                  patch.object(providers, "probe", return_value=status),
+                  self.assertRaisesRegex(stages.StageFailed, "ChatGPT subscription")):
+                self.route()
         self.assertEqual(self.state["sessions"], [])
         self.assertEqual(self.events, [])
+
+    def test_unsupported_configuration_fails_closed(self):
         self.configure({"tiers": {"standard": [{"provider": "api", "model": "model", "effort": "high"}]}})
         with self.assertRaisesRegex(ValueError, "provider"):
             routing.load()

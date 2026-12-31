@@ -271,7 +271,8 @@ class Claude:
                 and len(init) == 1 and ids == [terminal.get("session_id")]
                 and events.index(init[0]) < events.index(terminal))
         # Unknown events might represent tool activity. Fail closed for automatic retries.
-        activity = False
+        # Even a failed result can carry work that a fallback must not replace.
+        activity = terminal.get("structured_output") is not None
         unavailable = False
         for event in events:
             if event in init or event is terminal:
