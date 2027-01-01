@@ -46,7 +46,11 @@ Keep the primary checkout available for coordination and preserve any existing e
 
 ## Configured projects
 
-Publish the target's verification contract before enrolling it. A root Python project can use the following `.crewtool/project.json` when its workflow has a job named `Python tests`.
+Installation does not enroll the target checkout. Inspect it first with `python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" info`. An unenrolled checkout reports that it needs personal opt-in. Only run `enable --profile <profile>` after choosing the checkout, profile and target. If the checkout is already enabled, check its profile and target before proceeding.
+
+In Linear, open the ticket team's workflow settings. Choose an existing **unstarted** status or add one in that category. A label named `Todo` or `Ready for AI` cannot satisfy the status check. Use the exact spelling and capitalization of the status as the first `linearStates` entry.
+
+Publish the target's verification contract before enrolling it. A root Python project using `Todo` can use the following `.crewtool/project.json` when its workflow has a job named `Python tests`.
 
 ```json
 {
@@ -59,7 +63,9 @@ Publish the target's verification contract before enrolling it. A root Python pr
 
 Use an existing workflow filename under `.github/workflows/` and distinct displayed job names. Check out the pull request head and name the run `PR <number> at <base>..<head>` with full event SHAs. The runner matches each required check to the latest run for that revision. The manual merge commit must have the reviewed base and head as its ordered parents and reach the selected target.
 
-The host runs the literal `test` arguments from a clean Git archive. Set `cwd` to a tracked directory for a nested project. A project needing dependencies must include locked setup in its own test entry point. The command must emit evidence and return zero. Optional `changelog` identifies the release notes file. Optional `.crewtool/project.md` supplies project guidance. The three state names designate unstarted, started and completed Linear states in that order. The defaults are Ready for AI, In Progress and Done.
+The three names must each match exactly one team status, in order of type `unstarted`, `started` and `completed`. Omitting `linearStates` uses `["Ready for AI", "In Progress", "Done"]`. Existing projects reuse their published mapping. To switch from `Todo` to `Next`, replace only the first entry, keep the project's started and completed names, and publish the change on the selected target under separate review. A local edit has no effect on intake. There is no need to re-enable the checkout.
+
+The host runs the literal `test` arguments from a clean Git archive. Set `cwd` to a tracked directory for a nested project. A project needing dependencies must include locked setup in its own test entry point. The command must emit evidence and return zero. Optional `changelog` identifies the release notes file. Optional `.crewtool/project.md` supplies project guidance.
 
 Publish an optional `checks` object in the same manifest for independently recorded suites, builds, or benchmark comparisons. Each entry has a unique name and a literal `command` argument array distinct from the other commands and `test`. Optional `cwd` defaults to the archive root.
 
@@ -81,12 +87,17 @@ For a comparison, publish a check whose script reads the optional `CREWTOOL_BASE
 
 Checks are required by default. Set `required` to `false` for a benchmark or other check used only by some tickets. Planning selects the relevant optional checks by name, and the exact approval binds that selection. The approval review displays the required and selected checks. The verification reviewer maps them to acceptance criteria. After sealing the review, the runner records each result independently and validates it at delivery. A matching successful check is reused on resume. After correcting a transient failure, retry the checkpoint with `workflow resume KEY --retry-stage archive-check-NAME`. Changes to the published contract require the project's normal replan and exact-version approval. Publish the contract before starting dependent ticket reviews.
 
+For a new enrollment targeting `trunk`, run the first command once. Omit `--target trunk` to select `main`. Run preflight without a key to see the published ready status. Assign a ticket and move it to that status in Linear, then use its key in place of `EX-1` for ticket preflight.
+
 ```text
 python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" enable --profile configured --target trunk
+python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" workflow preflight
 python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" workflow preflight EX-1
 ```
 
-Omitting `--target` selects `main`. The launcher reads the published target and pins its verification contract in the ticket. Changes to the selected target, manifest, guidance or workflow stop an active run. Keep those files and archive attributes under separate review.
+Ticket preflight checks the same mapping as planning without moving the ticket. If a team status is missing, duplicated or in the wrong category, correct the team's workflow or publish a corrected mapping. If the mapping is valid and the ticket is in another status, move the ticket to the named ready status. Repeat ticket preflight before planning.
+
+The launcher reads the published target and pins its verification contract in the ticket. Changes to the selected target, manifest, guidance or workflow stop an active run. Keep those files and archive attributes under separate review.
 
 Configured projects use host model routes from `~/.crewtool/routing.json` or an absolute `CREWTOOL_ROUTING_FILE` outside the worktree. Reviews start at Standard unless risk signals or a task minimum require Advanced. See [Model routing](model-routing.md) for a working configuration example, provider login checks, launch budgets and recovery. Delivery runs without a model. Configured projects retain Guarded verification and manual merge. The npm checks and optional auto-merge instructions below apply only to profiles that support them.
 
@@ -117,7 +128,9 @@ For new tickets, optional positive integer overrides in `~/.crewtool/execution.j
 | input, uncached, output tokens | 16,000,000, 1,000,000, 90,000 |
 | active, elapsed, idle seconds | 5,400, 86,400, 480 |
 
-The runner records each session before spawning it. Missing usage reserves 1,000,000 input, 100,000 uncached and 10,000 output tokens. If only cache data is missing, all reported input counts as uncached. These are admission estimates. Providers that report usage after completion can exceed an estimate within one call. The wrapper checks actual usage before continuing. Active time includes unresolved intervals after an owner dies. Elapsed time starts when the meter is created. Legacy sessions retain their charges and measured execution durations where available.
+The runner records each session before spawning it. Missing usage reserves 1,000,000 input, 100,000 uncached and 10,000 output tokens. If only cache data is missing, all reported input counts as uncached. These are admission estimates. Providers that report usage after completion can exceed an estimate within one call. The wrapper checks actual usage before continuing. Elapsed time starts when the meter is created and continues through pauses.
+
+After an owner dies, active time includes the uncertain interval until a control command or the next execution acquires the ticket lock and records the interruption. Use `workflow pause KEY` to hold the ticket and `workflow status KEY` to inspect the charge and ticket limits. A busy owner records its own time on exit. Once recorded, the interruption charge stays fixed even if the next admission fails. A budget extension still requires approval of the new total. Legacy sessions retain their charges and measured execution durations where available.
 
 ### Corrections and recovery
 
@@ -150,7 +163,7 @@ python workflow/run.py reject EX-1
 python workflow/run.py resume EX-1
 ```
 
-The combined approval command launches implementation and verification in separate sessions. The runner renders delivery from the verified evidence. The wrapper keeps Ready for AI through review. At execution it rechecks the brief, assignment, status and blocking issues, then confirms In Progress before starting implementation. It records Done only after confirming a matching GitHub merge. Configure these exact Linear state names. A pending transition is saved before each update so resume can reconcile a lost response. It refuses external status changes except for verified completion described above. Run resume after CI updates or merge. There is no background watcher. Manual review is the default.
+The combined approval command launches implementation and verification in separate sessions. The runner renders delivery from the verified evidence. The wrapper keeps the ticket in the ready status through review. At execution it rechecks the brief, assignment, status and blocking issues, then confirms the started status before implementation. It records the completed status only after confirming a matching GitHub merge. Configured projects use their published names. Legacy and guarded-npm use `Ready for AI`, `In Progress` and `Done`. A pending transition is saved before each update so resume can reconcile a lost response. It refuses external status changes except for verified completion described above. Run resume after CI updates or merge. There is no background watcher. Manual review is the default.
 
 Review the versioned brief, acceptance IDs, planned scope and evidence for each criterion. For configured projects follow [configured Guarded verification](#configured-guarded-verification). The tier comparison below describes the legacy npm profile.
 

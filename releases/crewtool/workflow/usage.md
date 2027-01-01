@@ -93,7 +93,9 @@ For new tickets, optional positive integer overrides in `~/.crewtool/execution.j
 | input, uncached, output tokens | 16,000,000, 1,000,000, 90,000 |
 | active, elapsed, idle seconds | 5,400, 86,400, 480 |
 
-The runner records each session before spawning it. Missing usage reserves 1,000,000 input, 100,000 uncached and 10,000 output tokens. If only cache data is missing, all reported input counts as uncached. These are admission estimates. Providers that report usage after completion can exceed an estimate within one call. The wrapper checks actual usage before continuing. Active time includes unresolved intervals after an owner dies. Elapsed time starts when the meter is created. Legacy sessions retain their charges and measured execution durations where available.
+The runner records each session before spawning it. Missing usage reserves 1,000,000 input, 100,000 uncached and 10,000 output tokens. If only cache data is missing, all reported input counts as uncached. These are admission estimates. Providers that report usage after completion can exceed an estimate within one call. The wrapper checks actual usage before continuing. Elapsed time starts when the meter is created and continues through pauses.
+
+After an owner dies, active time includes the uncertain interval until a control command or the next execution acquires the ticket lock and records the interruption. Use `workflow pause KEY` to hold the ticket and `workflow status KEY` to inspect the charge and ticket limits. A busy owner records its own time on exit. Once recorded, the interruption charge stays fixed even if the next admission fails. A budget extension still requires approval of the new total. Legacy sessions retain their charges and measured execution durations where available.
 
 ### Corrections and recovery
 
