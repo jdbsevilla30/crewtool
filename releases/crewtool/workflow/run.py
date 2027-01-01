@@ -1604,8 +1604,9 @@ def session(folder, s, t, brief, *, draft=None, units=None, supplements=(), task
             extra["archiveChecks"] = dict(type="array", items=dict(type="string", enum=sorted(optional)))
     if phase == "verification":
         fields = {k: dict(type="string") for k in ("id", "command", "result")}
+        fields["id"].update(enum=s["criteria"], description=(
+            "One exact acceptance ID. Repeat the evidence in a separate entry for each applicable ID."))
         if s.get("rewrite"):
-            fields["id"]["enum"] = s["criteria"]
             fields["result"]["description"] = "One exact output line for this head, with no prefix or summary."
         extra["checks"] = dict(type="array", items=dict(
             type="object", properties=fields, required=list(fields), additionalProperties=False
@@ -2063,15 +2064,32 @@ def routing_check(tier, task=None, index=1):
     print(f"{tier}: {adapter.name}/{route.provider}/{route.model} ({route.effort}) passed")
 
 
-def matching_command(commands, command):
+def command_matches(recorded, command):
+    """Compare a whole command or one shell argument, without evaluating shell text."""
     if not command:
-        return {}
-    return next((item for item in reversed(commands) if item["command"] == command or re.fullmatch(
+        return False
+    if recorded == command:
+        return True
+    shell = re.match(
         # Codex can display Windows launcher paths with doubled backslashes.
-        r"""(?P<exequote>"?)(?i:(?:(?:[A-Z]:)?(?:\\\\|[/\\])(?:[\w. -]+(?:\\\\|[/\\]))*)?"""
-        r"""(?:pwsh|powershell|bash|sh)(?:\.exe)?(?P=exequote)"""
-        r"""(?: -(?:NoProfile|NonInteractive|NoLogo))* -(?:c|lc|Command)) (['"])"""
-        + re.escape(command) + r"""\2""", item["command"])), {})
+        r'(?P<quote>"?)(?i:(?:(?:[A-Z]:)?(?:\\\\|[/\\])(?:[\w. -]+(?:\\\\|[/\\]))*)?'
+        r'(?P<exe>pwsh|powershell|bash|sh)(?:\.exe)?(?P=quote)'
+        r'(?: -(?:NoProfile|NonInteractive|NoLogo))* -(?P<flag>c|lc|Command)) ', recorded)
+    if not shell:
+        return False
+    argument = recorded[shell.end():]
+    if argument in (f"'{command}'", f'"{command}"'):
+        return True
+    # Windows may render Python -c and other nested quotes as escaped argv.
+    # Encode the expected argument, never strip escapes from arbitrary evidence.
+    return (shell["exe"].lower() in ("powershell", "pwsh")
+            and shell["flag"].lower() in ("command", "c")
+            and argument.startswith('"') and '"' in command
+            and argument == subprocess.list2cmdline([command]))
+
+
+def matching_command(commands, command):
+    return next((item for item in reversed(commands) if command_matches(item["command"], command)), {})
 
 
 def valid_observation(command, line):
