@@ -3097,23 +3097,29 @@ NATIVE_PLANNING_GUIDANCE = (
     "87028beea971bffb43e87542d73cac08e24d2cc32b0b572c75659385091851be",
     "097270817c18dd846957cf83b9a9c1fbdedf6467b9455ea5f4bf46caa89cfd0a",
 )
+# Whole-file receipts were shared across variants. Match the selected text in its original role.
 PREVIOUS_GUIDANCE = {
-    "a360980d2579afa508423b1da8b9dd0ef4e209c40374b317068071c92afe978c": (PREVIOUS_WORKER,),  # plan
-    "947874f6d98ed96666f99bd0a7a5ccb8f4fcfe7350423b2c6f59e923232f2516": (PREVIOUS_WORKER,),  # revision
-    "69deeba277378975fe4f5c09cc76db5b85d514c45ed4a125f3ca5a12b8360450": (PREVIOUS_WORKER,),  # edit
-    "82a520d12c781e2be776199fcb3b49ccf181e9cee0f72f2c7b2f0163d568ae6c": (PREVIOUS_WORKER,),  # draft
-    "bf94946b24ecf9c97bb870f984c16dce6c0b2ac10b0c9d0a591c1083fd40b9ec": (PREVIOUS_WORKER,),  # verify
-    # Active npm text -> original packaged skill and usage file.
-    NATIVE_PLANNING_GUIDANCE[0]: PREVIOUS_LEGACY_PLAN,
-    NATIVE_PLANNING_GUIDANCE[1]: PREVIOUS_LEGACY_PLAN,
-    "07546813627954fbecc30eceb719771699542958514683b8d452316b5bd84f70": PREVIOUS_LEGACY_EDIT,
-    "d565f36554158af201b3b5814d027cf90c9a7822f862f687b2df2260ef97e843": PREVIOUS_LEGACY_EDIT,
-    "318286e8135a387f22da76dc557aefae6f71a202f624694aa1f545d6ae11a179": PREVIOUS_LEGACY_EDIT,
-    "deaed4ba801c7085d40869ec5d5d5621eb610ceb184b1b8c3afd862005f7ab08": (PREVIOUS_NPM_PLAN,),
-    "a5e09c6feb788d2e72d95c4df0abddecbfe1e67c82fd274f477878bab10f987b": (PREVIOUS_NPM_PLAN,),
-    "8ab22c68235ac2ca5bdea769ddd9ea67409cff365783680d1a103d228f4ef682": (PREVIOUS_NPM_EDIT,),
-    "63530da3133f4c055f4ea7093302e44d9fb9dc2f1a5ebd266a18bb3b7d5a93f9": (PREVIOUS_NPM_EDIT,),
-    "13e2c26fb5c1ceddccad16035d4120175d3515523776872f906a11aa5f1f270e": (PREVIOUS_NPM_EDIT,),
+    project.PROFILE: {
+        ("planning", "a360980d2579afa508423b1da8b9dd0ef4e209c40374b317068071c92afe978c"): (PREVIOUS_WORKER,),
+        ("revision", "947874f6d98ed96666f99bd0a7a5ccb8f4fcfe7350423b2c6f59e923232f2516"): (PREVIOUS_WORKER,),
+        ("implementation", "69deeba277378975fe4f5c09cc76db5b85d514c45ed4a125f3ca5a12b8360450"): (PREVIOUS_WORKER,),
+        ("draft", "82a520d12c781e2be776199fcb3b49ccf181e9cee0f72f2c7b2f0163d568ae6c"): (PREVIOUS_WORKER,),
+        ("verification", "bf94946b24ecf9c97bb870f984c16dce6c0b2ac10b0c9d0a591c1083fd40b9ec"): (PREVIOUS_WORKER,),
+    },
+    "legacy": {
+        ("planning", NATIVE_PLANNING_GUIDANCE[0]): PREVIOUS_LEGACY_PLAN,
+        ("revision", NATIVE_PLANNING_GUIDANCE[1]): PREVIOUS_LEGACY_PLAN,
+        ("implementation", "07546813627954fbecc30eceb719771699542958514683b8d452316b5bd84f70"): PREVIOUS_LEGACY_EDIT,
+        ("draft", "d565f36554158af201b3b5814d027cf90c9a7822f862f687b2df2260ef97e843"): PREVIOUS_LEGACY_EDIT,
+        ("verification", "318286e8135a387f22da76dc557aefae6f71a202f624694aa1f545d6ae11a179"): PREVIOUS_LEGACY_EDIT,
+    },
+    "guarded-npm": {
+        ("planning", "deaed4ba801c7085d40869ec5d5d5621eb610ceb184b1b8c3afd862005f7ab08"): (PREVIOUS_NPM_PLAN,),
+        ("revision", "a5e09c6feb788d2e72d95c4df0abddecbfe1e67c82fd274f477878bab10f987b"): (PREVIOUS_NPM_PLAN,),
+        ("implementation", "8ab22c68235ac2ca5bdea769ddd9ea67409cff365783680d1a103d228f4ef682"): (PREVIOUS_NPM_EDIT,),
+        ("draft", "63530da3133f4c055f4ea7093302e44d9fb9dc2f1a5ebd266a18bb3b7d5a93f9"): (PREVIOUS_NPM_EDIT,),
+        ("verification", "13e2c26fb5c1ceddccad16035d4120175d3515523776872f906a11aa5f1f270e"): (PREVIOUS_NPM_EDIT,),
+    },
 }
 
 
@@ -3136,17 +3142,20 @@ def stage_input(s, environment, *extra, producer=None, draft=False, worker=True)
         extra = (*extra, profile)
     if worker:
         # The base pins native skills and tier text. All profiles also use packaged sections.
-        guidance = digest("\n\n".join(worker_sections(profile, s["phase"], draft, bool(s.get("revisionFrom")))))
+        revision = s["phase"] == "planning" and bool(s.get("revisionFrom"))
+        guidance = digest("\n\n".join(worker_sections(profile, s["phase"], draft, revision)))
         name = "draft-review" if draft else s["phase"] + "-review"
         if s["phase"] == "implementation" and s.get("repairDraft"):
             name = "draft-repair"
         # Accept a native receipt without a guidance field only for these historical planners.
         if (not profile and name == "planning-review" and producer in PRIOR_PLANNING_PRODUCERS
-                and guidance == NATIVE_PLANNING_GUIDANCE[bool(s.get("revisionFrom"))]):
+                and guidance == NATIVE_PLANNING_GUIDANCE[revision]):
             prior = [*common, producer, environment, *extra]
             if stages.completed_stage(s, name, prior):
                 return prior
-        compatible = PREVIOUS_GUIDANCE.get(guidance, ()) if profile else ()
+        # Revisions share the planning stage. Repairs use implementation instructions.
+        variant = "revision" if revision else "draft" if draft else s["phase"]
+        compatible = PREVIOUS_GUIDANCE.get(profile, {}).get((variant, guidance), ())
         for previous in compatible:
             prior = [*common, previous_producer, environment, *extra, previous, *tail]
             if stages.completed_stage(s, name, prior):

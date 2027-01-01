@@ -270,6 +270,9 @@ class InstructionOwnership(unittest.TestCase):
                 self.clear_cache()
 
     def test_legacy_reviews_from_integrated_base(self):
+        def section(title):
+            return self.worker.split(f"## {title}\n", 1)[1].split("\n## ", 1)[0].strip()
+
         # Frozen stage_input checksums from 5599148b for self.state and the extras below.
         # Archive tests have no Git history and must not derive receipts from the new runner.
         cases = (
@@ -296,6 +299,23 @@ class InstructionOwnership(unittest.TestCase):
                         "## Common", "## Common\nChanged rule")):
                     changed = w.stage_input(state, "host", *extra, producer=producer, draft=draft)
                     self.assertIsNone(ledger.completed(name, changed))
+
+                # Both variants used the same whole-file receipt. Selecting the other
+                # variant's exact text must still invalidate the completed review.
+                if phase == "planning" and not state.get("revisionFrom"):
+                    planning = section("Npm planning")
+                    edited = self.worker.replace(planning, planning + "\n\n" + section("Revision"))
+                    alternate = w.phase_instructions("base", "legacy", phase, revision=True)
+                elif phase == "implementation" and not draft:
+                    edited = self.worker.replace(section("Implementation"), section("Npm draft review"))
+                    alternate = w.phase_instructions("base", "legacy", phase, draft=True)
+                else:
+                    continue
+                with patch.object(w, "packaged_worker_text", return_value=edited):
+                    self.assertEqual("\n\n".join(w.worker_sections("legacy", phase, False, False)), alternate)
+                    changed = w.stage_input(state, "host", *extra, producer=producer)
+                    self.assertIsNone(ledger.completed(name, changed))
+                    self.assertEqual(ledger.run(name, changed, lambda: "fresh"), "fresh")
 
     def test_only_active_guidance_invalidates_saved_review(self):
         state = self.state
