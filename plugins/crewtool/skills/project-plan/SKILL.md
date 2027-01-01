@@ -12,3 +12,5 @@ An authenticated Linear connector can check ticket access, status and declared r
 For a configured checkout, use `workflow preflight KEY` to diagnose published configuration or Linear status problems. Report the selected target, test command and required jobs with the plan. The configured profile uses Guarded verification and manual merge.
 
 Report the resulting brief and exact version or the saved checkpoint and blocker. Wait for the human's exact version and tier decision. Expand KEY only from the user's request. Never enable a checkout on the user's behalf through this skill, edit files directly, approve, or publish from this planning entry.
+
+Present one decision for each exact review. If the human asks a question, preserve the pending decision. Before waiting on an answer that affects active work, use `workflow pause KEY` and confirm the hold in status. Use the implementation entry for approval and start. A spending limit calls for a stop or an explicit budget decision. Keep the existing review and tier. See [execution controls](../../workflow/usage.md#execution-controls).

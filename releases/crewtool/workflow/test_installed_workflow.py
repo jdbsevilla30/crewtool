@@ -22,6 +22,8 @@ class InstalledVerification(unittest.TestCase):
         self.package = self.root / "installed"
         home = self.root / "home"
         home.mkdir()
+        (home / ".crewtool").mkdir()
+        (home / ".crewtool/execution.json").write_text('{"corrections":1,"plans":2}')
         default = Path(__file__).resolve().parents[1]
         source = Path(os.environ.get("CREW_FIXTURE_PACKAGE", default))
         shutil.copytree(source, self.package, ignore=shutil.ignore_patterns("__pycache__"))
@@ -172,7 +174,7 @@ class InstalledVerification(unittest.TestCase):
         status = self.cli("workflow", "status", "EX-1", code=0)
         self.assertIn("Current head " + corrected["head"], status)
         self.assertNotIn(initial["head"], status)
-        self.assertIn("Recovery: revise EX-1", status)
+        self.assertIn("Recovery: extend-budget EX-1", status)
         self.assertEqual(status.count("Recovery:"), 1)
         self.cli("workflow", "rework", "EX-1", version, code=1)
         tree = Path(corrected["worktree"])

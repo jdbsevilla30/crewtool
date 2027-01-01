@@ -675,6 +675,9 @@ class Transcript(unittest.TestCase):
 
 class Workflow(unittest.TestCase):
     def setUp(self):
+        allowance = patch.dict(w.execution.DEFAULTS, plans=5)
+        allowance.start()
+        self.addCleanup(allowance.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.addCleanup(os.chdir, Path.cwd())
@@ -966,6 +969,67 @@ class Workflow(unittest.TestCase):
 
     def approve(self):
         self.invoke("approve", self.state()["version"], tier="guarded")
+
+    def test_pending_archive_retry_after_revision(self):
+        self.invoke()
+        with patch.object(w, "archive_units", side_effect=OSError("archive offline")):
+            with self.assertRaisesRegex((RuntimeError, OSError), "archive offline"):
+                self.dispatch("approve", self.state()["version"], False, "guarded")
+        first = self.state()
+        self.invoke("revise", "Does this change the requirements?")
+        unchanged = self.state()
+        self.assertEqual(unchanged["approval"], first["approval"])
+        self.assertEqual(unchanged["currentStage"], "archive-units")
+        self.plan_update = " with a changed acceptance criterion"
+        self.invoke("revise", "Change the acceptance criterion")
+        review = self.state()
+        self.assertIsNone(review["approval"])
+        with self.assertRaisesRegex(RuntimeError, "archive"):
+            self.invoke("approve", review["version"], tier="guarded")
+        self.assertEqual(self.state()["currentStage"], "archive-units")
+        self.invoke("resume", retry_stage="archive-units")
+        self.assertEqual(self.archive_calls, 1)
+        self.assertEqual(self.state()["phase"], "publish")
+        with self.assertRaises(RuntimeError):
+            self.invoke("resume", retry_stage="archive-units")
+
+    def test_tracker_metadata_and_wrong_state_type(self):
+        self.invoke()
+        self.issue["state"]["type"] = "completed"
+        with self.assertRaisesRegex(RuntimeError, "status"):
+            self.approve()
+        self.assertNotIn("implementation", self.events)
+        self.issue["state"]["type"] = "unstarted"
+        self.issue["assignee"]["id"] = "different"
+        with self.assertRaisesRegex(RuntimeError, "assignee changed"):
+            self.approve()
+        self.issue["assignee"]["id"] = "a"
+        self.issue["assignee"]["name"] = "Updated display name"
+        self.issue["comments"]["nodes"].append(dict(id="thanks", body="Thanks!"))
+        self.issue["inverseRelations"]["nodes"].append(
+            dict(type="related", issue=dict(identifier="EX-2", state=dict(type="started"))))
+        self.approve()
+        self.assertEqual(self.events.count("planning"), 1)
+
+    def test_approval_stops_until_exact_start(self):
+        self.invoke()
+        version = self.state()["version"]
+        args = SimpleNamespace(action="approve", plan_only=True, tier="guarded", key="EX-1",
+                               value=version, auto_merge=False, parallel=2, keys=["EX-1"],
+                               retry_stage=None, rework=False)
+        for _ in range(2):
+            scheduler.worker(self.folder.parent, args)
+        before = self.state()
+        self.assertEqual(before["awaitingStart"], version)
+        with self.assertRaisesRegex(RuntimeError, "implement"):
+            self.invoke("resume")
+        with self.assertRaisesRegex(RuntimeError, "exact pending"):
+            self.invoke("implement", "wrong")
+        self.assertEqual(self.events.count("implementation"), 0)
+        self.invoke("implement", version)
+        self.assertEqual(self.events.count("implementation"), 1)
+        self.assertEqual(self.state()["approvedDecision"], before["approvedDecision"])
+        self.assertEqual(self.state()["phase"], "publish")
 
     def test_gate(self):
         with patch.object(w, "ticket", side_effect=OSError):
@@ -2582,6 +2646,10 @@ class LauncherRecovery(unittest.TestCase):
         for key, value in (("user.name", "Test"), ("user.email", "test@example.invalid"),
                            ("commit.gpgsign", "false"), ("core.filemode", "false")):
             w.git("config", key, value)
+        reference = Path(w.WORKER_REFERENCE)
+        reference.parent.mkdir(parents=True, exist_ok=True)
+        reference.write_text(w.packaged_worker_text(), encoding="utf8")
+        w.git("add", w.WORKER_REFERENCE)
         w.git("commit", "--allow-empty", "-m", "base")
         base = w.head()
         self.path = "tests/Launcher/start.test.mjs"

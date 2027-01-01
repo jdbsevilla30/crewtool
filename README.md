@@ -2,6 +2,8 @@
 
 Crewtool runs Linear defect intake, ticket refinement, planning, approval, implementation, verification and PR delivery from a personal plugin. The plugin and marketplace definitions live in this repository. A target checkout keeps its own tracked rules, test commands and CI.
 
+For a plan-only decision, use `workflow approve-only KEY VERSION TIER` and start it separately with `workflow implement KEY VERSION`. The [execution guide](plugins/crewtool/workflow/usage.md#execution-controls) covers combined approval, pause, cancellation, ticket budgets and recovery.
+
 ## Install
 
 Clone this repository outside your project checkouts. From your shell, register the clone as a personal marketplace in each client:
