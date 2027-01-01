@@ -66,6 +66,41 @@ For a comparison, publish a check whose script reads the optional `CREWTOOL_BASE
 
 Checks are required by default. Set `required` to `false` for a benchmark or other check used only by some tickets. Planning selects the relevant optional checks by name, and the exact approval binds that selection. The approval review displays the required and selected checks. The runner records them independently and supplies their results to the verification reviewer. A matching successful check is reused on resume. After correcting a transient failure, retry the checkpoint with `workflow resume KEY --retry-stage archive-check-NAME`. Changes to the published contract require the project's normal replan and exact-version approval. Publish the contract before starting dependent ticket reviews.
 
+## Execution controls
+
+Use the enrolled launcher from the target checkout. The commands below follow `workflow`.
+
+| Intent | Command | Result |
+| --- | --- | --- |
+| Record the exact review | `approve-only KEY VERSION TIER` | Saves approval and waits. Omit the tier only when a prior eligible choice is offered. |
+| Start that approval | `implement KEY VERSION` | Rechecks the decision, worktree, tracker and inputs. |
+| Approve and start together | `approve KEY VERSION TIER` | Requires explicit authorization for both actions. |
+| Hold a decision open | `pause KEY` | Requests that the current owner stop. Check status and reconcile interrupted effects. |
+| Release the current pause | `unpause KEY GENERATION` | Requires the value from status and a drained owner. Execution stays stopped. |
+| Stop permanently | `cancel KEY` | Preserves local work and evidence. Manual reconciliation may be needed for an effect already sent. |
+| Raise a specific ceiling | `extend-budget KEY plans=2` | Example for a second planning launch. Requires explicit authorization of the new total and starts no work. |
+
+A clarification never releases a hold. Use `status KEY` after a stop. Reconcile staged changes, commits, branch, PR and tracker state before continuing. Keep a legacy running sentinel in place until its owner is independently confirmed inactive. The kernel lock determines current ownership. A recorded PID or file alone cannot establish a live owner.
+
+### Ticket budgets
+
+For new tickets, optional positive integer overrides in `~/.crewtool/execution.json` use the names below. Zero disables that allowance. A ticket retains the recorded limits through retries, revisions, changes of session and reapproval. A budget extension records both totals. The routing profile and mandatory gates still apply.
+
+| Counter | Default |
+| --- | --- |
+| launches, plans, corrections, reviews | 7, 1, 2, 3 |
+| units | 24 |
+| input, uncached, output tokens | 16,000,000, 1,000,000, 90,000 |
+| active, elapsed, idle seconds | 5,400, 86,400, 480 |
+
+The runner records each session before spawning it. Missing usage reserves 1,000,000 input, 100,000 uncached and 10,000 output tokens. If only cache data is missing, all reported input counts as uncached. These are admission estimates. Providers that report usage after completion can exceed an estimate within one call. The wrapper checks actual usage before continuing. Active time includes unresolved intervals after an owner dies. Elapsed time starts when the meter is created. Legacy sessions retain their charges and measured execution durations where available.
+
+### Corrections and recovery
+
+Keep the exact approval for an in-scope defect. Group findings by acceptance ID, path and rule. Use `rework KEY VERSION` only for an authorized correction. Recheck the final revision independently. Record unrelated failures separately and keep a failing mandatory gate closed. Request a scope decision for changed paths, permissions or required behavior. Preserve the checkout on an evidence or safety hold. Informational observations require no action.
+
+A new revision consumes planning capacity. Never request a revision to replenish an allowance. Once a ceiling is reached, stop or agree a specific higher total with the human. After a release or extension, consult status for the current checkpoint. A pending archive command retains its attempts only when its inputs remain applicable. A retry names the current failed or interrupted stage. A matching completed command supplies evidence once. Preserve unknown checkpoint versions for inspection.
+
 ## Human controls
 
 Use `/project-plan` as the planning action. The examples below show the native Python launcher. With an installed plugin, pass the same action and arguments through `crewtool.py --repo CHECKOUT workflow`.
@@ -84,7 +119,7 @@ New and queued planning requests read current Linear dependencies. A blocked req
 
 Incoming Linear blocks relations queue a ticket without creating its checkout. Each prerequisite needs completed Linear status and a confirmed merge into the published target. For prerequisites outside this checkout's records, the runner looks for one merged same-repository PR from feature/KEY. Missing evidence, failed prerequisites and cycles leave tickets waiting. Correct the upstream issue and resume. Confirming a merge through the wrapper automatically rechecks queued dependents, fetches the target branch and verifies merge ancestry before creating their worktrees. Resume a waiting ticket after an external merge.
 
-Review the printed brief, cited specifications, additional dependencies and blockers. The human selects an eligible tier for the full printed version. That selection approves operations within the tier and starts execution. Use revision for changed requirements, scope, criteria or material evidence. Rejection ends the run.
+Review the printed brief, cited specifications, additional dependencies and blockers. The human selects an eligible tier for the full printed version. The selected tier bounds the approved operations. Use revision for changed requirements, scope, criteria or material evidence. Rejection ends the run.
 
 ```text
 python workflow/run.py revise EX-1 "Clarify the missing input case"
@@ -93,7 +128,7 @@ python workflow/run.py reject EX-1
 python workflow/run.py resume EX-1
 ```
 
-Approval launches separate implementation and verification sessions. Verification assesses change risk, rollback and evidence limits for the PR. The wrapper renders the delivery report from the verified Git range and sealed evidence. The wrapper keeps Ready for AI through review. After approval it rechecks the brief, assignment, status and blocking issues, then confirms In Progress before starting implementation. It records Done only after confirming a matching GitHub merge. Configure these exact Linear state names. A pending transition is saved before each update so resume can reconcile a lost response. It refuses external status changes except for verified completion described above. Run resume after CI updates or merge. There is no background watcher. Manual review is the default.
+The combined approval command launches separate implementation and verification sessions. Verification assesses change risk, rollback and evidence limits for the PR. The wrapper renders the delivery report from the verified Git range and sealed evidence. The wrapper keeps Ready for AI through review. At execution it rechecks the brief, assignment, status and blocking issues, then confirms In Progress before starting implementation. It records Done only after confirming a matching GitHub merge. Configure these exact Linear state names. A pending transition is saved before each update so resume can reconcile a lost response. It refuses external status changes except for verified completion described above. Run resume after CI updates or merge. There is no background watcher. Manual review is the default.
 
 Resume uses the saved approval under the ticket lock. An unchanged revision keeps its version and checkpoint. After a material revision, `approve KEY FULL_VERSION` approves the new brief with the prior eligible tier when offered. Select an eligible tier explicitly for an initial decision or when the saved tier changes or becomes ineligible. The two-argument form also supports a legacy pending selection for the same version. Reconcile a pending status transition before revising.
 

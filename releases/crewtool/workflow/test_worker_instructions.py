@@ -79,9 +79,25 @@ class WorkerInstructions(unittest.TestCase):
                 patch.object(w, "agent_environment", return_value="runner"), \
                 patch.object(w, "session", side_effect=AssertionError("ran a redundant planning session")):
             previous = w.stage_input(state, "runner", None, producer=["planning-review", 1],
-                                     previous_guidance=w.PREVIOUS_PACKAGED_PLANNING["guarded-npm"][0])
+                                     previous_guidance="66c8d06497bb2b180d8da0a69b01cd2003d445325131cc0ec3c9e778b9d46a6b")
             ledger.reconcile("planning-review", previous, result)
             self.assertEqual(w.planning_review(None, state, {}, "", ledger), result)
+
+    def test_historical_plan_is_not_a_revision_or_a_substitute_guidance_variant(self):
+        for revision in (True, False):
+            state = dict(key="EX-1", phase="planning", base="base", head="base", inputs="inputs", revision=1,
+                         plan={}, revisionFrom={"brief": "old"} if revision else None)
+            ledger = w.stages.Recovery(None, state, lambda *_: None, lambda value: value)
+            with patch.dict(os.environ, CREWTOOL_PROFILE="guarded-npm"), \
+                    patch.object(w, "agent_environment", return_value="runner"), \
+                    patch.object(w, "session", side_effect=RuntimeError("fresh review required")):
+                old = w.stage_input(state, "runner", None, producer=["planning-review", 1],
+                                    previous_guidance="66c8d06497bb2b180d8da0a69b01cd2003d445325131cc0ec3c9e778b9d46a6b")
+                ledger.reconcile("planning-review", old, {"ok": True})
+                other = w.phase_instructions("base", "guarded-npm", "planning", revision=not revision)
+                with patch.object(w, "phase_instructions", return_value=other), \
+                        self.assertRaisesRegex(RuntimeError, "fresh review required"):
+                    w.planning_review(None, state, {}, "", ledger)
 
     def test_worker_job_projects_ticket_and_preserves_approved_inputs(self):
         brief = "Preserve this exact approved brief with every acceptance criterion.\nAC1"

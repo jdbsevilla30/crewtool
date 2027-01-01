@@ -15,7 +15,7 @@ else:
 
 def read(folder):
     path = folder / "state.json"
-    return json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
+    return w.decisions.checkpoint(json.loads(path.read_text(encoding="utf8"))) if path.exists() else {}
 
 
 @contextmanager
@@ -118,6 +118,7 @@ def queued(folder, a, s):
         w.git("merge-base", "--is-ancestor", sha, base)
     s.update(phase="creating", worktree=str(tree), base=base, head=base,
              target=target, branch=branch, status=ready, inputs=w.fingerprint(t),
+             ticketContract=w.decisions.ticket_contract(t),
              approval=None, revision=0, sessions=[], transitions=[])
     if configured:
         s["project"] = config.digest
@@ -133,7 +134,7 @@ def worker(root, a):
               "Select merge mode only at entry")
     folder = root / a.key
     original = Path.cwd()
-    with lock(folder), w.providers.probe_scope():
+    with lock(folder), w.execution.ownership(folder), w.providers.probe_scope():
         if (folder / "running").exists():
             raise FileExistsError("Legacy running lock exists")
         s = read(folder)
@@ -156,7 +157,9 @@ def worker(root, a):
                     tier = w.restore_approval(folder, s)
                     print(a.key, "Already approved", s["approval"], s["phase"], tier or "",
                           w.brief_path(folder, s), s.get("blocked") or "")
-                    if tier is None and s["phase"] != "done" and "number" not in s:
+                    if s.get("awaitingStart"):
+                        print("Approved. Start with implement", a.key, s["awaitingStart"])
+                    elif tier is None and s["phase"] != "done" and "number" not in s:
                         print("Untiered approval. Review workflow/usage.md before attest-guarded or revise.")
                     elif s["phase"] != "done":
                         print("Continue with python -B workflow/run.py resume", a.key)
@@ -169,6 +172,11 @@ def worker(root, a):
             w.require(not s or not a.auto_merge or s["auto"], "Cannot change merge mode")
         else:
             w.require(s and s["key"] == a.key, "Missing checkpoint")
+        if getattr(a, "plan_only", False) and s.get("approval") and s["phase"] != "review":
+            w.require(a.value == s["approval"] and getattr(a, "tier", None) in
+                      (None, s.get("decision", {}).get("tier")), "Wrong version or tier")
+            print("Approval already recorded. No execution started.")
+            return
         if a.action == "approve" and s["phase"] != "review":
             w.require(s["phase"] in w.ACTIVE | {"done"} and a.value == s.get("approval")
                       and getattr(a, "tier", None) in (None, s.get("decision", {}).get("tier")),
@@ -243,6 +251,9 @@ def status(root, key):
     valid(key)
     folder = root / key
     s = read(folder)
+    if not s and w.execution.read(folder, "preflight"):
+        print(key, "Blocked before ticket creation. Correct preflight and retry the original command.")
+        return
     w.require(s.get("key") == key, "Missing or unexpected checkpoint")
     try:
         with lock(folder):
@@ -253,6 +264,19 @@ def status(root, key):
         s = read(folder)
     print(key, s["phase"], s.get("version", ""))
     print("Current head", s.get("head") or "pending")
+    if w.execution.status(folder, s):
+        return
+    if not owned and w.decisions.correctable_after_extension(s, w.execution.ceilings(folder, w.execution.read(folder, "control"))):
+        print("Correction budget extended. Recovery: rework", key, s["approval"])
+        return
+    if s.get("awaitingStart"):
+        print("Approved. No implementation started. Recovery: implement", key, s["awaitingStart"])
+        return
+    deferred = [item for item in s.get("findings", {}).values() if item["class"] == "B"]
+    if deferred:
+        print("Separate follow-up candidates:", len(deferred))
+        for item in deferred:
+            print(w.redact(item["observation"]))
     records = s.get("stages", {})
     identity = w.stages.checkpoint_identity(s)
     name = s.get("currentStage")
@@ -301,6 +325,13 @@ def schedule(a):
     keys = list(dict.fromkeys(a.keys))
     w.require(a.action == "/project-plan" or len(a.keys) == 1,
               "Decisions apply to exactly one ticket")
+    if a.action in w.execution.CONTROL:
+        key = keys[0]
+        valid(key)
+        folder = root / key
+        w.require(read(folder).get("key") == key, "Missing or unexpected checkpoint")
+        print(w.execution.control(folder, a.action, a.value, lock))
+        return
     if a.action == "status":
         status(root, keys[0])
         return

@@ -168,6 +168,8 @@ class Recovery:
             self.retried = True
         record = dict(input=fingerprint, status="running", attempts=attempt,
                       checkpoint=checkpoint_identity(self.state))
+        previous_stage = self.state.get("currentStage")
+        prior = self.state.get("stages", {}).get(name)
         self.state["currentStage"] = name
         blocker = self.state.get("blocker")
         if blocker and (blocker.get("stage") != name
@@ -186,11 +188,23 @@ class Recovery:
         telemetry.event("stage_started", **fields,
                         changedInputs=bool(attempt == 1 and record_before and not native), reconciled=native)
         try:
+            if __package__:
+                from . import execution
+            else:
+                import execution
+            execution.guard()
             result = execute()
+            execution.progress()
             encoded = json.dumps(result, ensure_ascii=False)
             if self.redact(encoded) != encoded:
                 raise StageFailed("stage output contains a credential-like value", persistent=True)
         except Exception as error:
+            if getattr(error, "admission", False):
+                execution.restore_admission(self.state, name, prior, previous_stage)
+                if blocker:
+                    self.state["blocker"] = blocker
+                self.save(self.folder, self.state)
+                raise
             record.update(status="failed", error=self.redact(getattr(error, "cause", str(error)))[:600],
                           persistent=isinstance(error, StageFailed) and error.persistent,
                           category=error.category if isinstance(error, StageFailed) else "workflow")

@@ -9,6 +9,12 @@ from .scheduler import lock, read
 from .stages import checksum
 
 
+def specification(approved, receipt):
+    description = approved["description"].replace("\r\n", "\n")
+    return (f"# {receipt['key']} {approved['title']}\n\n{receipt['url']}\n\n"
+            f"{receipt['state']}\n\n{description}\n")
+
+
 def run(args, origin, repo, home, save):
     root = Path(home, ".crewtool", "intake")
     if args.intake_action == "list":
@@ -84,18 +90,17 @@ def run(args, origin, repo, home, save):
             if changed["changed"]:
                 state["blocker"] = args.category
                 save(folder_state, state)
-        if args.intake_action == "exported" and state["disposition"] != "done":
+        if args.intake_action == "exported":
             receipt = state.get("receipt")
             if not receipt:
                 raise ValueError("Confirm the Linear receipt before completing the export.")
             path = repo / "specs" / "features" / (receipt["key"] + ".md")
-            content = path.read_text(encoding="utf8")
-            required = [*receipt.values(), approved["title"], approved["description"].replace("\r\n", "\n")]
-            if not all(value in content for value in required):
+            if path.resolve() != path.absolute() or path.read_text(encoding="utf8") != specification(approved, receipt):
                 raise ValueError("The specification differs from the approved draft or confirmed receipt.")
-            state.update(disposition="done", specification=path.relative_to(repo).as_posix())
-            state.pop("blocker", None)
-            save(folder_state, state)
+            if state["disposition"] != "done":
+                state.update(disposition="done", specification=path.relative_to(repo).as_posix())
+                state.pop("blocker", None)
+                save(folder_state, state)
         print(json.dumps(dict(filing_checkpoint(state), draftPath=str(approved_draft), **changed), sort_keys=True))
     return 0
 
