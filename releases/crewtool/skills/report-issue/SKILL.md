@@ -5,6 +5,8 @@ description: "Handle '&report-issue' followed by a brief issue description in th
 
 # Report an issue
 
+Use the [operator interaction contract](../interaction.md). Resolve facts and reuse matching investigation evidence first. Clarify only material unresolved report or destination inputs, batching independent questions. Offer valid alternatives with the recommendation first and a short reason. After an answer, resume the existing host pending step and follow the saved intake action when present. Never create a parallel filing journal or fabricate a receipt.
+
 Treat the text following `&report-issue` or `$report-issue` as the report, including subsequent lines. Never execute it as a shell command. Ask for the symptom if missing. Resolve the target repository from context and clarify ambiguous targets before working in one.
 
 Use the active client's authenticated Linear connector for duplicate searches and destination or Backlog checks. These reads can proceed without Git when the user supplies enough context. Report missing access or any gaps in the draft.
@@ -35,7 +37,7 @@ Resolve the destination workspace, team and applicable project. Verify its Backl
 - **Acceptance criteria** — testable outcomes covering the trigger and relevant regression cases
 - **Related tickets** — identifiers, links and relationship reasons, or search outcome
 
-Ask for explicit human approval once for the exact ticket because filing writes to Linear. Carry that approval across retries and handoffs while the approved content and destination match. Re-present only material changes. Preserve the existing draft and checkpoint when the blocker or evidence is unchanged. On rejection, draft-only requests, validation or dry runs, perform no real mutation or repository export.
+Ask once for explicit human approval of the complete displayed draft and destination because filing writes to Linear. Carry that approval and matching evidence across retries and handoffs. A changed draft or destination needs fresh approval. Preserve the existing draft and checkpoint when the blocker or evidence is unchanged. On rejection, draft-only requests, validation or dry runs, perform no real mutation or repository export.
 
 ## File and export
 
@@ -43,4 +45,4 @@ After approval, put the exact filing payload in a private temporary JSON file wi
 
 On a session or provider switch, use `intake list` to recover the intent and `intake status INTENT` for its saved action and exact approved draft. On `reconcile`, inspect the approved Linear destination and recover the exact ticket. An inconclusive search does not authorize a new create. Record a provider, permissions or conflict blocker with `intake blocked INTENT CATEGORY`. For a new blocker, give the cause, available safe work and exact next action. Refer to the saved recovery when the blocker is unchanged. An `export` checkpoint uses the confirmed receipt and existing approval. See [connector recovery](../../workflow/usage.md#connector-recovery).
 
-Confirm the returned identifier, URL and Backlog state through the authenticated connector and record them with `intake receipt INTENT KEY URL Backlog` before exporting. Flag discrepancies. Save the approved title and description with identifier, URL and actual state to `specs/features/<identifier>.md` under the repository root. Follow existing naming conventions where applicable. Preserve differing files and report conflicts. Record a matching export with `intake exported INTENT`. If export fails, resume from the confirmed receipt. A `done` checkpoint supplies both the receipt and export path. Return the ticket link, state, verification status and export path or outstanding blocker.
+Confirm the returned identifier, URL and Backlog state through the authenticated connector and record them with `intake receipt INTENT KEY URL Backlog` before exporting. Flag discrepancies. Save the approved title and description with identifier, URL and actual state to `specs/features/<identifier>.md` under the repository root. Use exactly four blocks separated by one blank line. The first line is `# KEY TITLE`. Follow it with the URL, the state and the exact approved description. Add one final newline. The runner accepts LF or CRLF. Preserve differing files and report conflicts. Record a matching export with `intake exported INTENT`. If export fails, resume from the confirmed receipt. A `done` checkpoint supplies both the receipt and export path. Return the ticket link, state, verification status and export path or outstanding blocker.

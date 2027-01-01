@@ -253,13 +253,13 @@ def verify(folder, s, proof, ticket, brief, retry):
     state["binding"] = w.stages.checksum(state)
     saved = folder / "state.json"
     if saved.exists():
-        previous = json.loads(saved.read_text(encoding="utf8"))
+        previous = w.decisions.checkpoint(json.loads(saved.read_text(encoding="utf8")))
         w.require(all(previous.get(k) == v for k, v in state.items())
                   and previous["sessions"][:len(s["sessions"])] == s["sessions"],
                   "Recovery inputs changed. Preserve the previous evidence for inspection.")
         # A completed review can outlive a failed scan. Restore the worker's
         # evidence as well as its stage, without importing any publication state.
-        for key in ("stages", "currentStage", "sessions", "workerCheckpoint", "implementationContext",
+        for key in ("checkpointSchema", "stages", "currentStage", "sessions", "workerCheckpoint", "implementationContext",
                     "inspectionEvidence"):
             if key in previous:
                 state[key] = previous[key]
@@ -268,7 +268,7 @@ def verify(folder, s, proof, ticket, brief, retry):
     if retry:
         w.require(state["stages"].get(retry, {}).get("status") in ("failed", "running"),
                   "That recovery stage is not awaiting a retry")
-    w.check(state, external_done=True, snapshot=ticket)
+    w.check(dict(state, **{k: s[k] for k in ("ticketContract",) if k in s}), external_done=True, snapshot=ticket)
     config = w.project_contract(state)
     ledger = w.stages.Recovery(folder, state, w.save, w.redact, retry)
     merge = proof["merge"]

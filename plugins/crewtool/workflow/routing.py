@@ -31,7 +31,7 @@ LIMITS = {"task_attempts": (3, 6), "ticket_units": (48, 500), "escalations": (1,
 RISK_PATH = re.compile(
     r"(?:^|/)(?:\.github/workflows|migrations?|auth(?:entication|orization)?|permissions?|security|"
     r"billing|secrets?|credentials?)(?:[/._-]|$)|"
-    r"(?:^|/)workflow/(?:run|stages|scheduler|tier_policy|routing|providers)\.py$", re.I
+    r"(?:^|/)workflow/(?:run|stages|scheduler|tier_policy|routing|providers|execution|decisions|supervision)\.py$", re.I
 )
 
 

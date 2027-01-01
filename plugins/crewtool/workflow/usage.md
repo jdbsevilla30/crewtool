@@ -88,7 +88,42 @@ python -B "<installed-plugin>/crewtool.py" --repo "<checkout>" workflow prefligh
 
 Omitting `--target` selects `main`. The launcher reads the published target and pins its verification contract in the ticket. Changes to the selected target, manifest, guidance or workflow stop an active run. Keep those files and archive attributes under separate review.
 
-Configured projects use host model routes from `~/.crewtool/routing.json` or an absolute `CREWTOOL_ROUTING_FILE` outside the worktree. With no file, the runner selects the packaged Codex defaults. Check the route and provider login if a launch fails. Model launch budgets apply alongside the existing stage limits. Correct the reported cause before using the named retry. The npm checks and optional auto-merge instructions below apply only to profiles that support them.
+Configured projects use host model routes from `~/.crewtool/routing.json` or an absolute `CREWTOOL_ROUTING_FILE` outside the worktree. Reviews start at Standard unless risk signals or a task minimum require Advanced. See [Model routing](model-routing.md) for a working configuration example, provider login checks, launch budgets and recovery. Delivery runs without a model. Configured projects retain Guarded verification and manual merge. The npm checks and optional auto-merge instructions below apply only to profiles that support them.
+
+## Execution controls
+
+Use the enrolled launcher from the target checkout. The commands below follow `workflow`.
+
+| Intent | Command | Result |
+| --- | --- | --- |
+| Record the exact review | `approve-only KEY VERSION TIER` | Saves approval and waits. Omit the tier only when a prior eligible choice is offered. |
+| Start that approval | `implement KEY VERSION` | Rechecks the decision, worktree, tracker and inputs. |
+| Approve and start together | `approve KEY VERSION TIER` | Requires explicit authorization for both actions. |
+| Hold a decision open | `pause KEY` | Requests that the current owner stop. Check status and reconcile interrupted effects. |
+| Release the current pause | `unpause KEY GENERATION` | Requires the value from status and a drained owner. Execution stays stopped. |
+| Stop permanently | `cancel KEY` | Preserves local work and evidence. Manual reconciliation may be needed for an effect already sent. |
+| Raise a specific ceiling | `extend-budget KEY plans=2` | Example for a second planning launch. Requires explicit authorization of the new total and starts no work. |
+
+A clarification never releases a hold. Use `status KEY` after a stop. Reconcile staged changes, commits, branch, PR and tracker state before continuing. Keep a legacy running sentinel in place until its owner is independently confirmed inactive. The kernel lock determines current ownership. A recorded PID or file alone cannot establish a live owner.
+
+### Ticket budgets
+
+For new tickets, optional positive integer overrides in `~/.crewtool/execution.json` use the names below. Zero disables that allowance. A ticket retains the recorded limits through retries, revisions, changes of session and reapproval. A budget extension records both totals. The routing profile and mandatory gates still apply.
+
+| Counter | Default |
+| --- | --- |
+| launches, plans, corrections, reviews | 7, 1, 2, 3 |
+| units | 24 |
+| input, uncached, output tokens | 16,000,000, 1,000,000, 90,000 |
+| active, elapsed, idle seconds | 5,400, 86,400, 480 |
+
+The runner records each session before spawning it. Missing usage reserves 1,000,000 input, 100,000 uncached and 10,000 output tokens. If only cache data is missing, all reported input counts as uncached. These are admission estimates. Providers that report usage after completion can exceed an estimate within one call. The wrapper checks actual usage before continuing. Active time includes unresolved intervals after an owner dies. Elapsed time starts when the meter is created. Legacy sessions retain their charges and measured execution durations where available.
+
+### Corrections and recovery
+
+Keep the exact approval for an in-scope defect. Group findings by acceptance ID, path and rule. Use `rework KEY VERSION` only for an authorized correction. Recheck the final revision independently. Record unrelated failures separately and keep a failing mandatory gate closed. Request a scope decision for changed paths, permissions or required behavior. Preserve the checkout on an evidence or safety hold. Informational observations require no action.
+
+A new revision consumes planning capacity. Never request a revision to replenish an allowance. Once a ceiling is reached, stop or agree a specific higher total with the human. After a release or extension, consult status for the current checkpoint. A pending archive command retains its attempts only when its inputs remain applicable. A retry names the current failed or interrupted stage. A matching completed command supplies evidence once. Preserve unknown checkpoint versions for inspection.
 
 ## Human controls
 
@@ -108,7 +143,7 @@ Every new or queued planning request reads Linear and fetches origin/main, inclu
 
 Incoming Linear blocks relations queue a ticket without creating its checkout. Each prerequisite needs completed Linear status and a confirmed merge into main. For prerequisites outside this checkout's records, the runner looks for one merged same-repository PR from feature/KEY. Missing evidence, failed prerequisites and cycles leave tickets waiting. Correct the upstream issue and resume. Confirming a merge through the wrapper automatically rechecks queued dependents, fetches main and verifies merge ancestry before creating their worktrees. Resume a waiting ticket after an external merge.
 
-Review the printed brief, cited specifications, additional dependencies and blockers. The human selects a tier for the full printed version. The selection approves operations within that tier and starts execution. Use revision for changed requirements, scope, criteria, or material evidence. Rejection ends the run.
+Review the printed brief, cited specifications, additional dependencies and blockers. The human selects a tier for the full printed version. The selected tier bounds the approved operations. Use revision for changed requirements, scope, criteria, or material evidence. Rejection ends the run.
 
 ```text
 python workflow/run.py revise EX-1 "Clarify the missing input case"
@@ -117,7 +152,7 @@ python workflow/run.py reject EX-1
 python workflow/run.py resume EX-1
 ```
 
-Approval launches implementation and verification in separate sessions. The runner renders delivery from the verified evidence. The wrapper keeps Ready for AI through review. After approval it rechecks the brief, assignment, status and blocking issues, then confirms In Progress before starting implementation. It records Done only after confirming a matching GitHub merge. Configure these exact Linear state names. A pending transition is saved before each update so resume can reconcile a lost response. It refuses external status changes except for verified completion described above. Run resume after CI updates or merge. There is no background watcher. Manual review is the default.
+The combined approval command launches implementation and verification in separate sessions. The runner renders delivery from the verified evidence. The wrapper keeps Ready for AI through review. At execution it rechecks the brief, assignment, status and blocking issues, then confirms In Progress before starting implementation. It records Done only after confirming a matching GitHub merge. Configure these exact Linear state names. A pending transition is saved before each update so resume can reconcile a lost response. It refuses external status changes except for verified completion described above. Run resume after CI updates or merge. There is no background watcher. Manual review is the default.
 
 The version covers the ticket, merge mode, revision number, brief text and acceptance IDs. Verification must supply an actual result and a successful recorded command for each ID. Review the report against the transcript for test relevance and completeness. Read-only verification stops if required tests cannot run under sandbox restrictions.
 
@@ -256,7 +291,7 @@ Run `python -B workflow/profile_workflow.py --repeat 2` from the plugin director
 
 ### Windows verification
 
-Before each model session the wrapper runs a read-only sandbox probe for a tracked skill, Git access and the assigned repository root. The Windows child uses the unelevated sandbox explicitly. Only an implementation session creating edits receives workspace write access. If the probe fails, check the native Codex executable, Git and the reported checkout path. Resume after restoring access.
+For configured projects, Codex checks the assigned repository root with a read-only Git probe and uses the unelevated Windows sandbox. Claude Code checks its version and required flags and uses restricted file tools. The legacy Codex preflight also checks a tracked skill. Only implementation sessions creating or repairing edits receive write access. If a probe fails, check the selected native executable, its capabilities and the reported checkout path. Resume after restoring access.
 
 Windows workspace-write uses a restricted token. The app deliberately creates protected directories with an ACL granting access only to the current user. The restricted process can create and inspect the directory but cannot write a child file through that ACL. Keep the ACL intact and run private-storage tests in the wrapper's credential-filtered host archive. The archive uses the normal runner account, an isolated temporary directory and fixed commands on the exact reviewed commit. No model session gets host access.
 

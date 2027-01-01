@@ -14,7 +14,9 @@ PACKAGE = Path(__file__).resolve().parent
 LEGACY_ORIGIN = "616dbcd768c878b2dd88369db9671d246386e70aba2b7cb4460686b19b72f041"
 LEGACY_PROFILE = "a4b8feb250b19f71287376ac304e2ff9712d7894dd0bbcd6ea118fec50e5436c"
 LEGACY_TEAM = "e43306c5ca7bcaf8a37315ac8a4507f89d3cd559857aa38a18af208f9ff1bc39"
-COMPATIBLE_INSTALLS = {"bf9f7401533efa038d446cd75e44cfc416faabb74ec80af1c1336df19ffb1245"}
+COMPATIBLE_INSTALLS = {
+    "453850b899305d5e0123c0c3fc5d420e307c936cc3cede4489f19c76553513fc",
+    "bf9f7401533efa038d446cd75e44cfc416faabb74ec80af1c1336df19ffb1245"}
 PROFILES = ("legacy", "guarded-npm", "configured")
 GITHUB = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
                     r"([\w.-]+/[\w.-]+?)(?:\.git)?", re.IGNORECASE)
@@ -63,7 +65,7 @@ def install_digest():
     paths.extend(PACKAGE / "workflow" / name for name in
                  ("run.py", "scheduler.py", "conventions.py", "tier_policy.py", "stages.py", "telemetry.py",
                   "implementation.py", "intake.py", "merge_recovery.py", "project.py", "providers.py",
-                  "routing.py", "verification.py", "roster.py", "project_schema.py", "worker.md",
+                  "decisions.py", "execution.py", "supervision.py", "routing.py", "verification.py", "roster.py", "project_schema.py", "worker.md",
                   "verification.md", "usage.md", "model-routing.md"))
     paths.extend((PACKAGE / ".github/workflows").glob("*.yml"))
     for directory in (".agents/skills", "skills"):

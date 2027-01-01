@@ -93,7 +93,8 @@ class ConfiguredProjects(unittest.TestCase):
             folder = common / "ticket-runs" / key
             folder.mkdir(parents=True)
             config = w.project_config(base)
-            issue = dict(identifier=key, state=dict(name=config.states[1]), assignee=dict(id="fixture"),
+            issue = dict(identifier=key, id="id", title="Probe", description="scope", comments=dict(nodes=[]),
+                         state=dict(name=config.states[1], type="started"), assignee=dict(id="fixture"),
                          inverseRelations=dict(nodes=[]))
             state = dict(key=key, worktree=str(Path.cwd()), repo=w.origin(), target="main", branch=branch,
                          base=base, head=old_head, auto=False, project=config.digest, phase="review",

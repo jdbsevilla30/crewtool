@@ -5,6 +5,7 @@ import hashlib
 import json
 import io
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -34,9 +35,143 @@ def load_tests(loader, tests, pattern):
     if pattern == "test_run.py":
         import test_project
         import test_roster
-        for module in (test_project, test_roster):
+        import test_routing
+        for module in (test_project, test_roster, test_routing):
             tests.addTests(loader.loadTestsFromModule(module))
     return tests
+
+
+class PackagedInteractionContractTests(unittest.TestCase):
+    """Check shipped instructions; these do not simulate a live client or connector."""
+
+    root = Path(__file__).resolve().parents[3]
+    development = root / "plugins/crewtool"
+    release = root / "releases/crewtool"
+    packages = (development, release)
+
+    def instructions(self, path):
+        # Ignore Markdown code spans, wrapping and capitalization in prose.
+        return " ".join(path.read_text(encoding="utf-8").replace("`", "").lower().split())
+
+    def assert_terms(self, body, *terms):
+        for term in terms:
+            self.assertIn(term, body)
+
+    def assert_sequence(self, body, *steps):
+        for step in steps:
+            _, match, body = body.partition(step)
+            self.assertTrue(match, f"Missing or out-of-order step: {step}")
+
+    def test_all_decision_entrypoints_reference_the_packaged_contract(self):
+        for package in self.packages:
+            guide = package / "skills/interaction.md"
+            for path in ("skills/generate-roster/SKILL.md", "skills/project-plan/SKILL.md",
+                         "skills/project-implement/SKILL.md", "skills/project-refine/SKILL.md",
+                         "skills/report-issue/SKILL.md", ".agents/skills/project-plan/SKILL.md",
+                         ".agents/skills/project-implement/SKILL.md"):
+                with self.subTest(package=package, path=path):
+                    skill = package / path
+                    links = re.findall(r"\]\(([^)]*interaction\.md)(?:#[^)]*)?\)",
+                                       skill.read_text(encoding="utf-8"))
+                    self.assertEqual(len(links), 1)
+                    self.assertFalse(Path(links[0]).is_absolute())
+                    self.assertEqual((skill.parent / links[0]).resolve(strict=True), guide.resolve(strict=True))
+
+    def test_shared_guide_and_host_boundaries(self):
+        guide = "skills/interaction.md"
+        self.assertEqual((self.development / guide).read_text(encoding="utf-8"),
+                         (self.release / guide).read_text(encoding="utf-8"))
+        body = self.instructions(self.development / guide)
+        self.assert_terms(body, "resolve deterministic inputs", "ask only", "invalid", "ambiguous",
+                          "incomplete", "low-confidence", "material decision", "valid alternatives",
+                          "recommended valid option first", "explain briefly why", "batch independent questions",
+                          "validate the answer", "never switch modes", "stop at the existing checkpoint",
+                          "do not ask during unattended automation", "blocker and resumption action",
+                          "preserve terminal outcomes", "do not restart completed work",
+                          "recommendation is not approval", "matching saved approval", "fresh decision")
+        self.assert_sequence(body, "prefer", "native interactive question tool", "host and current mode",
+                             "unavailable or prohibited", "numbered options", "numbered reply", "custom input")
+
+    def test_roster_and_refinement_clarify_only_material_gaps(self):
+        for package in self.packages:
+            with self.subTest(package=package):
+                roster = self.instructions(package / "skills/generate-roster/SKILL.md")
+                self.assert_terms(roster, "configured default", "deterministically before dispatch",
+                                  "clarify only the unresolved material input", "evidence-backed valid alternatives",
+                                  "do not infer a project from a title", "--ready-state", "unresolved selector",
+                                  "clarify before a new invocation", "sanitized error", "without a worker")
+                refine = self.instructions(package / "skills/project-refine/SKILL.md")
+                self.assert_terms(refine, "clarify only material", "batch independent questions",
+                                  "tier recommendation is not approval", "do not edit code")
+
+    def test_planning_and_implementation_decisions(self):
+        for package in self.packages:
+            for entry in ("skills", ".agents/skills"):
+                with self.subTest(package=package, entry=entry):
+                    plan = self.instructions(package / entry / "project-plan/SKILL.md")
+                    implement = self.instructions(package / entry / "project-implement/SKILL.md")
+                    for body in (plan, implement):
+                        self.assert_sequence(body, "eligible tiers", "recommend", "short reason",
+                                             "explicit selection", "eligible tier", "exact displayed brief",
+                                             "authorizes", "existing runner")
+                        self.assert_terms(body, "recommendation", "highlight", "stale reply",
+                                          "ambiguous answer", "does not authorize")
+                        self.assertRegex(body, r"reuse (?:a )?matching saved (?:decision|approval)")
+                    self.assert_terms(plan, "clarify only material planning gaps", "batching independent questions",
+                                      "full version", "guarded is the only eligible tier", "project-implement",
+                                      "changed brief", "fresh", "saved decision")
+                    self.assert_terms(implement, "unresolved material decisions", "pending review",
+                                      "exact brief and version", "handed off from project-plan", "resume")
+                    if package == self.release:
+                        self.assert_terms(plan, "never approve from planning", "recorded tier")
+                        self.assert_terms(implement, "revised brief", "fresh approval", "saved approval",
+                                          "saved tier changes or becomes ineligible")
+
+    def test_roster_boundary_clarifies_unresolved_inputs_before_mutation(self):
+        import roster
+        from test_roster import Linear, PID
+
+        api = Linear()
+        with patch.object(roster.run, "linear", side_effect=api) as transport:
+            self.assertEqual(roster.resolve(PID)["id"], PID)
+            self.assertEqual(transport.call_args.kwargs["filter"], {"id": {"eq": PID}})
+            self.assertEqual(api.writes, [])
+            with self.assertRaisesRegex(ValueError, "--ready-state"):
+                roster.generate(None, PID, None, ready="Doing")
+            self.assertEqual(api.writes, [])
+            for projects in ([], api.projects * 2):
+                api.projects = projects
+                with self.assertRaisesRegex(ValueError, "Missing or ambiguous Linear project.*--project"):
+                    roster.generate(None, PID, None)
+                self.assertEqual(api.writes, [])
+            api.fail.add(roster.PROJECTS)
+            with self.assertRaisesRegex(ValueError, "project lookup.*retry") as error:
+                roster.generate(None, PID, None)
+            self.assertNotIn("private transport detail", str(error.exception))
+            self.assertEqual(api.writes, [])
+
+    def test_reporting_instructions_bind_and_resume_without_inventing_receipts(self):
+        for package in self.packages:
+            with self.subTest(package=package):
+                report = self.instructions(package / "skills/report-issue/SKILL.md")
+                self.assert_terms(report, "reuse matching investigation evidence", "clarify only material",
+                                  "batching independent questions", "explicit human approval",
+                                  "complete displayed draft and destination", "resume the existing host pending step",
+                                  "changed draft or destination", "fresh approval", "across retries and handoffs",
+                                  "never create a parallel filing journal", "fabricate a receipt")
+                if package == self.release:
+                    self.assert_sequence(report, "confirm enrollment", "explicit human approval",
+                                         "intake claim draft_file", "only create-once", "single connector call",
+                                         "intake list", "intake status intent", "on reconcile",
+                                         "does not authorize a new create", "intake receipt intent key url backlog",
+                                         "specs/features/", "intake exported intent", "if export fails",
+                                         "resume from the confirmed receipt", "done checkpoint")
+                else:
+                    self.assert_terms(report, "connector/reconciliation flow")
+                    self.assert_sequence(report, "after approval", "linear save_issue", "create mode once",
+                                         "uncertain submission", "reconcile by searching linear",
+                                         "confirmed creation", "specs/features/", "if export fails",
+                                         "resume from the confirmed ticket", "without creating another")
 
 
 class RepositoryRootTests(unittest.TestCase):
@@ -57,7 +192,7 @@ class RepositoryRootTests(unittest.TestCase):
 
 class ConfiguredRuntimeTests(unittest.TestCase):
     def test_configured_runner_uses_guarded_routes_and_archived_evidence(self):
-        self.run_configured_ticket()
+        self.run_configured_ticket(advanced_review=True)
 
     def test_delivery_summary_override_does_not_start_another_worker(self):
         self.run_configured_ticket(summary_route=True)
@@ -81,7 +216,10 @@ class ConfiguredRuntimeTests(unittest.TestCase):
         self.run_configured_ticket(interrupted_push=True)
 
     def run_configured_ticket(self, *, replan=False, scenario="normal", baseline=False, additional=False,
-                              interrupted_push=False, summary_route=False):
+                              interrupted_push=False, summary_route=False, advanced_review=False):
+        allowance = patch.dict(w.execution.DEFAULTS, plans=2, corrections=1)
+        allowance.start()
+        self.addCleanup(allowance.stop)
         implementation_blocked = replan
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -130,7 +268,10 @@ class ConfiguredRuntimeTests(unittest.TestCase):
         w.git("clone", "--bare", ".", str(remote))
         w.git("remote", "add", "origin", str(remote))
         route = root / "routes.json"
-        route.write_text(json.dumps({"tasks": {"delivery-summary": {}}} if summary_route else {}))
+        tasks = {"delivery-summary": {}} if summary_route else {}
+        if advanced_review:
+            tasks["verification-review"] = {"minimum": "advanced"}
+        route.write_text(json.dumps({"tasks": tasks}))
         key = "EX-7"
         states = [dict(name=name, type=kind, id=kind)
                   for name, kind in zip(config["linearStates"], ("unstarted", "started", "completed"))]
@@ -336,7 +477,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                     with redirect_stdout(io.StringIO()) as stopped:
                         invoke("status")
                     self.assertIn("Current head " + corrected["head"], stopped.getvalue())
-                    self.assertIn("Recovery: revise " + key, stopped.getvalue())
+                    self.assertIn("Recovery: extend-budget " + key, stopped.getvalue())
                     self.assertEqual(stopped.getvalue().count("Recovery:"), 1)
                     with self.assertRaisesRegex(RuntimeError, "Correction limit reached"):
                         invoke("rework", state["version"])
@@ -369,6 +510,11 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                 target = base
             state = scheduler.read(folder)
             self.assertEqual(phases, expected_phases)
+            if advanced_review:
+                self.assertEqual([entry["routingTier"] for entry in state["sessions"]],
+                                 ["standard", "standard", "advanced"])
+                self.assertEqual(w.selection(state), "guarded")
+                self.assertFalse(state["auto"])
             if summary_route:
                 self.assertEqual([entry["phase"] for entry in state["sessions"]], phases)
                 self.assertNotIn("deliveryWarning", state)
@@ -906,7 +1052,11 @@ class GuardedVerification(unittest.TestCase):
 
     def test_review_replays_the_ticket_relation_floor_without_fetching_the_ticket(self):
         s, config = self.state, self.config
-        ticket = dict(inverseRelations=dict(nodes=[dict(type="related")] * 4))
+        ticket = dict(inverseRelations=dict(nodes=[dict(type="related")] * 5))
+        self.assertEqual(w.relation_count(ticket), 0)
+        ticket["inverseRelations"]["nodes"].extend(
+            dict(type="blocks", issue=dict(identifier=f"EX-{i}")) for i in range(4))
+        self.assertEqual(w.relation_count(ticket), 4)
         s.update(plan=dict(paths=["probe.py"]), verificationRelationCount=w.relation_count(ticket))
         choice = w.worker_selection("verification-review", s, ticket, w.routing_config())
         self.assertEqual(list(choice[0]), ["advanced"])
@@ -1711,6 +1861,9 @@ class Workflow(unittest.TestCase):
         w.git("remote", "set-url", "--push", "origin", "https://github.com/test/example.git")
 
     def setUp(self):
+        allowance = patch.dict(w.execution.DEFAULTS, plans=5)
+        allowance.start()
+        self.addCleanup(allowance.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.addCleanup(os.chdir, Path.cwd())
@@ -1945,6 +2098,67 @@ class Workflow(unittest.TestCase):
     def approve(self):
         self.invoke("approve", self.state()["version"], tier="guarded")
 
+    def test_pending_archive_retry_after_revision(self):
+        self.invoke()
+        with patch.object(w, "archive_units", side_effect=OSError("archive offline")):
+            with self.assertRaisesRegex((RuntimeError, OSError), "archive offline"):
+                self.dispatch("approve", self.state()["version"], False, "guarded")
+        first = self.state()
+        self.invoke("revise", "Does this change the requirements?")
+        unchanged = self.state()
+        self.assertEqual(unchanged["approval"], first["approval"])
+        self.assertEqual(unchanged["currentStage"], "archive-units")
+        self.plan_update = " with a changed acceptance criterion"
+        self.invoke("revise", "Change the acceptance criterion")
+        review = self.state()
+        self.assertIsNone(review["approval"])
+        with self.assertRaisesRegex(RuntimeError, "archive"):
+            self.invoke("approve", review["version"], tier="guarded")
+        self.assertEqual(self.state()["currentStage"], "archive-units")
+        self.invoke("resume", retry_stage="archive-units")
+        self.assertEqual(self.archive_calls, 1)
+        self.assertEqual(self.state()["phase"], "publish")
+        with self.assertRaises(RuntimeError):
+            self.invoke("resume", retry_stage="archive-units")
+
+    def test_tracker_metadata_and_wrong_state_type(self):
+        self.invoke()
+        self.issue["state"]["type"] = "completed"
+        with self.assertRaisesRegex(RuntimeError, "status"):
+            self.approve()
+        self.assertNotIn("implementation", self.events)
+        self.issue["state"]["type"] = "unstarted"
+        self.issue["assignee"]["id"] = "different"
+        with self.assertRaisesRegex(RuntimeError, "assignee changed"):
+            self.approve()
+        self.issue["assignee"]["id"] = "a"
+        self.issue["assignee"]["name"] = "Updated display name"
+        self.issue["comments"]["nodes"].append(dict(id="thanks", body="Thanks!"))
+        self.issue["inverseRelations"]["nodes"].append(
+            dict(type="related", issue=dict(identifier="EX-2", state=dict(type="started"))))
+        self.approve()
+        self.assertEqual(self.events.count("planning"), 1)
+
+    def test_approval_stops_until_exact_start(self):
+        self.invoke()
+        version = self.state()["version"]
+        args = SimpleNamespace(action="approve", plan_only=True, tier="guarded", key="EX-1",
+                               value=version, auto_merge=False, parallel=2, keys=["EX-1"],
+                               retry_stage=None, rework=False)
+        for _ in range(2):
+            scheduler.worker(self.folder.parent, args)
+        before = self.state()
+        self.assertEqual(before["awaitingStart"], version)
+        with self.assertRaisesRegex(RuntimeError, "implement"):
+            self.invoke("resume")
+        with self.assertRaisesRegex(RuntimeError, "exact pending"):
+            self.invoke("implement", "wrong")
+        self.assertEqual(self.events.count("implementation"), 0)
+        self.invoke("implement", version)
+        self.assertEqual(self.events.count("implementation"), 1)
+        self.assertEqual(self.state()["approvedDecision"], before["approvedDecision"])
+        self.assertEqual(self.state()["phase"], "publish")
+
     def approve_through_dispatch(self):
         self.dispatch("approve", self.state()["version"], False, "guarded")
 
@@ -1998,6 +2212,17 @@ class Workflow(unittest.TestCase):
         self.assertRaises(RuntimeError, self.invoke, "approve", version, tier="guarded")
         self.invoke("resume")
         self.assertEqual(self.state()["decision"], state["decision"])
+
+    def test_matching_decision_survives_resume_and_stale_version_is_rejected(self):
+        self.invoke()
+        version = self.state()["version"]
+        self.assertRaises(RuntimeError, self.invoke, "approve", "0" * 64, tier="guarded")
+        self.assertIsNone(self.state()["approval"])
+        self.invoke("approve", version, tier="guarded")
+        decision = self.state()["decision"]
+        self.invoke("resume")
+        self.assertEqual(self.state()["approval"], version)
+        self.assertEqual(self.state()["decision"], decision)
 
     def test_cli_accepts_one_versioned_tier_decision(self):
         with patch.object(w.sys, "argv", ["run.py", "approve", "EX-1", "version", "guided"]), \
