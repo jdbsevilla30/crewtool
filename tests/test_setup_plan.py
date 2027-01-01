@@ -259,11 +259,12 @@ class SetupExecutionTests(ExecutionFixture, unittest.TestCase):
         with patch.object(self.adapter, "discover", side_effect=RuntimeError("private")):
             self.assertTrue(self.resume()["operations"][0]["completed"])
         self.records.clear()
-        for retry in (None, 0):
-            item, = self.resume(retry=retry)["operations"]
-            self.assertEqual(item["status"], "held")
-            self.assertTrue(item["completed"])
-            self.assertNotIn("retry_command", item)
+        item, = self.resume()["operations"]
+        self.assertEqual(item["status"], "held")
+        self.assertTrue(item["completed"])
+        self.assertNotIn("retry_command", item)
+        with self.assertRaises(ValueError):
+            self.resume(retry=0)
         self.assertEqual(self.writes, [self.target])
 
         # A competing creator wins between discovery and the atomic guard.
@@ -405,7 +406,7 @@ print(json.dumps([len(fixture.writes), result["operations"][0]]))
 """
         tests = Path(__file__).resolve().parent
         count = len(self.writes)
-        for generation, retry, expected in ((0, 0, 0), (1, None, 0), (1, 0, 1), (2, 0, 0)):
+        for generation, retry, expected in ((0, 0, 0), (1, None, 0), (1, 0, 1)):
             child = subprocess.run(
                 [sys.executable, "-I", "-B", "-c", script, str(tests.parent), str(tests),
                  str(self.root), str(generation), json.dumps(retry)],
@@ -418,6 +419,9 @@ print(json.dumps([len(fixture.writes), result["operations"][0]]))
         self.assertEqual(count, 2)
         self.assertIn("exhausted", item["reason"])
         self.assertNotIn("retry_command", item)
+        with self.assertRaises(ValueError):
+            self.resume(retry=0)
+        self.assertEqual(self.journal()["operations"][0]["attempts"], 2)
         self.records[self.target] = self.record
         self.assertEqual(self.resume()["operations"][0]["status"], "success")
         self.assertEqual(len(self.writes), 1)

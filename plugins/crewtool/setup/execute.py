@@ -406,6 +406,8 @@ def resume(id, adapter, *, retry=None, root=None):
         operations = state["operations"]
         if retry is not None and (type(retry) is not int or not 0 <= retry < len(operations)
                                   or not operations[retry]["attempts"]
+                                  or operations[retry]["completed"]
+                                  or operations[retry]["attempts"] >= MAX_ATTEMPTS
                                   or operations[retry]["status"] not in ("failed", "intent", "held")):
             raise ValueError("named operation is not awaiting retry")
         for index, saved in enumerate(operations):
