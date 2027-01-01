@@ -105,8 +105,17 @@ class CrewtoolTests(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_requires_opt_in_and_preserves_a_clean_worktree(self):
-        with self.assertRaisesRegex(ValueError, "personal opt-in"):
-            self.command("workflow", "status", "EX-1")
+        with patch.object(crewtool.subprocess, "call") as invoke:
+            for action in (("info",), ("workflow", "status", "EX-1")):
+                with self.assertRaisesRegex(ValueError, "personal opt-in") as failure:
+                    self.command(*action)
+                message = str(failure.exception)
+                self.assertIn("Installing Crewtool does not enable a checkout", message)
+                if action != ("info",):
+                    self.assertIn(f'--repo "{self.repo.resolve()}" info', message)
+                self.assertIn(f'--repo "{self.repo.resolve()}" enable --profile <profile>', message)
+            invoke.assert_not_called()
+        self.assertFalse((Path.home() / ".crewtool/repositories").exists())
         self.enable()
         with patch.object(crewtool.subprocess, "call", return_value=9) as invoke:
             self.assertEqual(self.command("workflow", "resume", "EX-1"), 9)
@@ -150,7 +159,12 @@ class CrewtoolTests(unittest.TestCase):
             self.command("enable", "--profile", "guarded-npm", "--target", "trunk")
         with self.assertRaisesRegex(ValueError, "check-ref-format"):
             self.command("enable", "--profile", "configured", "--target", "../trunk")
-        self.command("enable", "--profile", "configured", "--target", "release/trunk")
+        with patch("builtins.print") as output:
+            self.command("enable", "--profile", "configured", "--target", "release/trunk")
+        guidance = output.call_args.args[0]
+        for phrase in ("origin/release/trunk", "first linearStates entry", "Ready for AI",
+                       "existing unstarted status", "add one", "label", "workflow preflight KEY"):
+            self.assertIn(phrase, guidance)
         with patch.object(crewtool.subprocess, "call", return_value=0) as invoke:
             self.assertEqual(self.command("workflow", "preflight"), 0)
             env = invoke.call_args.kwargs["env"]
