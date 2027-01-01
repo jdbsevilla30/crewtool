@@ -1,14 +1,14 @@
 """Run from the root of a Git checkout with Python 3.10+."""
 
 import argparse
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import lru_cache
 if __package__:
-    from . import conventions, implementation, project, providers, routing, stages, tier_policy as policy
+    from . import decisions, execution, supervision, conventions, implementation, project, providers, routing, stages, tier_policy as policy
 else:
-    import conventions, implementation, project, providers, routing, stages, tier_policy as policy
+    import decisions, execution, supervision, conventions, implementation, project, providers, routing, stages, tier_policy as policy
 import hashlib
 import importlib.util
 import inspect
@@ -38,10 +38,12 @@ def digest(value):
 
 
 def run(*args, data=None, timeout=90):
+    execution.guard()
     env = {k: v for k, v in os.environ.items() if k != "LINEAR_API_KEY"}
     p = subprocess.run(
         args, input=data, capture_output=True, encoding="utf8", env=env, timeout=timeout
     )
+    execution.guard()
     require(not p.returncode, f"{args[0]} {args[1]} failed ({p.returncode})")
     return p.stdout.strip()
 
@@ -51,6 +53,7 @@ def git(*args):
 
 
 def linear(query, **variables):
+    execution.guard()
     payload = json.dumps(dict(query=query, variables=variables)).encode()
     req = urllib.request.Request(
         "https://api.linear.app/graphql",
@@ -63,6 +66,7 @@ def linear(query, **variables):
     with urllib.request.urlopen(req, timeout=25) as response:
         result = json.load(response)
     require(not result.get("errors"), "Linear query failed")
+    execution.guard()
     return result["data"]
 
 
@@ -120,6 +124,7 @@ def check_intake(t, key, config):
             f"{key} is in {t['state']['name']!r}. Team {team_key} requires {ready!r} to start.",
             category="tracker", recommendation=correction, action=action)
     eligible(t, ready, key, intake=True)
+    decisions.validate_status(t, ready, states)
     return ready
 
 
@@ -142,10 +147,16 @@ def fingerprint(t):
     )
 
 
+def same_ticket_inputs(s, t):
+    if "ticketContract" in s:
+        return decisions.ticket_contract(t) == s["ticketContract"]
+    return fingerprint(t) == s["inputs"]
+
+
 def save(folder, s):
-    tmp = folder / "state.tmp"
-    tmp.write_text(json.dumps(s, indent=2), encoding="utf8")
-    tmp.replace(folder / "state.json")
+    decisions.checkpoint(s)
+    s["checkpointSchema"] = 2
+    execution.save_checkpoint(folder, s)
 
 
 def clean():
@@ -176,7 +187,7 @@ def validate_history(s):
     require(status == s["status"], "Inconsistent recorded status")
 
 
-def check(s, *, external_done=False, historical_replay=False, draft=None):
+def check(s, *, external_done=False, historical_replay=False, draft=None, snapshot=None):
     validate_history(s)
     check_checkout(s, dirty=bool(s.get("pendingTree") or s.get("pendingDraft")
                                  or s.get("revisionDraft") or draft is not None))
@@ -195,14 +206,18 @@ def check(s, *, external_done=False, historical_replay=False, draft=None):
                 "Saved draft changed during revision")
     elif draft is not None:
         require(review_files(s) == draft, "Draft changed during review")
-    t = ticket(s["key"])
+    t = ticket(s["key"]) if snapshot is None else snapshot
     expected = s["status"]
     if t["state"]["name"] == s.get("pendingStatus"):
         expected = s["pendingStatus"]
     if external_done and t["state"] == dict(name=tracker_states(s)[2], type="completed"):
         expected = tracker_states(s)[2]
     eligible(t, expected, s["key"])
-    require(fingerprint(t) == s["inputs"] or (
+    decisions.validate_status(t, expected, tracker_states(s))
+    if "ticketContract" in s and s["ticketContract"]["owner"] != t["assignee"]["id"]:
+        raise stages.StageFailed("Linear assignee changed. Restore the recorded assignee before continuing.",
+                                 category="tracker", action=f'status {s["key"]}')
+    require(same_ticket_inputs(s, t) or (
         external_done and historical_replay and matches_replay_related_link(s, t)
     ), "Linear inputs changed. Replan.")
     return t
@@ -247,7 +262,37 @@ def prior_selection(s):
     return decision
 
 
-def approve_review(folder, s, version, tier, *, rework=False):
+def verify_dependencies(s, t, *, base=None):
+    """A completed Linear column alone cannot authorize a newly added blocker."""
+    deps = decisions.blockers(t)
+    added = set(deps) - set(s.get("dependencies", ()))
+    for key in sorted(added):
+        require(re.fullmatch(conventions.KEY, key), "Invalid blocking ticket")
+        target = s.get("target", "main")
+        prs = gh("pr", "list", "-R", s["repo"], "--base", target,
+                 "--head", "feature/" + key, "--state", "merged", "--json", "mergeCommit,isCrossRepository")
+        require(len(prs) == 1 and not prs[0]["isCrossRepository"] and prs[0].get("mergeCommit"),
+                f"Waiting for confirmed merge of {key} on {target}")
+        commit = prs[0]["mergeCommit"]["oid"]
+        git("merge-base", "--is-ancestor", commit, base or s["base"])
+        s.setdefault("merges", []).append(commit)
+    s["dependencies"] = deps
+
+
+def archive_retry_input(s, name):
+    config = project_contract(s)
+    if config:
+        if name == "archive-units":
+            return stages.checksum(configured_archive_inputs(s, config))
+        for check in selected_archive_checks(s, config):
+            if check.stage == name:
+                return stages.checksum(configured_archive_inputs(s, config, check))
+    elif name in ("archive-units", "archive-build", "archive-client") and not s.get("launcherRepair"):
+        return stages.checksum([s["head"], archive_environment(), ARCHIVE_RUNNER])
+    return None
+
+
+def approve_review(folder, s, version, tier, *, rework=False, plan_only=False):
     require(s.get("plan"), "Legacy brief. Revise before approval.")
     require(s["phase"] == "review" and not s.get("blocked") and version == s["version"],
             "Wrong version or blocked")
@@ -275,10 +320,15 @@ def approve_review(folder, s, version, tier, *, rework=False):
         del candidate["revisionDraft"]
     elif rework:
         prepare_rework(folder, candidate, version, clean_only=True)
+    decisions.restore_retry(candidate, candidate.pop("pendingRetry", None), stages.checkpoint_identity(candidate),
+                            lambda name: archive_retry_input(candidate, name))
+    if plan_only:
+        candidate["awaitingStart"] = version
     snapshot = folder / ("approved-" + version + ".json")
     snapshot.write_text(json.dumps(dict(ok=True, report=brief, criteria=s["criteria"])), encoding="utf8")
     save(folder, candidate)
     s.update(candidate)
+    s.pop("pendingRetry", None)
     s.pop("priorTier", None)
     s.pop("revisionDraft", None)
 
@@ -637,6 +687,8 @@ def ticket_commit(subject):
     try:
         git(*identity, "var", "GIT_AUTHOR_IDENT")
         git(*identity, "var", "GIT_COMMITTER_IDENT")
+    except stages.StageFailed:
+        raise
     except RuntimeError as error:
         raise stages.StageFailed(
             "Configure Git user.name and user.email for the target checkout before committing.",
@@ -803,10 +855,13 @@ NATIVE_DRAFT_CAPTURE = ContextVar("native_draft_capture", default=None)
 
 def execute_session(args, prompt, env, log):
     errors = []
+    owner = execution.CURRENT.get()
 
     def capture(stream, dest):
         try:
             for line in stream:
+                if owner and dest is out:
+                    owner.observe(line)
                 dest.write(redact(line.decode("utf8", "replace")))
                 dest.flush()
         except OSError as exc:
@@ -817,22 +872,16 @@ def execute_session(args, prompt, env, log):
          tempfile.TemporaryFile() as source:
         source.write(prompt.encode())
         source.seek(0)
-        with subprocess.Popen(args, stdin=source, stdout=subprocess.PIPE,
+        with supervision.tree(args, stdin=source, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=env) as proc:
             readers = [Thread(target=capture, args=pair, daemon=True)
                        for pair in ((proc.stdout, out), (proc.stderr, err))]
             for reader in readers:
                 reader.start()
             try:
-                code = proc.wait(timeout=1800)
+                code = supervision.wait(proc, args, 1800, proc.wait)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=10)
                 code = "timeout"
-            except KeyboardInterrupt:
-                proc.kill()
-                proc.wait(timeout=10)
-                raise
             finally:
                 for reader in readers:
                     reader.join(timeout=10)
@@ -959,7 +1008,7 @@ def archive_units(revision, script="test", *, repair=None, config=None, check=No
 
         def execute(args, cwd, *, configured=False):
             operation = (check.name if check else "project test") if configured else args[1]
-            p = subprocess.run(args, cwd=cwd, env=env, timeout=1200, stdin=subprocess.DEVNULL,
+            p = supervision.archive(args, cwd=cwd, env=env, timeout=1200, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if p.returncode:
                 output = redact(p.stdout.decode("utf8", errors="replace"))
@@ -1092,7 +1141,7 @@ def routing_config():
 
 
 def relation_count(t):
-    return len(t.get("inverseRelations", {}).get("nodes", ()))
+    return len(decisions.blockers(t))
 
 
 def worker_selection(task, s, t, config):
@@ -1312,6 +1361,7 @@ def worker_attempt(folder, s, writable, route, reservation, prompt, schema, draf
                   cwd=s.get("worktree", str(tree)), **reservation, promptBytes=len(prompt.encode("utf8")))
     if draft is not None:
         record["kind"] = "draft-review"
+    execution.before_launch(s, record)
     s["sessions"].append(record)
     save(folder, s)
     draft_capture = (lambda: native_draft_seal(s, None)) if writable and s.get("approvedDecision") else None
@@ -1320,7 +1370,8 @@ def worker_attempt(folder, s, writable, route, reservation, prompt, schema, draf
         code = execute_session(args, prompt, env, log)
     finally:
         NATIVE_DRAFT_CAPTURE.reset(token)
-    record["exit"] = code
+    record.update(exit=code, finishedAt=time.time())
+
     def observe(decoded):
         record["usage"] = decoded.usage
         if observe_commands:
@@ -1366,6 +1417,15 @@ def accept_worker_output(folder, state, record, log, adapter, schema, *, observe
         binding = {key: record[key] for key in keys}
         receipt = dict(version=version, binding=binding, result=json.loads(encoded))
         record.update(checkpoint=receipt, checkpointDigest=stages.checksum(receipt), usage=output.usage)
+        if (result.get("ok") and result.get("paths") and state.get("approvedDecision")
+                and state["phase"] == "implementation" and state.get("reworkHistory")
+                and not git("diff", "--name-only", "--diff-filter=D", "HEAD")):
+            actual = set(draft_files(state))
+            if actual < set(result["paths"]):
+                paths = decisions.writer_delta(result["paths"], actual,
+                                               implementation.changed_paths(state["base"], state["head"]),
+                                               state["plan"]["paths"])
+                result = dict(result, paths=paths)
         if writable and result["ok"] and result["paths"] and state.get("approvedDecision"):
             record["nativeDraftSeal"] = native_draft_seal(state, result["paths"])
     except providers.ProviderUnavailable:
@@ -1375,6 +1435,7 @@ def accept_worker_output(folder, state, record, log, adapter, schema, *, observe
         if output:
             record["ids"] = output.ids
         save(folder, state)
+    execution.after_launch(state)
     return result, output
 
 
@@ -1396,7 +1457,7 @@ def reviewed_with_focus(folder, s, config, paths, review):
     # has its own archive, temporary directory, home and filtered environment.
     with ThreadPoolExecutor(max_workers=1) as pool:
         if not previous:
-            pending = pool.submit(archive_units, s["head"], config=focused, focused=True)
+            pending = pool.submit(copy_context().run, archive_units, s["head"], config=focused, focused=True)
         result = review()
         evidence = previous["result"] if previous else pending.result()
     check_checkout(s)
@@ -1421,7 +1482,7 @@ def configured_session(folder, s, t, brief, draft, *, choice=None):
     guidance = phase_instructions(s["base"], project.PROFILE, phase,
                                   draft=draft is not None, revision=bool(s.get("revisionFrom")))
     job = dict(phase=phase, worktree=s["worktree"], base=s["base"], head=s["head"], brief=brief,
-               ticket=t if phase == "planning" else {k: t[k] for k in ("identifier", "url", "state")},
+               ticket=decisions.planning_ticket(t) if phase == "planning" else {k: t[k] for k in ("identifier", "url", "state")},
                approval=s.get("approval"), criteria=s.get("criteria"), plan=s.get("plan"),
                checkpoint=s.get("blocked"), sharedFiles=s.get("overlaps"), conflicts=s.get("conflicts"),
                autoMerge=False)
@@ -1515,8 +1576,8 @@ def session(folder, s, t, brief, *, draft=None, units=None, supplements=()):
         phase=phase,
         autoMerge=s["auto"],
         decision=s.get("decision"), plan=s.get("plan"),
-        ticket=t if phase == "planning" else {
-            k: t[k] for k in ("identifier", "url", "state", "assignee", "inverseRelations")
+        ticket=decisions.planning_ticket(t) if phase == "planning" else {
+            k: t[k] for k in ("identifier", "url", "state")
         },
         sharedFiles=s.get("overlaps", {}),
         conflicts=s.get("conflicts", []),
@@ -1582,7 +1643,8 @@ def session(folder, s, t, brief, *, draft=None, units=None, supplements=()):
     env = child_env()
     args = child_args(Path.cwd(), "verification" if draft else phase)
     args.extend(["--output-schema", str(schema), "-"])
-    record = dict(phase=phase, ids=[], log=log.name, exit="interrupted")
+    record = dict(phase=phase, ids=[], log=log.name, exit="interrupted", promptBytes=len(prompt.encode("utf8")))
+    execution.before_launch(s, record)
     s["sessions"].append(record)
     save(folder, s)
     code = execute_session(args, prompt, env, log)
@@ -1595,8 +1657,10 @@ def session(folder, s, t, brief, *, draft=None, units=None, supplements=()):
             continue
     ids = [e["thread_id"] for e in events if e["type"] == "thread.started"]
     prior = {i for item in s["sessions"] for i in item["ids"]}
-    record.update(ids=ids, exit=code)
+    sample = events[-1].get("usage") if events else None
+    record.update(ids=ids, exit=code, finishedAt=time.time(), usage=providers.usage_counts(sample))
     save(folder, s)
+    execution.after_launch(s)
     if not (code == 0 and len(ids) == 1 and ids[0] and ids[0] not in prior
             and events[-1]["type"] == "turn.completed"):
         raise stages.StageFailed(f"Session interrupted. Inspect {log}.log", category="interrupted")
@@ -2485,6 +2549,7 @@ def transition(folder, s, target, kind, recovery):
 
 
 def record_transition(folder, s, target):
+    execution.guard()
     if s["status"] != target:
         s["transitions"].append([s["status"], target, time.time()])
     s["status"] = target
@@ -2748,6 +2813,12 @@ def show(folder, s):
         return
     require(brief_version(s, brief, s["criteria"]) == s["version"],
             "Brief changed. Revise before approval.")
+    presentation = stages.checksum([s["version"], s.get("blocked"), s.get("priorTier"), s.get("decision")])
+    if s.get("reviewPresented") == presentation:
+        print(s["key"], "Saved review", s["version"], brief_path(folder, s))
+        return
+    s["reviewPresented"] = presentation
+    save(folder, s)
     print(brief_path(folder, s), brief, sep="\n")
     print(s["key"], s["version"], "Recommended", s["recommendation"], s["plan"]["reason"])
     print("Planned scope and checks", policy.canonical(s["plan"]))
@@ -2769,15 +2840,17 @@ def show(folder, s):
         print("Blocked", s["blocked"])
         return
     tiers = "guarded" if guarded_only() else "guarded|guided|ui-only"
-    print("Approve and start with: approve", s["key"], s["version"], tiers)
     prior = s.get("decision")
     if not prior and s.get("priorTier") and s["priorTier"]["decision"]["policy"] == policy.VERSION:
         prior = prior_selection(s)
     if (prior and prior["policy"] == policy.VERSION and (not guarded_only() or prior["tier"] == "guarded")
             and policy.eligible(s["key"], s["plan"], prior["tier"])):
         print("Use the recorded", prior["tier"], "tier with: approve", s["key"], s["version"])
+    else:
+        print("Approve and start with: approve", s["key"], s["version"], tiers)
     if "implementation" in s and "number" not in s and not s.get("launcherRepair"):
         print("If this brief requires changes to the unpublished implementation, append --rework to approve.")
+    print("To approve without starting, use approve-only with the same version and tier.")
     print('Use revise KEY "material change" or reject KEY to update the review.')
 
 
@@ -2905,10 +2978,7 @@ def review_files(s):
     return {name: git("hash-object", "--", name) for name in paths}
 
 
-# One configured correction per exact approval, independent of model routing limits.
-MAX_APPROVED_REWORK = 1
-
-
+# Keep correction history across changes of approval and worker.
 def bind_legacy_rework(folder, s):
     """Freeze unversioned history against the saved approval before any revision."""
     history = s.get("reworkHistory", ())
@@ -2925,21 +2995,19 @@ def bind_legacy_rework(folder, s):
 
 
 def rework_limit_reached(s):
-    if crewtool_profile() != project.PROFILE or "number" in s:
-        return False
-    return sum(entry.get("approval", entry.get("cleanApproval")) == s["approval"]
-               for entry in s.get("reworkHistory", ())) >= MAX_APPROVED_REWORK
+    return len(s.get("reworkHistory", ())) >= execution.limit("corrections")
 
 
 def rework_limit(s, finding):
     return stages.StageFailed(
-        f"Correction limit reached for this approved brief. Latest finding: {finding[:450]}",
+        f"Correction limit reached for this ticket. Latest finding: {finding[:450]}",
         category="rework-limit", persistent=True,
-        recommendation="Revise the brief with the latest finding and approve the new exact version before correcting",
-        action=f'revise {s["key"]} "Describe the latest finding and the required correction"')
+        recommendation="Preserve the approved brief. Stop or request an explicit ticket budget extension",
+        action=f'extend-budget {s["key"]} corrections={execution.limit("corrections") + 1}')
 
 
 def reserve_rework(s, *, clean_only=False):
+    decisions.check_repair(s)
     active = s.get("activeCorrection")
     if active is not None:
         entry = s["reworkHistory"][active]
@@ -2989,7 +3057,7 @@ def recover_interrupted_correction(folder, s, recovery):
         if recovery.retry == "implementation-review":
             recovery.retry = None
         return
-    if not rework_limit_reached(s):
+    if s.get("activeCorrection") is None:
         return
     approved(folder, s)
     edits = review_files(s)
@@ -3001,6 +3069,7 @@ def recover_interrupted_correction(folder, s, recovery):
 
 
 def prepare_rework(folder, s, version, *, clean_only=False):
+    decisions.check_repair(s)
     require(not s.get("launcherRepair"), "Preserve the sealed launcher repair for investigation")
     require(s["phase"] in ("verification", "delivery", "implementation")
             and s["status"] == tracker_states(s)[1] and "number" not in s
@@ -3016,8 +3085,11 @@ def prepare_rework(folder, s, version, *, clean_only=False):
     if not draft:
         require(s["phase"] != "implementation"
                 and s["approval"] not in s.get("archiveRepairs", ())
-                and not any(entry.get("cleanApproval") == s["approval"]
-                            for entry in s.get("reworkHistory", ())),
+                and not any(entry.get("cleanApproval") == s["approval"] and (
+                    entry["head"] == s["head"] or not any(
+                        item["head"] == s["head"] and item["class"] == "A"
+                        for item in s.get("findings", {}).values()))
+                    for entry in s.get("reworkHistory", ())),
                 "A clean rework already ran or is pending. Inspect the failed stage and prepare "
                 "a correction in the assigned worktree before rework.")
     # Reassess before changing phase. Retain evidence until a new commit invalidates it.
@@ -3587,8 +3659,11 @@ def replan_archive_checks(folder, s, version, target, launcher_base):
     current = head()
     git("merge-base", "--is-ancestor", s["head"], current)
     git("merge-base", "--is-ancestor", target, current)
-    inputs = fingerprint(ticket(s["key"]))
-    check(dict(s, head=current, inputs=inputs))
+    ticket_snapshot = ticket(s["key"])
+    verify_dependencies(s, ticket_snapshot, base=target)
+    inputs = fingerprint(ticket_snapshot)
+    check(dict(s, head=current, inputs=inputs, ticketContract=decisions.ticket_contract(ticket_snapshot)),
+          snapshot=ticket_snapshot)
     check_commits(target, current, s["key"])
     paths = policy.changes(target, current)[1]
     require(allowed_paths(paths, s["plan"]["paths"], "guarded")
@@ -3604,6 +3679,7 @@ def replan_archive_checks(folder, s, version, target, launcher_base):
                    approvedAt=s["approvedAt"], tier=tier)
     s.update(base=target, head=current, reviewBase=target, project=new.digest,
              phase="planning", approval=None, revisionFrom=previous, inputs=inputs,
+             ticketContract=decisions.ticket_contract(ticket_snapshot),
              feedback=("Recheck the current implementation scope and acceptance criteria against the "
                        "published archive checks. Select relevant optional checks for the new review."),
              targetReplans=[*s.get("targetReplans", []), history])
@@ -3617,12 +3693,20 @@ def replan_archive_checks(folder, s, version, target, launcher_base):
 def workflow(folder, a):
     key = a.key
     state = folder / "state.json"
-    s = json.loads(state.read_text(encoding="utf8"))
+    s = decisions.checkpoint(json.loads(state.read_text(encoding="utf8")))
     recovery = stage_recovery(folder, s, getattr(a, "retry_stage", None))
-    recovery.validate_retry(s["phase"])
+    decisions.validate_retry(s, recovery.retry, stages.stage_allowed, stages.checkpoint_identity(s))
     require(s["key"] == key and s["worktree"] == str(Path.cwd()), "Wrong ticket or worktree")
     require(type(s.get("auto")) is bool, "Invalid merge mode")
     validate_history(s)
+    execution.after_launch(s)
+    if a.action == "implement":
+        decisions.start_approved(s, a.value, lambda: approved(folder, s), lambda: check(s), execution.guard)
+        save(folder, s)
+        a = SimpleNamespace(**dict(vars(a), action="resume", value=None))
+    elif s.get("awaitingStart") and a.action != "revise":
+        raise stages.StageFailed(f'Approved. Start with implement {key} {s["awaitingStart"]}',
+                                 category="request")
     if crewtool_profile() == project.PROFILE:
         bind_legacy_rework(folder, s)
     if s["phase"] == "verification" and a.action in ("resume", "rework") and rework_limit_reached(s):
@@ -3630,6 +3714,7 @@ def workflow(folder, a):
         if review.get("category") == "rework-limit" and review.get("checkpoint") == stages.checkpoint_identity(s):
             raise rework_limit(s, s.get("blocked") or "See the saved verification finding.")
     if a.action == "replan-on-target":
+        execution.before_launch(s, dict(phase="planning"))
         if s["phase"] == "verification":
             replan_archive_checks(folder, s, a.value, a.replan_target, getattr(a, "launcher_base", None))
         else:
@@ -3747,7 +3832,10 @@ def workflow(folder, a):
         require(feedback and redact(a.value) == a.value, "Provide material feedback without credentials")
         t = ticket(key)
         eligible(t, s["status"], key)
-        inputs = fingerprint(t)
+        decisions.validate_status(t, s["status"], tracker_states(s))
+        contract = decisions.ticket_contract(t)
+        verify_dependencies(s, t)
+        inputs = s["inputs"] if same_ticket_inputs(s, t) else fingerprint(t)
         prior = s.get("lastRevision", {})
         context = [s["version"], s["head"], inputs]
         unchanged = s.get("unchangedRevisions", {})
@@ -3763,7 +3851,9 @@ def workflow(folder, a):
         require(len(attempts) < stages.MAX_ATTEMPTS,
                 "Repeated revisions produced the same brief. Update the ticket with concrete changes "
                 "to requirements, acceptance criteria, or evidence, then revise the saved version.")
-        previous = dict(phase=s["phase"], inputs=s["inputs"],
+        execution.before_launch(s, dict(phase="planning"))
+        previous = dict(phase=s["phase"], inputs=s["inputs"], retry=decisions.suspend_retry(s),
+                        awaitingStart=s.pop("awaitingStart", None),
                         brief=brief_path(folder, s).read_text(encoding="utf8"))
         if s.get("decision"):
             try:
@@ -3776,14 +3866,14 @@ def workflow(folder, a):
                 pass
             else:
                 previous["tier"] = dict(decision=s["decision"], seal=digest(policy.canonical(s["decision"])))
-        check(dict(s, inputs=inputs))
+        check(dict(s, inputs=inputs, ticketContract=contract), snapshot=t)
         if draft_revision:
             approved(folder, s)
             files = draft_files(s)
             require(draft_seal(s, files) == s["pendingDraft"], "Draft changed since checkpoint")
             flags = {name: s.pop(name) for name in ("pendingDraft", "repairDraft", "reworkDraft") if name in s}
             s["revisionDraft"] = dict(files=files, flags=flags)
-        s.update(phase="planning", feedback=feedback, revisionFrom=previous, inputs=inputs)
+        s.update(phase="planning", feedback=feedback, revisionFrom=previous, ticketContract=contract, inputs=inputs)
         save(folder, s)
     t = check(s, draft=draft)
     if a.action in ("prepare", "authorize"):
@@ -3791,7 +3881,11 @@ def workflow(folder, a):
         exception(folder, s, a.action, a.value)
         return
     if a.action == "approve":
-        approve_review(folder, s, a.value, getattr(a, "tier", None), rework=getattr(a, "rework", False))
+        approve_review(folder, s, a.value, getattr(a, "tier", None), rework=getattr(a, "rework", False),
+                       plan_only=getattr(a, "plan_only", False))
+        if s.get("awaitingStart"):
+            print(key, "Approved. No implementation started. Use implement", key, s["approval"])
+            return
         repair = bool(s.get("repairDraft"))
     if a.action == "resume" and s["phase"] in ("delivery", "publish"):
         restore_verification(folder, s)
@@ -3866,6 +3960,11 @@ def workflow(folder, a):
                         checkpoint = configured_session(folder, s, t, brief, draft, choice=choice)
                     else:
                         checkpoint = session(folder, s, t, brief, draft=draft, units=units, supplements=supplements)
+                    if phase == "verification":
+                        verdict = decisions.record_findings(s, checkpoint)
+                        if verdict:
+                            save(folder, s)
+                        decisions.check_verdict(s, checkpoint, verdict)
                     if draft:
                         check(s, draft=draft)
                     if not checkpoint["ok"] and (phase != "implementation" or draft or repair
@@ -3914,6 +4013,9 @@ def workflow(folder, a):
                     s["unchangedRevisions"] = dict(context=context,
                                                    feedback=[*attempts, s["feedback"].casefold()])
                     s["phase"] = previous["phase"]
+                    decisions.restore_retry(s, previous.get("retry"), stages.checkpoint_identity(s))
+                    if previous.get("awaitingStart"):
+                        s["awaitingStart"] = previous["awaitingStart"]
                     if previous["phase"] == "implementation" and s.get("revisionDraft"):
                         s.update(s.pop("revisionDraft")["flags"])
                     save(folder, s)
@@ -3922,6 +4024,8 @@ def workflow(folder, a):
                         show(folder, s)
                     return
                 s.pop("unchangedRevisions", None)
+                if previous.get("retry"):
+                    s["pendingRetry"] = previous["retry"]
                 if previous.get("tier"):
                     s["priorTier"] = previous["tier"]
                 for field in ("legacyAttestation", "approvedAt", "decision", "approvedDecision"):
@@ -4098,7 +4202,7 @@ def launcher_preflight():
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument(
-        "action", choices=["admit-repair", "attest-guarded", "/project-plan", "prepare", "authorize", "approve", "revise", "reject", "resume", "rework", "status", "preflight", "replan-on-target"]
+        "action", choices=[*sorted(execution.CONTROL), "implement", "approve-only", "admit-repair", "attest-guarded", "/project-plan", "prepare", "authorize", "approve", "revise", "reject", "resume", "rework", "status", "preflight", "replan-on-target"]
     )
     parser.add_argument("keys", nargs="*")
     parser.add_argument("--parallel", type=int)
@@ -4107,6 +4211,10 @@ def main():
     parser.add_argument("--rework", action="store_true",
                         help="Start correcting an unpublished implementation after approving a revised brief")
     a = parser.parse_args()
+    a.plan_only = a.action == "approve-only"
+    if a.plan_only:
+        require(not a.rework, "Use approve with --rework only when authorized to start")
+        a.action = "approve"
     if a.retry_stage and not any(stages.stage_allowed(phase, a.retry_stage) for phase in stages.PHASE_STAGES):
         parser.error("unknown --retry-stage")
     require(not a.rework or a.action == "approve", "--rework is only available with approve")
@@ -4137,7 +4245,7 @@ def main():
             a.replan_target = a.keys.pop()
         if a.action == "approve" and len(a.keys) == 3:
             a.tier = a.keys.pop()
-        needs_value = a.action in ("admit-repair", "attest-guarded", "approve", "revise", "prepare", "authorize", "rework",
+        needs_value = a.action in ("implement", "unpause", "extend-budget", "admit-repair", "attest-guarded", "approve", "revise", "prepare", "authorize", "rework",
                                   "replan-on-target")
         require(len(a.keys) == 1 + needs_value, "Expected one ticket and appropriate value")
         if needs_value:
@@ -4146,8 +4254,28 @@ def main():
         a.parallel = 2
     require(a.parallel > 0, "Expected positive concurrency")
     require(not git("rev-parse", "--show-prefix"), "Run at worktree root")
-    if a.action != "status":
-        a.launcher_base = launcher_preflight()
+    if a.action != "status" and a.action not in execution.CONTROL:
+        root = Path(git("rev-parse", "--git-common-dir")).resolve() / "ticket-runs"
+        for key in a.keys:
+            require(re.fullmatch(conventions.KEY, key), "Invalid Linear ID")
+            if len(a.keys) == 1:
+                # In a batch each worker checks its own hold under the ticket lock.
+                hold = execution.describe(execution.read(root / key, "control"))
+                require(not hold, hold)
+        if a.action == "resume" and a.retry_stage:
+            path = root / a.keys[0] / "state.json"
+            saved = decisions.checkpoint(json.loads(path.read_text(encoding="utf8")))
+            decisions.validate_retry(saved, a.retry_stage, stages.stage_allowed, stages.checkpoint_identity(saved))
+        try:
+            a.launcher_base = launcher_preflight()
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            for key in a.keys:
+                if re.fullmatch(conventions.KEY, key):
+                    folder = root / key
+                    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    execution.write(folder, "preflight", failedAt=time.time(),
+                                    category=getattr(error, "category", "configuration"))
+            raise
     if __package__:
         from . import scheduler
     else:

@@ -65,7 +65,7 @@ def install_digest():
              PACKAGE / ".claude-plugin/plugin.json", PACKAGE / ".codex-plugin/plugin.json"]
     paths.extend(PACKAGE / "workflow" / name for name in
                  ("run.py", "roster.py", "scheduler.py", "conventions.py", "tier_policy.py", "stages.py", "usage.md",
-                  "project_schema.py", "project.py", "implementation.py", "routing.py", "providers.py",
+                  "project_schema.py", "project.py", "implementation.py", "decisions.py", "execution.py", "supervision.py", "routing.py", "providers.py",
                   "telemetry.py", "worker.md", "standards.py"))
     paths.extend((PACKAGE / "setup").rglob("*.py"))
     paths.extend((PACKAGE / "setup/templates").rglob("*.tmpl"))

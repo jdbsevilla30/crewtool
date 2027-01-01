@@ -118,7 +118,7 @@ def child_environment():
 
 
 def git_bytes(*args):
-    return subprocess.check_output(["git", *args], env=child_environment())
+    return subprocess.check_output(["git", *args], env=child_environment(), timeout=90)
 
 
 def changes(base, head):

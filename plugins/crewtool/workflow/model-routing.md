@@ -69,3 +69,5 @@ The runner reserves units before starting each worker. Interruptions, fallbacks 
 - **Escalation** moves up one tier when a failed review reports concrete complexity or risk evidence without another blocker. Only the final worker supplies the stage result and command evidence.
 
 Both paths require the recorded branch and revision. A writer must start and remain clean. Preserve partial edits for draft recovery. Authentication, permissions, timeouts and test failures require diagnosis. Check `workflow status KEY` through the installed launcher, correct the reported cause, then follow the indicated recovery command. Use `workflow resume KEY --retry-stage STAGE` only for the named retry. Stage attempt limits still apply. The runner reuses completed evidence when its inputs and integrity checks match.
+
+Only distinct blocking ticket IDs contribute to dependency risk. Related links and duplicate edges have no effect on that count. Other risk floors remain in force. The [ticket budget](usage.md#ticket-budgets) applies across every route and attempt. Inspect the saved stop before proposing more work.

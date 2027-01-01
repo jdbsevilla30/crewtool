@@ -204,17 +204,33 @@ class Recovery:
                       checkpoint=checkpoint_identity(self.state))
         if native:
             record["recoverNative"] = True
+        previous_stage = self.state.get("currentStage")
+        prior = self.state.get("stages", {}).get(name)
         self.state["currentStage"] = name
         self.state.setdefault("stages", {})[name] = record
         self.state.setdefault("stageFailures", {}).setdefault(name, {})[progress] = record
         self.save(self.folder, self.state)
         try:
+            if __package__:
+                from . import execution
+            else:
+                import execution
+            execution.guard()
             result = execute()
+            execution.progress()
             encoded = json.dumps(result, ensure_ascii=False)
             if self.redact(encoded) != encoded:
                 raise StageFailed("stage output contains a credential-like value", persistent=True,
                                   category="worker-output")
         except Exception as error:
+            if getattr(error, "admission", False):
+                execution.restore_admission(self.state, name, prior, previous_stage)
+                if previous:
+                    self.state["stageFailures"][name][progress] = previous
+                else:
+                    self.clear_failure(name, progress)
+                self.save(self.folder, self.state)
+                raise
             if isinstance(error, StageFailed):
                 category = error.category
             elif isinstance(error, (ConnectionError, TimeoutError, subprocess.TimeoutExpired)):

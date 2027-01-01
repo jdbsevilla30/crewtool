@@ -283,13 +283,13 @@ class StageRecovery(unittest.TestCase):
     def test_legacy_rework_history_is_bound_once_to_its_saved_approval(self):
         state = dict(key="EX-1", phase="verification", approval="old",
                      reworkHistory=[dict(head="previous", blocked="finding")])
-        with patch.dict(os.environ, CREWTOOL_PROFILE="configured"):
+        with patch.dict(w.execution.DEFAULTS, corrections=1):
             w.bind_legacy_rework(self.folder, state)
             self.assertTrue(w.rework_limit_reached(state))
             state["approval"] = "new"
             w.bind_legacy_rework(self.folder, state)
             self.assertEqual(state["reworkHistory"][0]["approval"], "old")
-            self.assertFalse(w.rework_limit_reached(state))
+            self.assertTrue(w.rework_limit_reached(state))
 
     @unittest.skipUnless(os.name == "nt", "Windows ACL probe")
     def test_host_can_use_protected_private_storage(self):

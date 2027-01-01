@@ -22,6 +22,8 @@ Revise for changed requirements, scope, criteria or material evidence. If the fe
 
 ## Implementation
 
+For corrections, report only paths modified in the current draft relative to HEAD. Keep prior committed paths in the review context. Address all confirmed in-scope findings together and leave unrelated findings untouched.
+
 Edit approved paths and report all changed paths. Follow the supplied changelog rules and flag missing changelog scope where applicable. Leave wrapper-owned checks to the host archive and report them as pending.
 
 For remediation, follow the classified failure and its evidence. Limit code changes to a confirmed defect in the approved scope. Report existing failures, environmental issues, infrastructure failures and flaky tests with their observed evidence and the action needed to resolve the check.
@@ -35,6 +37,9 @@ Review `context.draftPaths` read-only. Check how they fit the full approved diff
 When ready to commit, include one standalone `Commit: <subject>` line. Follow the supplied commit convention and include the ticket key.
 
 ## Verification
+
+Group findings by acceptance criterion, repository path and stable rule. Use one report line per cause, formatted as `Finding A | AC1 | path | rule | observation`. Use A for a demonstrated defect in approved scope with a code-defect blocker. Use B for a reproduced unrelated baseline issue, C for a required change to scope or permission, D for a safety or evidence hold and E for information. Always fail a required check that is red. Include all related fixes in one report. Keep timestamps and temporary paths out of rule names.
+
 
 Independently inspect the complete base-to-head diff, including the changelog. Report one standalone `Changelog: updated` or `Changelog: skip - reason` and justify any omission.
 

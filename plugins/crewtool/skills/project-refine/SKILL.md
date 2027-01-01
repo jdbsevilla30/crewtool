@@ -7,6 +7,8 @@ description: Refine a tracker ticket before planning. Separates requirements, sc
 
 Ask for the Linear ID if missing. Read the named ticket and relevant relations through the authenticated Linear connector. Keep refinement read-only. Do not edit source, change the ticket or request approval.
 
+Use the [operator interaction contract](../interaction.md) to clarify only material unresolved inputs and batch independent questions. A tier recommendation is not approval.
+
 Before source review, check mapping or checkpoint access, confirm the target and profile with `python -B "<installed-plugin>/crewtool.py" --repo "<target-checkout>" info`. The launcher is two directories above this skill directory. Without enrollment, flag repository evidence, tier and readiness as unverified.
 
 1. Read the target rules, cited specifications, tests and CI. Follow relevant symbols and dependencies. For configured projects use the [published contract](../../workflow/usage.md#configured-projects). For guarded-npm use its [profile guide](../../profiles/guarded-npm/usage.md). For legacy use [verification tiers](../../workflow/usage.md#verification-tiers).
