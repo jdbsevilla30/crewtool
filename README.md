@@ -66,6 +66,25 @@ In Claude Code use the `/crewtool:` prefix for each skill. In Codex select the s
 
 The workflow still requires a human to approve the precise brief version and tier. Publication writes the normal PR and Linear evidence visible to collaborators. Plugin code, credentials and private registration stay out of the target Git history. Any launcher copies already committed to target history remain available there.
 
+## Instruction ownership audit
+
+[AGENTS.md](AGENTS.md) governs work in this repository. An enrolled checkout supplies its own rules and conventions. Its published configured contract selects the command, directory, jobs and changelog. For example, a project can specify `NEWS.md`. Crewtool's own project configuration specifies no changelog. The runner still enforces the approved paths, ticket key, tier and delivery checks.
+
+| Owner | Decision |
+| --- | --- |
+| Operator skills | Keep read-only refinement, named-ticket planning, exact-version human approval and recovery actions at the entry points. A revised brief can reuse a recorded eligible tier when offered. Removed worker evidence formatting from the implementation skill. |
+| Phase instructions | Keep shared constraints and selected sections in each package's `workflow/worker.md`. Development renders delivery directly, so its unused delivery prompt was removed. The Codex release retains the optional summary and separates configured archive receipts from npm and rewritten-history evidence. |
+| Runner and policy | Validate version, tier, scope, evidence for every acceptance ID and the reviewed revision. Configured delivery requires Guarded verification, a successful scan, required hosted jobs and confirmed manual merge. Worker reports cannot waive those gates. |
+| References and compatibility | Keep procedures in `workflow/usage.md` and linked guides. Packaged npm workers use phase sections. The native legacy reader takes the skill and verification tier excerpt from the pinned base and stops before hosted authorization procedures. |
+
+Without a profile, `plugins/crewtool` combines packaged sections with the pinned legacy instructions. `releases/crewtool` prefers the pinned worker. If it is missing, the release combines packaged sections with the pinned legacy instructions. If only the publication assessment is missing, verification takes just that section from the package, including during rewritten-history review. Fully pinned reviews retain the integrated runner's native profile and prompt digest. Recovery also recognizes matching older receipts that omitted both fields. The optional release delivery summary always uses packaged text.
+
+Both launchers pin skills, worker text and references. Even a guide edit can require a reviewed `transition-package`. For an unchanged ticket, base, producer and environment, recovery can reuse a completed review after edits to unused sections or references. Changing selected packaged text requires fresh work. Historical planning receipts require a recognized producer and matching guidance where the package contributes text. Recovery checks the stored result digest. Non-worker gates keep separate inputs.
+
+Before staging a saved development draft, the runner checks the sealed files, the review result and the original worker inputs. A repair records its input seal separately from the repaired files. If the inputs no longer match, the runner preserves the files for read-only draft review. Changed files or damaged review evidence block reuse.
+
+The archive runs `plugins/crewtool/workflow/test_run.py`, including isolated discovery of `releases/crewtool/workflow/test_worker_instructions.py`. The regressions exercise completed planning, revision, implementation, draft review, repair and verification stages, including interrupted draft resumes, both pinned receipt layouts, changed environments and damaged evidence. The stage and launcher checks cover recovery integrity and package transitions. Consult `Crewtool tests` and `Crewtool Codex package tests` for hosted results on the reviewed revision. Mocks and disposable repositories cannot establish live model behavior or a real enrolled checkout transition.
+
 ## Development
 
     cd plugins/crewtool

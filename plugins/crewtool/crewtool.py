@@ -15,8 +15,10 @@ LEGACY_ORIGIN = "616dbcd768c878b2dd88369db9671d246386e70aba2b7cb4460686b19b72f04
 LEGACY_PROFILE = "a4b8feb250b19f71287376ac304e2ff9712d7894dd0bbcd6ea118fec50e5436c"
 LEGACY_TEAM = "e43306c5ca7bcaf8a37315ac8a4507f89d3cd559857aa38a18af208f9ff1bc39"
 COMPATIBLE_INSTALLS = {
+    "fad93899939088c8910eead06ad01df1f0af29da9705b34c77df11147d700fee",
+    "15909233da0ae82d32b82cbeff8ed3624d4c11aef16a42234844ca0d2429b98c",
     "d971dde13a45a0005837ce5b5736cee0f8abde6c68a0b260e63c0f271ddae9c6",
-    "fad93899939088c8910eead06ad01df1f0af29da9705b34c77df11147d700fee"}
+}
 PROFILES = ("legacy", "guarded-npm", "configured")
 GITHUB = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
                     r"([\w.-]+/[\w.-]+?)(?:\.git)?", re.IGNORECASE)

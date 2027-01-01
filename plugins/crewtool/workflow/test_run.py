@@ -176,6 +176,18 @@ class PackagedInteractionContractTests(unittest.TestCase):
 
 
 class RepositoryRootTests(unittest.TestCase):
+    def test_release_worker_contract(self):
+        # Both packages import modules named run and scheduler. Isolate discovery.
+        import subprocess
+
+        release = Path(__file__).resolve().parents[3] / "releases/crewtool"
+        command = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "workflow",
+                   "-p", "test_worker_instructions.py"]
+        result = subprocess.run(command, cwd=release, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stderr, r"(?m)^Ran [1-9][0-9]* tests? in ")
+        print("Release worker instruction tests passed", flush=True)
+
     def test_repository_root_discovery(self):
         """Run the required root suite inside the same verified source archive."""
         import subprocess
@@ -189,6 +201,334 @@ class RepositoryRootTests(unittest.TestCase):
         self.assertRegex(output, r"(?m)^Ran [1-9][0-9]* tests? in ")
         print("Root suite passed: python -B -m unittest discover -s tests", flush=True)
         print(output, end="", flush=True)
+
+
+class InstructionOwnership(unittest.TestCase):
+    def clear_cache(self):
+        w.packaged_worker_text.cache_clear()
+        w.phase_instructions.cache_clear()
+
+    def setUp(self):
+        self.clear_cache()
+        self.addCleanup(self.clear_cache)
+        self.root = Path(__file__).resolve().parents[3]
+        self.worker = Path(w.__file__).with_name("worker.md").read_text(encoding="utf8")
+        self.config = SimpleNamespace(command="python check.py", cwd="src", jobs=["Target CI"],
+                                      checks=(), changelog="NEWS.md", guidance="Use the target style.",
+                                      digest="published")
+        self.state = dict(key="EX-1", base="base", head="head", approval="version", inputs="ticket",
+                          revision=1, phase="verification", target="main", worktree="assigned")
+
+    def test_documented_boundary_and_operator_entries(self):
+        rules = (self.root / "AGENTS.md").read_text(encoding="utf8")
+        audit = (self.root / "README.md").read_text(encoding="utf8")
+        self.assertIn("published project rules take precedence", rules)
+        self.assertIn("cannot grant approval", rules)
+        for package in ("plugins/crewtool", "releases/crewtool"):
+            self.assertIn(package, rules)
+            self.assertIn(package, audit)
+            skills = self.root / package / "skills"
+            plan, edit, refine = [(skills / ("project-" + name) / "SKILL.md").read_text(encoding="utf8")
+                                  for name in ("plan", "implement", "refine")]
+            self.assertIn("workflow /project-plan KEY", plan)
+            self.assertIn("Never enable, edit, approve or publish", plan)
+            self.assertIn("workflow approve KEY FULL_VERSION TIER", edit)
+            self.assertIn("recorded eligible", edit)
+            self.assertIn("worktree assigned by the runner", edit)
+            self.assertIn("read-only", refine)
+            self.assertIn("acceptance IDs", refine)
+            for entry in (plan, edit, refine):
+                self.assertNotIn("pendingArchive", entry)
+                self.assertNotIn("archive-receipt", entry)
+        for term in ("worker.md", "test_worker_instructions.py", "transition-package", "legacy"):
+            self.assertIn(term, audit)
+
+    def test_configured_phases_and_published_target_rules(self):
+        real_read = Path.read_text
+        with (patch.object(w, "project_config", return_value=self.config),
+              patch.object(w, "git", side_effect=AssertionError("unexpected native lookup")),
+              patch.object(Path, "read_text", autospec=True, side_effect=real_read) as read):
+            plan = w.phase_instructions("base", "configured", "planning")
+            revise = w.phase_instructions("base", "configured", "planning", revision=True)
+            edit = w.phase_instructions("base", "configured", "implementation")
+            draft = w.phase_instructions("base", "configured", "implementation", draft=True)
+            proof = w.phase_instructions("base", "configured", "verification")
+        self.assertEqual([call.args[0].name for call in read.call_args_list], ["worker.md"])
+        for prompt in (plan, revise, edit, draft, proof):
+            self.assertIn("Use the target style.", prompt)
+            self.assertIn("changelog at NEWS.md", prompt)
+            self.assertNotIn("CHANGELOG.md", prompt)
+        self.assertIn("python check.py from src", plan)
+        self.assertIn("Target CI", plan)
+        self.assertIn("Guarded verification and manual merge", plan)
+        self.assertNotIn("verbatim", plan)
+        self.assertIn("verbatim", revise)
+        self.assertIn("Edit approved paths", edit)
+        self.assertNotIn("Edit approved paths", draft)
+        self.assertIn("full approved diff", draft)
+        self.assertIn("Commit:", draft)
+        self.assertNotIn("pendingArchive", edit)
+        self.assertIn("pendingArchive.command", proof)
+        self.assertIn("risk, rollback", proof)
+        self.assertNotIn("Commit:", proof)
+        self.assertNotIn("## Delivery", self.worker)
+
+    def test_configured_rules_do_not_relax_approval_or_scope(self):
+        with patch.object(w, "crewtool_profile", return_value="configured"):
+            with self.assertRaisesRegex(RuntimeError, "Wrong version"):
+                w.approve_review(None, dict(phase="review", version="approved", plan={"paths": ["a"]}),
+                                 "other", "guarded")
+            self.assertTrue(w.allowed_paths(["a"], ["a"], "guarded"))
+            self.assertFalse(w.allowed_paths(["b"], ["a"], "guarded"))
+            self.assertFalse(w.allowed_paths(["a"], ["a"], "guided"))
+            self.assertFalse(w.allowed_paths([w.project.MANIFEST], [w.project.MANIFEST], "guarded"))
+            w.validate_title("EX-1 Follow target style", "EX-1")
+            with self.assertRaises(RuntimeError):
+                w.validate_title("Missing key", "EX-1")
+
+    def test_native_fallback_limits_pinned_reference_to_tiers(self):
+        guide = "# Reference\n## Verification tiers\nTier rule\n### Hosted authorization\nOperator steps"
+        with patch.object(w, "crewtool_profile", return_value=None), patch.object(
+                w, "git", side_effect=["Pinned skill", guide]) as git:
+            prompt = w.phase_instructions("base", None, "verification")
+            self.assertIn("Pinned skill", prompt)
+            self.assertEqual(git.call_args_list[0].args, ("show", "base:.agents/skills/project-implement/SKILL.md"))
+            self.assertIn("Tier rule", prompt)
+            self.assertNotIn("Operator steps", prompt)
+
+    def test_native_planning_recovery_requires_matching_active_sections(self):
+        result = dict(ok=True, report="AC1", criteria=["AC1"], paths=["edit.txt"],
+                      impact="logic", reason="Fixture", units=True, hosted=False, render="", interaction="")
+        for revision in (False, True):
+            for historical in (False, True):
+                state = dict(self.state, phase="planning")
+                if revision:
+                    state.update(revisionFrom={"phase": "review"}, feedback="revise", plan={})
+                ledger = w.stages.Recovery(None, state, lambda *_: None, str)
+                with (self.subTest(revision=revision, historical=historical),
+                      patch.object(w, "crewtool_profile", return_value=None),
+                      patch.object(w, "agent_environment", return_value="host") as environment,
+                      patch.object(w, "packaged_worker_text", return_value=self.worker) as source,
+                      patch.object(w, "session", return_value=result) as session):
+                    def plan():
+                        return w.planning_review(None, state, {}, "", ledger)
+
+                    if historical:
+                        # Frozen native layout before the packaged digest was added.
+                        old = ["EX-1", "base", "head", "version", None, "ticket", 1, None, None,
+                               w.PRIOR_PLANNING_PRODUCERS[0], "host", state.get("feedback")]
+                        ledger.run("planning-review", old, lambda: result)
+                    else:
+                        self.assertEqual(plan(), result)
+                        session.assert_called_once()
+                        session.reset_mock()
+                    inactive = "Implementation" if revision else "Revision"
+                    source.return_value = self.worker.replace("## " + inactive, "## " + inactive + "\nUnused")
+                    self.assertEqual(plan(), result)
+                    session.assert_not_called()
+                    record = state["stages"]["planning-review"]
+                    record["result"] = {}
+                    with self.assertRaisesRegex(w.stages.StageFailed, "stored evidence changed"):
+                        plan()
+                    record["result"] = result
+                    active = "Revision" if revision else "Npm planning"
+                    source.return_value = self.worker.replace("## " + active, "## " + active + "\nNew rule")
+                    session.return_value = dict(result, report="AC1 updated")
+                    self.assertEqual(plan()["report"], "AC1 updated")
+                    session.assert_called_once()
+                    environment.return_value = "other"
+                    plan()
+                    self.assertEqual(session.call_count, 2)
+
+    def test_native_completed_reviews_track_only_selected_worker_text(self):
+        for name, active, inactive in (
+            ("implementation-review", "Implementation", "Npm draft review"),
+            ("draft-review", "Npm draft review", "Implementation"),
+            ("draft-repair", "Implementation", "Npm draft review"),
+            ("verification-review", "Npm verification", "Publication assessment"),
+        ):
+            phase = "verification" if name == "verification-review" else "implementation"
+            state = dict(self.state, phase=phase, repairDraft=name == "draft-repair")
+            draft = name == "draft-review"
+            extra = ("seal" if name.startswith("draft") else None, [])
+            ledger = w.stages.Recovery(None, state, lambda *_: None, str)
+            with (self.subTest(stage=name), patch.object(w, "crewtool_profile", return_value=None),
+                  patch.object(w, "packaged_worker_text", return_value=self.worker) as source):
+                def inputs():
+                    return w.stage_input(state, "host", *extra, draft=draft)
+
+                gate = w.stage_input(state, "host", worker=False)
+                ledger.run(name, inputs(), lambda: "saved")
+                source.return_value = self.worker.replace("## " + inactive, "## " + inactive + "\nUnused")
+                self.assertEqual(ledger.run(name, inputs(), self.fail), "saved")
+                source.return_value = self.worker.replace("## " + active, "## " + active + "\nNew rule")
+                self.assertIsNone(ledger.completed(name, inputs()))
+                self.assertEqual(ledger.run(name, inputs(), lambda: "fresh"), "fresh")
+                self.assertEqual(w.stage_input(state, "host", worker=False), gate)
+
+    def test_packaged_npm_skips_operator_skills_and_procedures(self):
+        with (patch.object(w, "git", side_effect=AssertionError("unexpected native lookup")),
+              patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read):
+            plan = w.phase_instructions("base", "guarded-npm", "planning")
+            edit = w.phase_instructions("base", "legacy", "implementation")
+            draft = w.phase_instructions("base", "legacy", "implementation", draft=True)
+            proof = w.phase_instructions("base", "guarded-npm", "verification")
+        self.assertEqual([call.args[0].name for call in read.call_args_list], ["worker.md"])
+        self.assertIn("Guarded is the only approval tier", plan)
+        self.assertIn(w.policy.COMPARISON, edit)
+        self.assertIn("Edit approved paths", edit)
+        self.assertNotIn("Edit approved paths", draft)
+        self.assertIn("reviewDraft", draft)
+        self.assertIn("publication assessment", proof)
+        self.assertIn("risks, rollback, results and limitations", proof)
+        self.assertNotIn("pendingArchive", proof)
+        for prompt in (plan, edit, draft, proof):
+            self.assertNotIn("attest-guarded", prompt)
+            self.assertNotIn("resume KEY", prompt)
+
+    def test_packaged_npm_planning_reuses_previous_receipt_only_for_matching_instructions(self):
+        # Legacy skill and usage digest before the routing documentation changed (3452a35).
+        legacy = "10ede705f1655e029d8784b83792260ec401a781838e5d93f6918f7251a8ac2d"
+        for profile, previous in (("guarded-npm", w.PREVIOUS_NPM_PLAN), ("legacy", legacy)):
+            state = dict(self.state, phase="planning")
+            producer = ["planning-review", w.PLANNING_REVIEW_CONTRACT]
+            ledger = w.stages.Recovery(None, state, lambda *_: None, str)
+            with self.subTest(profile=profile), patch.object(w, "crewtool_profile", return_value=profile):
+                inputs = w.stage_input(state, "host", None, producer=producer)
+                old = [*inputs[:-1], previous]
+                ledger.reconcile("planning-review", old, "saved")
+                self.assertEqual(w.stage_input(state, "host", None, producer=producer), old)
+                self.clear_cache()
+                with patch.object(w, "packaged_worker_text", return_value=self.worker.replace(
+                        "Recommend an eligible tier", "Different planning instructions")):
+                    self.assertNotEqual(w.stage_input(state, "host", None, producer=producer), old)
+                self.clear_cache()
+
+    def test_legacy_reviews_from_integrated_base(self):
+        def section(title):
+            return self.worker.split(f"## {title}\n", 1)[1].split("\n## ", 1)[0].strip()
+
+        # Frozen stage_input checksums from 5599148b for self.state and the extras below.
+        # Archive tests have no Git history and must not derive receipts from the new runner.
+        # The integrated recovery and tier policies changed. Exercise the original
+        # receipt only with the matching historical producer, never the live one.
+        historical = [
+            "c77ae1d54fd1eea16c1ad30de91c19174f515f28725e6725a2fe26ceb57aa0bb",
+            "5d8a145b0578cf1c1144770468ac858b148b429ac88f124f5ce8b62047756059",
+            "5a6d4b037fc077d08b22d14ab252def5d3c42445ba3d9839057827b20d73d2e1",
+            "837f16ca64dac8393d10ff1ad94184686b5ffef264f902241ed401feaefa855d",
+        ]
+        cases = (
+            ("planning", (None,), "434351b3c49d0a68c71d20c71129748695f28033f1f5e59444e9ee9444329035"),
+            ("planning", ("feedback",), "2042610c5d04289eb9e588996309c4d0459c8662ec49e0d605d7911cd8c7bbaf"),
+            ("implementation", (None, []), "da586a1602e9e5e1597eace532e37a912f6be38c111043e874314698da8566da"),
+            ("implementation", ("draft", []), "ece737258720943b6bfa1e6f667d1c08855049ccba95a1012df12459fe4aefc2"),
+            ("verification", (None, ["units"]), "b2948a6348e1337078f1e156fb7591bcb5e3db4553affe803ab376d040c49078"),
+        )
+        for phase, extra, fingerprint in cases:
+            with self.subTest(phase=phase, extra=extra), patch.object(w, "crewtool_profile", return_value="legacy"):
+                draft = extra[0] == "draft"
+                name = "draft-review" if draft else phase + "-review"
+                producer = ["planning-review", w.PLANNING_REVIEW_CONTRACT] if phase == "planning" else None
+                record = dict(input=fingerprint, status="completed", result="saved",
+                              resultDigest=w.stages.checksum("saved"))
+                state = dict(self.state, phase=phase, stages={name: record})
+                if extra[0] == "feedback":
+                    state["revisionFrom"] = {"phase": "review"}
+                ledger = w.stages.Recovery(None, state, lambda *_: None, str)
+                if producer is None:
+                    current = w.stage_input(state, "host", *extra, draft=draft)
+                    self.assertIsNone(ledger.completed(name, current))
+                    producer = historical
+                original = self.worker
+                if phase == "implementation" and not draft:
+                    self.assertIsNone(ledger.completed(name, w.stage_input(state, "host", *extra, producer=producer)))
+                    original = original[:original.index("For corrections, report")] + original[
+                        original.index("Edit approved paths"):]
+                with patch.object(w, "packaged_worker_text", return_value=original):
+                    inputs = w.stage_input(state, "host", *extra, producer=producer, draft=draft)
+                self.assertEqual(ledger.run(name, inputs, self.fail), "saved")
+                with patch.object(w, "packaged_worker_text", return_value=self.worker.replace(
+                        "## Common", "## Common\nChanged rule")):
+                    changed = w.stage_input(state, "host", *extra, producer=producer, draft=draft)
+                    self.assertIsNone(ledger.completed(name, changed))
+
+                # Both variants used the same whole-file receipt. Selecting the other
+                # variant's exact text must still invalidate the completed review.
+                if phase == "planning" and not state.get("revisionFrom"):
+                    planning = section("Npm planning")
+                    edited = self.worker.replace(planning, planning + "\n\n" + section("Revision"))
+                    alternate = w.phase_instructions("base", "legacy", phase, revision=True)
+                elif phase == "implementation" and not draft:
+                    edited = self.worker.replace(section("Implementation"), section("Npm draft review"))
+                    alternate = w.phase_instructions("base", "legacy", phase, draft=True)
+                else:
+                    continue
+                with patch.object(w, "packaged_worker_text", return_value=edited):
+                    self.assertEqual("\n\n".join(w.worker_sections("legacy", phase, False, False)), alternate)
+                    changed = w.stage_input(state, "host", *extra, producer=producer)
+                    self.assertIsNone(ledger.completed(name, changed))
+                    self.assertEqual(ledger.run(name, changed, lambda: "fresh"), "fresh")
+
+    def test_only_active_guidance_invalidates_saved_review(self):
+        state = self.state
+        ledger = w.stages.Recovery(None, state, lambda *_: None, str)
+        with (patch.object(w, "crewtool_profile", return_value="configured"),
+              patch.object(w, "project_contract", return_value=self.config),
+              patch.object(w, "packaged_worker_text", return_value=self.worker) as source):
+            baseline = w.stage_input(state, "host")
+            gate = w.stage_input(state, "host", worker=False)
+            ledger.reconcile("verification-review", baseline, "saved")
+            source.return_value = self.worker.replace("Edit approved paths", "Edit paths")
+            result = ledger.run("verification-review", w.stage_input(state, "host"), self.fail)
+            self.assertEqual(result, "saved")
+            source.return_value = self.worker.replace("risk, rollback", "rollback")
+            self.assertIsNone(ledger.completed("verification-review", w.stage_input(state, "host")))
+            self.assertEqual(w.stage_input(state, "host", worker=False), gate)
+            edit = dict(state, phase="implementation")
+            self.assertNotEqual(w.stage_input(edit, "host"), w.stage_input(edit, "host", draft=True))
+            plan = dict(state, phase="planning")
+            self.assertNotEqual(w.stage_input(plan, "host"),
+                                w.stage_input(dict(plan, revisionFrom={"phase": "review"}), "host"))
+
+    def test_reference_edits_reuse_packaged_reviews(self):
+        original = Path.read_text
+
+        def updated(path, *args, **kwargs):
+            text = original(path, *args, **kwargs)
+            return text + "\nNew operator step" if path.name in ("usage.md", "SKILL.md") else text
+
+        for profile in (None, "configured", "legacy", "guarded-npm"):
+            state = dict(self.state)
+            ledger = w.stages.Recovery(None, state, lambda *_: None, str)
+            with (self.subTest(profile=profile), patch.object(w, "crewtool_profile", return_value=profile),
+                  patch.object(w, "project_contract", return_value=self.config)):
+                ledger.reconcile("verification-review", w.stage_input(state, "host"), "saved")
+                self.clear_cache()
+                with patch.object(Path, "read_text", updated):
+                    self.assertEqual(ledger.run("verification-review", w.stage_input(state, "host"), self.fail),
+                                     "saved")
+
+    def test_previous_configured_receipt_requires_matching_active_text_and_environment(self):
+        state = self.state
+        ledger = w.stages.Recovery(None, state, lambda *_: None, str)
+        with (patch.object(w, "crewtool_profile", return_value="configured"),
+              patch.object(w, "project_contract", return_value=self.config),
+              patch.object(w, "packaged_worker_text", return_value=self.worker) as source):
+            # Recreate the historical prompt before the finding rules were added.
+            prior = self.worker[:self.worker.index("Group findings by acceptance")] + self.worker[
+                self.worker.index("Use the `code-defect` blocker"):]
+            source.return_value = prior
+            old = w.stage_input(state, "host")
+            old[9][0] = w.PREVIOUS_RUNNER
+            old[14] = w.PREVIOUS_WORKER
+            ledger.reconcile("verification-review", old, "saved")
+            self.assertEqual(w.stage_input(state, "host"), old)
+            self.assertNotEqual(w.stage_input(state, "other"), old)
+            source.return_value = self.worker
+            self.assertNotEqual(w.stage_input(state, "host"), old)
+            source.return_value = prior.replace("pendingArchive.command", "different.command")
+            self.assertNotEqual(w.stage_input(state, "host"), old)
 
 
 class LinearReadinessTests(unittest.TestCase):
@@ -3070,24 +3410,72 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.events.count("planning"), 1)
         self.assertEqual(self.events.count("implementation"), 1)
 
-    def test_interrupted_checkpoint_resumes_saved_implementation_before_commit(self):
-        self.invoke()
+    def interrupt_after_review(self, name, action, *args):
         real_save = w.save
 
         def stop_after_review(folder, state):
             real_save(folder, state)
-            if state.get("reviewedDraft"):
+            if state.get("reviewedDraft", {}).get("stage") == name:
                 raise KeyboardInterrupt
 
         with patch.object(w, "save", side_effect=stop_after_review):
             with self.assertRaises(KeyboardInterrupt):
-                self.approve()
+                action(*args)
         saved = self.state()
         self.assertEqual(saved["phase"], "implementation")
         self.assertIn("pendingDraft", saved)
-        self.assertEqual(saved["stages"]["implementation-review"]["status"], "completed")
-        self.invoke("resume")
+        self.assertEqual(saved["stages"][name]["status"], "completed")
+        return saved
+
+    def test_interrupted_checkpoint_resumes_saved_implementation_before_commit(self):
+        self.invoke()
+        self.interrupt_after_review("implementation-review", self.approve)
+        worker = w.packaged_worker_text().replace("## Npm draft review", "## Npm draft review\nUnused")
+        with patch.object(w, "packaged_worker_text", return_value=worker):
+            self.invoke("resume")
         self.assertEqual(self.events, ["planning", "implementation", "verification"])
+        self.assertEqual(self.state()["phase"], "publish")
+
+    def test_resume_rechecks_implementation_and_read_only_draft_guidance(self):
+        self.invoke()
+        saved = self.interrupt_after_review("implementation-review", self.approve)
+        self.edit = "must not overwrite the sealed draft"
+        self.addCleanup(w.phase_instructions.cache_clear)
+        worker = w.packaged_worker_text().replace("## Implementation", "## Implementation\nNew rule")
+        with patch.object(w, "packaged_worker_text", return_value=worker) as source:
+            w.phase_instructions.cache_clear()
+            reviewed = self.interrupt_after_review("draft-review", self.invoke, "resume")
+            self.assertEqual(reviewed["pendingDraft"], saved["pendingDraft"])
+            self.assertIsNone(w.reviewed_draft(reviewed, "other environment"))
+            damaged = deepcopy(reviewed)
+            damaged["stages"]["draft-review"]["result"]["report"] = "changed"
+            with self.assertRaisesRegex(RuntimeError, "Saved draft review changed"):
+                w.reviewed_draft(damaged, "other environment")
+            source.return_value = worker.replace("## Npm draft review", "## Npm draft review\nNew review")
+            w.phase_instructions.cache_clear()
+            self.invoke("resume")
+        self.assertEqual(self.events.count("implementation"), 3)
+        self.assertEqual(self.state()["phase"], "publish")
+        self.assertEqual(Path(saved["worktree"], "edit.txt").read_text(), "approved")
+
+    @patch.object(w, "agent_environment", new=lambda: "host")
+    def test_resume_rechecks_repair_with_original_input_and_repaired_output(self):
+        self.invoke()
+        self.failed_phase = "implementation"
+        with self.assertRaises(RuntimeError):
+            self.approve()
+        old = self.state()
+        self.failed_phase = ""
+        self.edit = "repaired"
+        saved = self.interrupt_after_review("draft-repair", self.invoke, "rework", old["approval"])
+        self.assertNotEqual(saved["pendingDraft"], old["pendingDraft"])
+        self.assertEqual(saved["reviewedDraft"]["sourceDraft"], old["pendingDraft"])
+        self.assertEqual(w.reviewed_draft(saved), saved["stages"]["draft-repair"]["result"])
+        worker = w.packaged_worker_text().replace("## Implementation", "## Implementation\nNew rule")
+        with patch.object(w, "packaged_worker_text", return_value=worker):
+            self.assertIsNone(w.reviewed_draft(saved))
+        self.invoke("resume")
+        self.assertEqual(self.events.count("implementation"), 2)
         self.assertEqual(self.state()["phase"], "publish")
 
     def test_ticket_commit_requires_configured_git_identity(self):

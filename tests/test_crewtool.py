@@ -41,6 +41,28 @@ class RosterDispatchTests(unittest.TestCase):
             checkout.assert_not_called()
 
 
+class GuidancePins(unittest.TestCase):
+    def test_both_packages_pin_operator_worker_and_reference_text(self):
+        real_read = Path.read_bytes
+        for channel, previous in (
+            ("plugins", "15909233da0ae82d32b82cbeff8ed3624d4c11aef16a42234844ca0d2429b98c"),
+            ("releases", "453850b899305d5e0123c0c3fc5d420e307c936cc3cede4489f19c76553513fc"),
+        ):
+            package = PLUGIN.parents[1] / channel / "crewtool"
+            spec = importlib.util.spec_from_file_location(channel, package / "crewtool.py")
+            launcher = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(launcher)
+            self.assertIn(previous, launcher.COMPATIBLE_INSTALLS)
+            candidate = launcher.install_digest()
+            self.assertNotEqual(previous, candidate)
+            for path in ("workflow/worker.md", "workflow/usage.md", "skills/project-implement/SKILL.md"):
+                def changed(file):
+                    return real_read(file) + (b"change" if file == package / path else b"")
+
+                with self.subTest(channel=channel, path=path), patch.object(Path, "read_bytes", changed):
+                    self.assertNotEqual(launcher.install_digest(), candidate)
+
+
 class CrewtoolTests(unittest.TestCase):
     def test_schema_is_pinned_and_enrollment_is_isolated(self):
         self.enable()
@@ -144,7 +166,8 @@ class CrewtoolTests(unittest.TestCase):
         self.command("enable", "--profile", "configured", "--target", "trunk")
         pin = next((Path.home() / ".crewtool/repositories").glob("*.json"))
         enrolled = json.loads(pin.read_text(encoding="utf8"))
-        previous = next(iter(crewtool.COMPATIBLE_INSTALLS))
+        # Development install_digest at 5599148b, independent of the candidate's allowlist.
+        previous = "d971dde13a45a0005837ce5b5736cee0f8abde6c68a0b260e63c0f271ddae9c6"
         crewtool.save(pin, dict(enrolled, install=previous))
         self.command("info")
         with self.assertRaisesRegex(ValueError, "Existing package pin differs"):
@@ -212,8 +235,8 @@ class CrewtoolTests(unittest.TestCase):
             os.chdir(self.repo)
             with patch.dict(os.environ, CREWTOOL_PROFILE="guarded-npm"):
                 run.require_published_launcher(base)
-                body, guidance = run.instructions_at(base, "project-implement")
-                self.assertIn("complete base-to-head diff", body)
+                guidance = run.phase_instructions(base, "guarded-npm", "verification")
+                self.assertIn("complete base-to-head diff", guidance)
                 self.assertIn("Guarded is the only approval tier", guidance)
         finally:
             os.chdir(original)
