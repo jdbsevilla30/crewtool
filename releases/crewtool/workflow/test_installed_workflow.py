@@ -113,6 +113,34 @@ class InstalledVerification(unittest.TestCase):
         self.assertIn("original pinned package", self.cli("info", code=0))
         self.cli("transition-package", "0" * 64, enrollment["install"], code=1)
 
+    def test_transition_from_interrupted_owner_predecessor_keeps_paused_evidence(self):
+        self.env["CREW_FIXTURE_MODE"] = "writer-complete"
+        version, _ = self.start(code=90)
+        result = self.cli("workflow", "resume", "EX-1", code=1)
+        self.assertIn("Fixture stopped at GitHub boundary", result)
+        self.assertEqual(self.state()["verified"], self.state()["head"])
+        self.cli("workflow", "pause", "EX-1", code=0)
+        self.assertEqual(self.state()["approval"], version)
+        self.assertTrue(self.state()["local"]["checks"])
+        generation = json.loads((self.folder / "control.json").read_text())["generation"]
+
+        def snapshot():
+            return {p: p.read_bytes() for p in self.folder.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        self.assertIn(self.folder / "execution.json", before)
+        self.assertIn(self.folder / f"approved-{version}.json", before)
+        pin = self.package_pin()
+        enrollment = json.loads(pin.read_text(encoding="utf8"))
+        prior = "17b4f6f4eecc5fbc841b856bbfd84f5f842a121e1dbc3c83ff583a6d066432b6"
+        pin.write_text(json.dumps(dict(enrollment, install=prior)), encoding="utf8")
+        candidate = enrollment["install"]
+        self.assertIn(f"transition-package {prior} {candidate}", self.cli("info", code=0))
+        self.cli("transition-package", prior, candidate, code=0)
+        self.assertEqual(json.loads(pin.read_text(encoding="utf8")), enrollment)
+        self.assertIn(f"unpause EX-1 {generation}", self.cli("workflow", "status", "EX-1", code=0))
+        self.assertEqual(snapshot(), before)
+
     def test_built_package_replans_additive_published_contract(self):
         self.env["CREW_FIXTURE_MODE"] = "passing"
         approved, _ = self.start(code=89)

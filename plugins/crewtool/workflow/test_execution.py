@@ -55,6 +55,43 @@ class ExecutionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.action("unpause", decision)
 
+    def test_abandoned_interval_stops_growing_after_denied_admission(self):
+        with patch.object(execution.time, "time", return_value=100) as clock:
+            with scheduler.lock(self.folder):
+                execution.Owner(self.folder).persist(True)
+            clock.return_value += 5500
+            with scheduler.lock(self.folder), self.assertRaisesRegex(StageFailed, "active"):
+                execution.Owner(self.folder)
+            stopped = execution.read(self.folder, "execution")
+            self.assertIsNone(stopped["running"])
+            self.assertEqual(stopped["interruption"]["charged"], 5500)
+            clock.return_value += 9000
+            with scheduler.lock(self.folder), self.assertRaisesRegex(StageFailed, "active"):
+                execution.Owner(self.folder)
+            self.assertEqual(execution.read(self.folder, "execution"), stopped)
+            self.action("extend-budget", "active=5600")
+            with scheduler.lock(self.folder), execution.ownership(self.folder) as resumed:
+                self.assertEqual(resumed.active, stopped["active"])
+                self.assertEqual(resumed.first, 100)
+
+    def test_pause_closes_only_abandoned_meter_and_exposes_spend(self):
+        with patch.object(execution.time, "time", return_value=100) as clock:
+            with scheduler.lock(self.folder):
+                execution.Owner(self.folder).persist(True)
+                self.action("pause")
+                self.assertEqual(execution.read(self.folder, "execution")["running"], 100)
+            clock.return_value += 15
+            self.action("pause")
+            meter = execution.read(self.folder, "execution")
+            self.assertEqual(meter["interruption"]["charged"], 15)
+            clock.return_value += 3600
+            with redirect_stdout(StringIO()) as output:
+                self.assertTrue(execution.status(self.folder, dict(key="EX-1")))
+            self.assertIn("Ticket ceilings", output.getvalue())
+            self.assertIn("Paused", output.getvalue())
+            self.action("unpause", execution.read(self.folder, "control")["generation"])
+            self.assertEqual(execution.read(self.folder, "execution"), meter)
+
     def test_ledger_survives_revision_retry_and_extension(self):
         state = dict(key="EX-1", sessions=[dict(phase="planning", routingUnits=4,
                      usage=dict(input_tokens=120, cached_input_tokens=115, output_tokens=50))])

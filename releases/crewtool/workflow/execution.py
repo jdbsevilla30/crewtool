@@ -76,6 +76,19 @@ def save_checkpoint(folder, state):
     replace(tmp, target)
 
 
+def settle_interruption(folder):
+    """Caller holds the ticket lock. Charge an abandoned interval exactly once."""
+    meter = read(folder, "execution")
+    if meter.get("running") is not None:
+        stopped = time.time()
+        charge = max(0, stopped - meter["running"])
+        meter.update(active=meter["active"] + charge, running=None,
+                     interruption=dict(owner=meter["owner"], observed=stopped, charged=charge))
+        # Persist before admission can fail. Keep the original limits and clock.
+        write(folder, "execution", **meter)
+    return meter
+
+
 def control(folder, action, value, lock):
     """Pause/cancel may race an effect. Release and extension require a drained owner."""
     with lock(folder, "control"):
@@ -87,6 +100,12 @@ def control(folder, action, value, lock):
                 saved.update(hold="paused" if action == "pause" else "cancelled",
                              generation=uuid.uuid4().hex, requested=time.time())
                 write(folder, "control", **saved)
+            try:
+                with lock(folder):
+                    if not (folder / "running").exists():
+                        settle_interruption(folder)
+            except FileExistsError:
+                pass  # The active owner observes the hold and records its own time.
             return describe(dict(saved, ticket=folder.name))
         with lock(folder):
             if (folder / "running").exists():
@@ -106,6 +125,7 @@ def control(folder, action, value, lock):
                 saved.setdefault("decisions", []).append([field, limits[field], int(limit), time.time()])
             else:
                 raise ValueError("Unknown control action")
+            settle_interruption(folder)
             write(folder, "control", **saved)
             return "Decision recorded. No execution started. Inspect status before continuing."
 
@@ -257,14 +277,12 @@ class Owner:
         control = read(folder, "control")
         self.generation = control.get("generation")
         self.limits = ceilings(folder, control)
-        prior = read(folder, "execution")
+        prior = settle_interruption(folder)
         self.milestones = set()
         self.id = uuid.uuid4().hex
         self.first = prior.get("first", self.now)
         self.active = prior["active"] if prior else historical_time(folder)
-        if prior.get("running"):
-            # The caller already owns the kernel lock. Charge the uncertain interval.
-            self.active += max(0, self.now - prior["running"])
+        self.interruption = prior.get("interruption")
         self.check()
 
     def observe(self, line):
@@ -300,7 +318,8 @@ class Owner:
     def persist(self, running, failure=None):
         write(self.folder, "execution", limits=self.limits, first=self.first, lastStarted=self.now,
               active=self.active + time.monotonic() - self.start,
-              running=time.time() if running else None, owner=self.id, pid=os.getpid(), failure=failure)
+              running=time.time() if running else None, owner=self.id, pid=os.getpid(), failure=failure,
+              interruption=self.interruption)
 
 
 @contextmanager
@@ -324,9 +343,6 @@ def ownership(folder):
 def status(folder, state):
     control = read(folder, "control")
     hold = describe(control)
-    if hold:
-        print(hold)
-        return True
     meter = read(folder, "execution")
     preflight = read(folder, "preflight")
     if preflight.get("failedAt", 0) > meter.get("lastStarted", 0):
@@ -338,12 +354,17 @@ def status(folder, state):
     if meter:
         print("Active seconds recorded:", int(meter["active"]))
         print("Elapsed seconds:", max(0, int(time.time() - meter["first"])))
+        if meter.get("interruption"):
+            print("Last interrupted interval charged (seconds):", int(meter["interruption"]["charged"]))
         failure = meter.get("failure") or {}
         if meter.get("running"):
             print("Last registered owner", meter.get("owner", "unknown"), "PID", meter.get("pid", "unknown"))
-        if failure.get("action") and failure["category"] == "budget":
+        if not hold and failure.get("action") and failure["category"] == "budget":
             field = failure["action"].split()[-1].split("=")[0]
             if limits.get(field) == meter["limits"].get(field):
                 print("Budget hold. Only with explicit approval:", failure["action"])
                 return True
+    if hold:
+        print(hold)
+        return True
     return False
