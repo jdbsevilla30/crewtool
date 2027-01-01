@@ -25,6 +25,7 @@ import project_schema as schema
 
 # Use the same capability classes as the installed planner under direct discovery.
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    import crewtool
     from setup import plan
     from workflow import capabilities as cap
 
@@ -188,6 +189,142 @@ class RepositoryRootTests(unittest.TestCase):
         self.assertRegex(output, r"(?m)^Ran [1-9][0-9]* tests? in ")
         print("Root suite passed: python -B -m unittest discover -s tests", flush=True)
         print(output, end="", flush=True)
+
+
+class LinearReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.key = "EX-7"
+        self.config = SimpleNamespace(states=("Todo", "Building", "Shipped"), digest="fixture")
+        self.states = [dict(id=kind, name=name, type=kind) for name, kind in zip(
+            self.config.states, ("unstarted", "started", "completed"))]
+        page = dict(hasNextPage=False)
+        self.issue = dict(identifier=self.key, title="Example", assignee=dict(id="owner"),
+                          state=dict(name="Todo", type="unstarted"),
+                          comments=dict(nodes=[], pageInfo=page), inverseRelations=dict(nodes=[], pageInfo=page),
+                          team=dict(key="EX", states=dict(nodes=self.states, pageInfo=page)))
+
+    def test_unenrolled_preflight_requires_deliberate_setup(self):
+        repo = Path.cwd() / "fixture-checkout"
+        args = ["--repo", str(repo)]
+        with (
+            patch.object(crewtool, "checkout", return_value=(repo, repo, "example/project")),
+            patch.object(crewtool, "enrollment") as enrollment,
+            patch.object(crewtool, "save") as save,
+            patch.object(crewtool.subprocess, "call") as dispatch,
+        ):
+            enrollment.return_value.is_file.return_value = False
+            with self.assertRaises(ValueError) as failure:
+                crewtool.main([*args, "workflow", "preflight", self.key])
+            for part in ("not enrolled", "info", "enable --profile <profile>", str(repo)):
+                self.assertIn(part, str(failure.exception))
+            save.assert_not_called()
+            dispatch.assert_not_called()
+            with patch.object(crewtool, "git"), patch.object(crewtool, "install_digest", return_value="pin"), \
+                    redirect_stdout(io.StringIO()) as output:
+                crewtool.main([*args, "enable", "--profile", "configured", "--target", "trunk"])
+            save.assert_called_once()
+            for part in ("origin/trunk", "first linearStates", "unstarted", "label", "workflow preflight KEY"):
+                self.assertIn(part, output.getvalue())
+            dispatch.assert_not_called()
+
+    def test_published_mapping_is_reused_and_can_change_between_tickets(self):
+        setup = dict(version=1, stack="configured")
+        defaults = dict(test=["npm", "test"], workflow="checks.yml", jobs=["Tests"])
+        existing = dict(defaults, linearStates=list(self.config.states))
+        reused = schema.publish_project(setup, existing)
+        changed = schema.publish_project(dict(setup, project=dict(linearStates=["Next", "Building", "Shipped"])),
+                                         reused)
+        self.assertEqual(reused, existing)
+        self.assertEqual(changed["linearStates"][1:], existing["linearStates"][1:])
+        for manifest, ready in ((defaults, "Ready for AI"), (reused, "Todo"), (changed, "Next")):
+            raw = schema.serialize_project(manifest)
+            entries = [{w.project.MANIFEST: "100644 blob manifest", w.project.GUIDANCE: None},
+                       {".github/workflows/checks.yml": "100644 blob workflow"}]
+            with patch.object(w.implementation, "entries", side_effect=entries), \
+                    patch.object(w.policy, "git_bytes", side_effect=[str(len(raw)).encode(), raw]):
+                config = w.project.load("published")
+            self.issue["team"]["states"]["nodes"] = [
+                dict(name=name, type=kind) for name, kind in zip(config.states, ("unstarted", "started", "completed"))]
+            self.issue["state"]["name"] = ready
+            with (
+                self.subTest(ready=ready),
+                patch.dict(os.environ, CREWTOOL_PROFILE="configured", CREWTOOL_TARGET="trunk"),
+                patch.object(w, "launcher_preflight", return_value="published"),
+                patch.object(w, "project_config", return_value=config) as load,
+                patch.object(w, "linear", return_value=dict(issue=self.issue)) as linear,
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                with patch.object(sys, "argv", ["run.py", "preflight"]):
+                    w.main()
+                linear.assert_not_called()
+                self.assertIn(f"origin/trunk: {ready!r}", output.getvalue())
+                with patch.object(sys, "argv", ["run.py", "preflight", self.key]):
+                    w.main()
+                load.assert_called_with("published")
+                self.assertRegex(linear.call_args.args[0], r"team\s*\{\s*key\s+states")
+                self.assertIn("passed Linear intake checks", output.getvalue())
+                self.assertEqual(w.check_intake(self.issue, self.key, config), ready)
+        self.issue["state"]["name"] = "Todo"
+        with self.assertRaisesRegex(w.stages.StageFailed, "Move EX-7 to 'Next'"):
+            w.check_intake(self.issue, self.key, config)
+
+    def test_invalid_team_mapping_precedes_ticket_correction_and_queue_writes(self):
+        self.issue.update(state=dict(name="Backlog", type="backlog"), labels=dict(nodes=[dict(name="Todo")]))
+        args = SimpleNamespace(key=self.key, auto_merge=False, parallel=1)
+        for kinds, reason, correction in (
+            ([], "missing. A label", "Add 'Todo'"),
+            (["unstarted", "started"], "duplicate", "Rename duplicates"),
+            (["backlog"], "type 'backlog'", "Correct the type"),
+            (["unstarted"], "requires the unstarted status", "Move EX-7 to 'Todo'"),
+        ):
+            self.issue["team"]["states"]["nodes"] = [dict(name="Todo", type=k) for k in kinds] + self.states[1:]
+            with (
+                self.subTest(kinds=kinds),
+                patch.dict(os.environ, CREWTOOL_PROFILE="configured"),
+                patch.object(w, "linear", return_value=dict(issue=self.issue)),
+                patch.object(w, "origin", return_value="example/project"),
+                patch.object(w, "fetch_main", return_value="published"),
+                patch.object(w, "project_config", return_value=self.config),
+                patch.object(w, "save") as save,
+                self.assertRaises(w.stages.StageFailed) as failure,
+            ):
+                scheduler.queued(Path("unused"), args, {})
+            save.assert_not_called()
+            error = failure.exception
+            self.assertEqual((error.category, error.action), ("tracker", "preflight EX-7"))
+            for part in ("Team EX", "unstarted", "'Todo'", "EX-7 is in 'Backlog'", reason):
+                self.assertIn(part, str(error))
+            self.assertIn(correction, error.recommendation)
+            self.assertEqual("published target" in error.recommendation, kinds != ["unstarted"])
+
+    def test_intake_verifies_team_ticket_type_and_assignment(self):
+        self.issue["team"]["key"] = "OTHER"
+        with self.assertRaisesRegex(w.stages.StageFailed, "team EX.*team OTHER"):
+            w.check_intake(self.issue, self.key, self.config)
+        self.issue["team"]["key"] = "EX"
+        self.issue["state"]["type"] = "started"
+        with self.assertRaisesRegex(w.stages.StageFailed, "started.*requires the unstarted"):
+            w.check_intake(self.issue, self.key, self.config)
+        self.issue["state"]["type"] = "unstarted"
+        self.issue["assignee"] = None
+        with self.assertRaisesRegex(RuntimeError, "Unassigned"):
+            w.check_intake(self.issue, self.key, self.config)
+
+    def test_legacy_queue_checks_only_the_default_ready_mapping_before_fetch(self):
+        self.issue["state"]["name"] = "Ready for AI"
+        self.issue["team"]["states"]["nodes"] = [dict(name="Ready for AI", type="unstarted")]
+        self.assertEqual(w.check_intake(self.issue, self.key, None), "Ready for AI")
+        self.issue["team"]["states"]["nodes"].clear()
+        with (
+            patch.dict(os.environ, CREWTOOL_PROFILE="legacy"),
+            patch.object(w, "ticket", return_value=self.issue),
+            patch.object(w, "fetch_main") as fetch,
+            self.assertRaisesRegex(w.stages.StageFailed, "Ready for AI.*missing") as failure,
+        ):
+            scheduler.queued(Path("unused"), SimpleNamespace(key=self.key), {})
+        self.assertNotIn("linearStates", failure.exception.recommendation)
+        self.assertEqual(failure.exception.action, "/project-plan EX-7")
+        fetch.assert_not_called()
 
 
 class ConfiguredRuntimeTests(unittest.TestCase):
@@ -618,6 +755,7 @@ class ConfiguredRuntimeTests(unittest.TestCase):
                        workflow=workflow.name, jobs=["Python tests"])
         base = commit(initial)
         first = project.load(base)
+        self.assertEqual(first.states, ("Ready for AI", "In Progress", "Done"))
         self.assertEqual(first.argv, tuple(initial["test"]))
         self.assertEqual(first.cwd, ".")
         self.assertEqual(first.jobs, ("Python tests",))
@@ -1887,7 +2025,9 @@ class Workflow(unittest.TestCase):
             inverseRelations=dict(nodes=[]),
             assignee=dict(id="a"),
             state=dict(name="Ready for AI", type="unstarted"),
-            team=dict(states=dict(nodes=[dict(name="In Progress", type="started", id="i"), dict(name="Done", type="completed", id="d")])),
+            team=dict(key="EX", states=dict(nodes=[
+                dict(name="Ready for AI", type="unstarted", id="r"),
+                dict(name="In Progress", type="started", id="i"), dict(name="Done", type="completed", id="d")])),
         )
         self.merged = False
         self.armed = False
@@ -3148,6 +3288,9 @@ class Workflow(unittest.TestCase):
     def test_evidence(self):
         self.invoke()
         self.approve()
+        schema = json.loads((self.folder / "output.json").read_text(encoding="utf8"))
+        check = schema["properties"]["checks"]["items"]["properties"]
+        self.assertEqual(check["id"]["enum"], self.state()["criteria"])
         result = dict(report="passed", checks=[dict(id="A", command="npm test", result="ok")])
         event = dict(type="item.completed", item=dict(type="command_execution",
                      command="npm test", status="completed", exit_code=1, aggregated_output="ok"))
@@ -3182,6 +3325,23 @@ class Workflow(unittest.TestCase):
                     "echo " + event["item"]["command"]):
             event["item"]["command"] = cmd
             self.assertRaises(RuntimeError, w.verify_checks, state, result, [event], units)
+
+        inspection = 'python -I -B -c "print(123)"'
+        result["checks"][1]["command"] = inspection
+        encoded = r'"python -I -B -c \"print(123)\""'
+        event["item"]["command"] = escaped_shell + encoded
+        w.verify_checks(state, result, [event], units)
+        for bad in (escaped_shell + encoded + " other", escaped_shell + encoded[:-1] + '; other"',
+                    escaped_shell + encoded.replace("123", "124"), "bash -c " + encoded):
+            event["item"]["command"] = bad
+            self.assertRaises(RuntimeError, w.verify_checks, state, result, [event], units)
+        event["item"]["command"] = escaped_shell + encoded
+        event["item"]["exit_code"] = 1
+        self.assertRaises(RuntimeError, w.verify_checks, state, result, [event], units)
+        event["item"]["exit_code"] = 0
+        result["checks"][1]["id"] = "A, B"
+        with self.assertRaisesRegex(RuntimeError, "Incomplete acceptance"):
+            w.verify_checks(dict(state, criteria=["A", "B"]), result, [event], units)
 
     def test_duplicate(self):
         (self.folder / "running").mkdir()

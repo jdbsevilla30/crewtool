@@ -2407,6 +2407,9 @@ class Workflow(unittest.TestCase):
     def test_evidence(self):
         self.invoke()
         self.approve()
+        schema = json.loads((self.folder / "output.json").read_text(encoding="utf8"))
+        check = schema["properties"]["checks"]["items"]["properties"]
+        self.assertEqual(check["id"]["enum"], self.state()["criteria"])
         result = dict(report="passed", checks=[dict(id="A", command="npm test", result="ok")])
         event = dict(type="item.completed", item=dict(type="command_execution",
                      command="npm test", status="completed", exit_code=1, aggregated_output="ok"))
@@ -2441,6 +2444,23 @@ class Workflow(unittest.TestCase):
                     "echo " + event["item"]["command"]):
             event["item"]["command"] = cmd
             self.assertRaises(RuntimeError, w.verify_checks, state, result, [event["item"]], units)
+
+        inspection = 'python -I -B -c "print(123)"'
+        result["checks"][1]["command"] = inspection
+        encoded = r'"python -I -B -c \"print(123)\""'
+        event["item"]["command"] = escaped_shell + encoded
+        w.verify_checks(state, result, [event["item"]], units)
+        for bad in (escaped_shell + encoded + " other", escaped_shell + encoded[:-1] + '; other"',
+                    escaped_shell + encoded.replace("123", "124"), "bash -c " + encoded):
+            event["item"]["command"] = bad
+            self.assertRaises(RuntimeError, w.verify_checks, state, result, [event["item"]], units)
+        event["item"]["command"] = escaped_shell + encoded
+        event["item"]["exit_code"] = 1
+        self.assertRaises(RuntimeError, w.verify_checks, state, result, [event["item"]], units)
+        event["item"]["exit_code"] = 0
+        result["checks"][1]["id"] = "A, B"
+        with self.assertRaisesRegex(RuntimeError, "Incomplete acceptance"):
+            w.verify_checks(dict(state, criteria=["A", "B"]), result, [event["item"]], units)
 
     def test_duplicate(self):
         (self.folder / "running").mkdir()
