@@ -3136,16 +3136,27 @@ def draft_seal(s, files):
     return digest(policy.canonical([s["approval"], s["head"], list(files.items())]))
 
 
-def reviewed_draft(s):
+def reviewed_draft(s, environment=None):
     receipt = s.get("reviewedDraft")
     if not receipt:
         return None
-    record = s["stages"][receipt["stage"]]
-    require(record["status"] == "completed" and s["pendingDraft"] == receipt["draft"]
-            and record["resultDigest"] == receipt["result"]
+    name = receipt["stage"]
+    record = s["stages"].get(name, {})
+    require(name in ("implementation-review", "draft-review", "draft-repair")
+            and record.get("status") == "completed" and s["pendingDraft"] == receipt["draft"]
+            and "result" in record and record.get("resultDigest") == receipt["result"]
             and stages.checksum(record["result"]) == receipt["result"],
             "Saved draft review changed")
-    return record["result"]
+    # A repair consumes the old seal and can produce a different one. A receipt
+    # without a matching input must go through read-only review of the saved files.
+    original = None if name == "implementation-review" else receipt["draft"]
+    if name == "draft-repair":
+        original = receipt.get("sourceDraft", original)
+        s = dict(s, repairDraft=True)
+    if environment is None:
+        environment = agent_environment()
+    inputs = stage_input(s, environment, original, [], draft=name == "draft-review")
+    return record["result"] if stages.completed_stage(s, name, inputs) else None
 
 
 # Before phase selection, reviews included entire files. Recognize those receipts
@@ -3920,8 +3931,6 @@ def workflow(folder, a):
         staged = bool(s.get("pendingTree"))
         if staged:
             result = pending_result(folder, s)
-        elif sealed and s.get("reviewedDraft"):
-            result = reviewed_draft(s)
         elif phase == "planning":
             result = planning_review(folder, s, t, brief, recovery)
         elif phase == "delivery":
@@ -3936,7 +3945,11 @@ def workflow(folder, a):
                 units, supplements = run_host_checks(s, recovery, paths)
             environment = agent_environment()
             prior = None
-            if sealed and draft and not (s.get("launcherRepair") or s.get("reworkDraft")):
+            if sealed and s.get("reviewedDraft"):
+                prior = reviewed_draft(s, environment)
+                if prior is None:
+                    del s["reviewedDraft"]
+            elif sealed and draft and not (s.get("launcherRepair") or s.get("reworkDraft")):
                 completed = recovery.completed("implementation-review", stage_input(s, environment, None, []))
                 if completed:
                     prior = completed["result"]
@@ -3987,6 +4000,8 @@ def workflow(folder, a):
                         seal = draft_digest(s, checkpoint["paths"])
                         s["pendingDraft"] = seal
                         s["reviewedDraft"] = dict(stage=name, draft=seal, result=stages.checksum(checkpoint))
+                        if repair:
+                            s["reviewedDraft"]["sourceDraft"] = sealed
                         s.pop("repairDraft", None)
                     return checkpoint
 

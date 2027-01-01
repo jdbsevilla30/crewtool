@@ -3270,24 +3270,72 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.events.count("planning"), 1)
         self.assertEqual(self.events.count("implementation"), 1)
 
-    def test_interrupted_checkpoint_resumes_saved_implementation_before_commit(self):
-        self.invoke()
+    def interrupt_after_review(self, name, action, *args):
         real_save = w.save
 
         def stop_after_review(folder, state):
             real_save(folder, state)
-            if state.get("reviewedDraft"):
+            if state.get("reviewedDraft", {}).get("stage") == name:
                 raise KeyboardInterrupt
 
         with patch.object(w, "save", side_effect=stop_after_review):
             with self.assertRaises(KeyboardInterrupt):
-                self.approve()
+                action(*args)
         saved = self.state()
         self.assertEqual(saved["phase"], "implementation")
         self.assertIn("pendingDraft", saved)
-        self.assertEqual(saved["stages"]["implementation-review"]["status"], "completed")
-        self.invoke("resume")
+        self.assertEqual(saved["stages"][name]["status"], "completed")
+        return saved
+
+    def test_interrupted_checkpoint_resumes_saved_implementation_before_commit(self):
+        self.invoke()
+        self.interrupt_after_review("implementation-review", self.approve)
+        worker = w.packaged_worker_text().replace("## Npm draft review", "## Npm draft review\nUnused")
+        with patch.object(w, "packaged_worker_text", return_value=worker):
+            self.invoke("resume")
         self.assertEqual(self.events, ["planning", "implementation", "verification"])
+        self.assertEqual(self.state()["phase"], "publish")
+
+    def test_resume_rechecks_implementation_and_read_only_draft_guidance(self):
+        self.invoke()
+        saved = self.interrupt_after_review("implementation-review", self.approve)
+        self.edit = "must not overwrite the sealed draft"
+        self.addCleanup(w.phase_instructions.cache_clear)
+        worker = w.packaged_worker_text().replace("## Implementation", "## Implementation\nNew rule")
+        with patch.object(w, "packaged_worker_text", return_value=worker) as source:
+            w.phase_instructions.cache_clear()
+            reviewed = self.interrupt_after_review("draft-review", self.invoke, "resume")
+            self.assertEqual(reviewed["pendingDraft"], saved["pendingDraft"])
+            self.assertIsNone(w.reviewed_draft(reviewed, "other environment"))
+            damaged = deepcopy(reviewed)
+            damaged["stages"]["draft-review"]["result"]["report"] = "changed"
+            with self.assertRaisesRegex(RuntimeError, "Saved draft review changed"):
+                w.reviewed_draft(damaged, "other environment")
+            source.return_value = worker.replace("## Npm draft review", "## Npm draft review\nNew review")
+            w.phase_instructions.cache_clear()
+            self.invoke("resume")
+        self.assertEqual(self.events.count("implementation"), 3)
+        self.assertEqual(self.state()["phase"], "publish")
+        self.assertEqual(Path(saved["worktree"], "edit.txt").read_text(), "approved")
+
+    @patch.object(w, "agent_environment", new=lambda: "host")
+    def test_resume_rechecks_repair_with_original_input_and_repaired_output(self):
+        self.invoke()
+        self.failed_phase = "implementation"
+        with self.assertRaises(RuntimeError):
+            self.approve()
+        old = self.state()
+        self.failed_phase = ""
+        self.edit = "repaired"
+        saved = self.interrupt_after_review("draft-repair", self.invoke, "rework", old["approval"])
+        self.assertNotEqual(saved["pendingDraft"], old["pendingDraft"])
+        self.assertEqual(saved["reviewedDraft"]["sourceDraft"], old["pendingDraft"])
+        self.assertEqual(w.reviewed_draft(saved), saved["stages"]["draft-repair"]["result"])
+        worker = w.packaged_worker_text().replace("## Implementation", "## Implementation\nNew rule")
+        with patch.object(w, "packaged_worker_text", return_value=worker):
+            self.assertIsNone(w.reviewed_draft(saved))
+        self.invoke("resume")
+        self.assertEqual(self.events.count("implementation"), 2)
         self.assertEqual(self.state()["phase"], "publish")
 
     def test_ticket_commit_requires_configured_git_identity(self):

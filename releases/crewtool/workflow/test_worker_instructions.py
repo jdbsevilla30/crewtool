@@ -184,6 +184,45 @@ class WorkerInstructions(unittest.TestCase):
             self.assertEqual(w.planning_review(None, state, {}, "", ledger)["report"], "AC1 updated")
             session.assert_called_once()
 
+    def test_native_pinned_reviews_reuse_integrated_base_receipts(self):
+        # A self-contained pinned worker in the old layout. Spell out the
+        # integrated prompt order independently of the current section loader.
+        sections = ("Common", "Handoff", "Planning", "Revision", "Implementation", "Draft review",
+                    "Commit report", "Verification", "Rewritten history", "Publication assessment")
+        self.pinned = "".join(f"## {title}\n{title}\n" for title in sections)
+        for name, variant, expected in (
+            ("planning-review", "", "Common|Planning"),
+            ("planning-review", "revision", "Common|Planning|Revision"),
+            ("implementation-review", "", "Common|Handoff|Implementation|Commit report"),
+            ("draft-review", "", "Common|Handoff|Draft review|Commit report"),
+            ("draft-repair", "", "Common|Handoff|Implementation|Commit report"),
+            ("verification-review", "", "Common|Handoff|Verification|Publication assessment"),
+            ("verification-review", "rewrite", "Common|Handoff|Verification|Rewritten history|Publication assessment"),
+        ):
+            phase = "implementation" if name.startswith("draft") else name.split("-")[0]
+            state = dict(key="EX-1", phase=phase, base="base", head="head", inputs="ticket", revision=1,
+                         revisionFrom=variant == "revision", rewrite=variant == "rewrite")
+            ledger = w.stages.Recovery(None, state, lambda *_: None, str)
+            producer = [name, 2 if phase == "planning" else 3]
+            if phase == "verification":
+                producer = ["rewrite-review" if state["rewrite"] else name, 3, w.PUBLICATION_ASSESSMENT]
+            extra = ["feedback" if state["revisionFrom"] else None] if phase == "planning" else [
+                "seal" if name.startswith("draft") else None, [], "contract"]
+            old = ["EX-1", "base", "head", None, None, "ticket", 1, None, None, producer,
+                   "host", *extra, None, w.digest(expected.replace("|", "\n\n"))]
+            with (self.subTest(stage=name, variant=variant), patch.object(w, "crewtool_profile", return_value=None),
+                  patch.object(w, "git", side_effect=self.native_git),
+                  patch.object(w, "packaged_worker_text", side_effect=AssertionError("fully pinned"))):
+                def inputs(environment="host"):
+                    return w.stage_input(state, environment, *extra, producer=producer, draft=name == "draft-review")
+
+                ledger.run(name, old, lambda: "saved")
+                self.assertEqual(ledger.run(name, inputs(), self.fail), "saved")
+                self.assertIsNone(ledger.completed(name, inputs("other")))
+                state["stages"][name]["result"] = "damaged"
+                with self.assertRaisesRegex(w.stages.StageFailed, "stored evidence changed"):
+                    ledger.run(name, inputs(), self.fail)
+
     def test_native_reviews_track_packaged_fallback_sections(self):
         self.pinned, self.procedure = "", "Operator step"
         for name, rewrite, active, inactive in (

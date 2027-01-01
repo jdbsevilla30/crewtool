@@ -3535,20 +3535,30 @@ def review_guidance(s, profile, draft=False):
     options = dict(draft=draft, revision=phase == "planning" and bool(s.get("revisionFrom")),
                    rewrite=bool(s.get("rewrite")))
     if profile:
-        return digest(phase_instructions(s["base"], profile, phase, **options))
-    return phase_guidance(s["base"], profile, phase, **options)[1]
+        prompt = phase_instructions(s["base"], profile, phase, **options)
+        return prompt, digest(prompt)
+    return phase_guidance(s["base"], profile, phase, **options)
 
 
 def stage_input(s, environment, *extra, producer, draft=False, previous_guidance=None):
     profile = crewtool_profile()
-    guidance = previous_guidance or review_guidance(s, profile, draft)
+    inputs = [s["key"], s["base"], s["head"], s.get("approval"), s.get("approvedDecision"),
+              s["inputs"], s["revision"], s.get("implementation"), s.get("verification"),
+              producer, environment, *extra]
+    prompt, guidance = review_guidance(s, profile, draft)
     if profile:
-        extra = (*extra, profile, guidance)
-    elif guidance:
-        extra = (*extra, guidance)
-    return [s["key"], s["base"], s["head"], s.get("approval"), s.get("approvedDecision"),
-            s["inputs"], s["revision"], s.get("implementation"), s.get("verification"),
-            producer, environment, *extra]
+        return [*inputs, profile, previous_guidance or guidance]
+    if guidance:
+        return [*inputs, guidance]
+    # Fully pinned workers used the native profile and full prompt digest at
+    # integration. Only a matching completed older receipt can omit both.
+    name = "draft-review" if draft else s["phase"] + "-review"
+    if producer[0] == "draft-repair":
+        name = "draft-repair"
+    record = s.get("stages", {}).get(name, {})
+    if record.get("status") == "completed" and record.get("input") == stages.checksum(inputs):
+        return inputs
+    return [*inputs, profile, digest(prompt)]
 
 
 def gate_input(s, name, environment, *extra):
@@ -3612,7 +3622,7 @@ def planning_review(folder, s, t, brief, recovery):
         profile = crewtool_profile()
         revision = bool(s.get("revisionFrom"))
         compatible = COMPATIBLE_PLANNING_GUIDANCE.get(profile or "legacy")
-        matches = compatible and review_guidance(s, profile) == compatible[revision]
+        matches = compatible and review_guidance(s, profile)[1] == compatible[revision]
         if profile and matches:
             previous = PREVIOUS_PLANNING_GUIDANCE[revision]
             candidates.append(stage_input(s, environment, s.get("feedback"),

@@ -5,7 +5,7 @@ description: Refine a tracker ticket before planning. Separates requirements, sc
 
 # Refine a ticket
 
-Ask for the Linear ID if missing. Read the named ticket and relevant relations through the authenticated Linear connector. Keep refinement read-only. Do not edit source, change the ticket or request approval.
+Ask for the Linear ID if missing. Read the named ticket and relevant relations through the authenticated Linear connector. Keep refinement read-only. Do not edit code or other project files, change the ticket or request approval.
 
 Use the [operator interaction contract](../interaction.md) to clarify only material unresolved inputs and batch independent questions. A tier recommendation is not approval.
 
