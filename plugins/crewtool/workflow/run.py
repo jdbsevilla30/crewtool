@@ -1507,6 +1507,8 @@ def configured_session(folder, s, t, brief, draft, *, choice=None):
             extra["archiveChecks"] = dict(type="array", items=dict(type="string", enum=sorted(optional)))
     if phase == "verification":
         fields = {k: dict(type="string") for k in ("id", "command", "result")}
+        fields["id"].update(enum=s["criteria"], description=(
+            "One exact acceptance ID. Repeat the evidence in a separate entry for each applicable ID."))
         extra["checks"] = dict(type="array", items=dict(
             type="object", properties=fields, required=list(fields), additionalProperties=False
         ))
@@ -1652,6 +1654,8 @@ def session(folder, s, t, brief, *, draft=None, units=None, supplements=()):
         prompt = ("List all acceptance IDs in criteria and include each in the brief.\n" + prompt)
     if phase == "verification":
         fields = {k: dict(type="string") for k in ("id", "command", "result")}
+        fields["id"].update(enum=s["criteria"], description=(
+            "One exact acceptance ID. Repeat the evidence in a separate entry for each applicable ID."))
         extra["checks"] = dict(type="array", items=dict(
             type="object", properties=fields, required=list(fields), additionalProperties=False
         ))
@@ -1927,6 +1931,30 @@ def run_host_checks(s, recovery, paths):
     return units, supplements
 
 
+def command_matches(recorded, command):
+    """Compare a whole command or one shell argument, without evaluating shell text."""
+    if not command:
+        return False
+    if recorded == command:
+        return True
+    shell = re.match(
+        # Codex can display Windows launcher paths with doubled backslashes.
+        r'(?P<quote>"?)(?i:(?:(?:[A-Z]:)?(?:\\\\|[/\\])(?:[\w. -]+(?:\\\\|[/\\]))*)?'
+        r'(?P<exe>pwsh|powershell|bash|sh)(?:\.exe)?(?P=quote)'
+        r'(?: -(?:NoProfile|NonInteractive|NoLogo))* -(?P<flag>c|lc|Command)) ', recorded)
+    if not shell:
+        return False
+    argument = recorded[shell.end():]
+    if argument in (f"'{command}'", f'"{command}"'):
+        return True
+    # Windows may render Python -c and other nested quotes as escaped argv.
+    # Encode the expected argument, never strip escapes from arbitrary evidence.
+    return (shell["exe"].lower() in ("powershell", "pwsh")
+            and shell["flag"].lower() in ("command", "c")
+            and argument.startswith('"') and '"' in command
+            and argument == subprocess.list2cmdline([command]))
+
+
 def verify_checks(s, result, events, units=None, supplements=(), *, defer_archive=False):
     commands = [e["item"] for e in events if e["type"] == "item.completed"
                 and e["item"]["type"] == "command_execution"]
@@ -1965,14 +1993,7 @@ def verify_checks(s, result, events, units=None, supplements=(), *, defer_archiv
     recorded = []
     for c in checks:
         command = c["command"].strip()
-        matches = [item for item in commands if command and (
-            item["command"] == command or re.fullmatch(
-                # Codex can display Windows launcher paths with doubled backslashes.
-                r"""(?P<exequote>"?)(?i:(?:(?:[A-Z]:)?(?:\\\\|[/\\])(?:[\w. -]+(?:\\\\|[/\\]))*)?"""
-                r"""(?:pwsh|powershell|bash|sh)(?:\.exe)?(?P=exequote)"""
-                r"""(?: -(?:NoProfile|NonInteractive|NoLogo))* -(?:c|lc|Command)) (['"])"""
-                + re.escape(command) + r"""\2""", item["command"])
-        )]
+        matches = [item for item in commands if command_matches(item["command"], command)]
         if command in archives or command == unit_command or defer_archive and command in needed:
             if defer_archive:
                 require(not matches and c["result"] == "", "Leave pending archive evidence to the host")
